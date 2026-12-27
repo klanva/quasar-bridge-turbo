@@ -11,19 +11,36 @@ import (
 
 	"github.com/skrashevich/quasar-bridge/internal/chatgpt"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
+	"github.com/skrashevich/quasar-bridge/internal/netproxy"
 )
 
 func newLLMClient(cfg config, apiKey string) *llm.Client {
+	hc := netproxy.DefaultHTTPClient()
 	c := &llm.Client{
 		BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, APIKey: apiKey,
 		API: cfg.LLMAPI, ReasoningEffort: cfg.LLMReasoningEffort,
 		MaxOutputTokens: cfg.LLMMaxOutputTokens, HostedTools: cfg.LLMHostedTools,
 		ChatParameters: cfg.LLMChatParameters,
+		HTTP:           hc,
 	}
 	if cfg.LLMAPI == "chatgpt" {
-		store := &chatgpt.Store{Path: cfg.LLMChatGPTAuthFile}
+		store := &chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: hc}
 		c.AccessToken = store.Token
+		c.OnUnauthorized = store.InvalidateCache
 		c.APIKey = ""
+		c.PromptCacheKey = "quasar-bridge-voice-v1"
+		c.TextVerbosity = "low"
+		c.SearchContextSize = "low"
+		tz := cfg.AssistantTools.Timezone
+		if tz == "" {
+			tz = "Europe/Moscow"
+		}
+		c.WebSearchLocation = map[string]string{
+			"type":     "approximate",
+			"country":  "RU",
+			"city":     "Saint Petersburg",
+			"timezone": tz,
+		}
 	}
 	return c
 }
@@ -36,7 +53,8 @@ func runChatGPTAuth(ctx context.Context, action, path, address string, out io.Wr
 			return err
 		}
 	}
-	store := &chatgpt.Store{Path: path}
+	hc := netproxy.DefaultHTTPClient()
+	store := &chatgpt.Store{Path: path, HTTP: hc}
 	switch action {
 	case "login":
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -61,7 +79,7 @@ func runChatGPTAuth(ctx context.Context, action, path, address string, out io.Wr
 		if err := printChatGPTStatus(ctx, store, out); err != nil {
 			return err
 		}
-		return listChatGPTModels(ctx, store.Token, http.DefaultClient, out)
+		return listChatGPTModels(ctx, store.Token, hc, out)
 	default:
 		return errors.New("chatgpt-auth must be login, status, logout or models")
 	}

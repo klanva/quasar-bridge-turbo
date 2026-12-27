@@ -2,6 +2,8 @@ package llm
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -13,22 +15,42 @@ import (
 
 const maxStreamBytes = 2 << 20
 
+type textDeltaKey struct{}
+
+// WithTextDelta registers an optional streaming callback invoked as output_text
+// deltas arrive over SSE. Used by sentence-streaming TTS to start speech early.
+func WithTextDelta(ctx context.Context, fn func(string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, textDeltaKey{}, fn)
+}
+
+func textDeltaFromContext(ctx context.Context) func(string) {
+	fn, _ := ctx.Value(textDeltaKey{}).(func(string))
+	return fn
+}
+
 // readResponseStream releases output only after the terminal response. Some
 // providers omit its output array, so retain completed items, never deltas.
 func readResponseStream(body io.Reader) ([]byte, error) {
+	return readResponseStreamWithDelta(body, nil)
+}
+
+func readResponseStreamWithDelta(body io.Reader, onDelta func(string)) ([]byte, error) {
 	limited := &io.LimitedReader{R: body, N: maxStreamBytes + 1}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxStreamBytes+1)
-	var data strings.Builder
+	var data bytes.Buffer
 	items := make(map[int]jsontext.Value)
 	first := true
 	consume := func() ([]byte, error) {
 		if data.Len() == 0 {
 			return nil, nil
 		}
-		payload := data.String()
-		data.Reset()
-		if payload == "[DONE]" {
+		payload := data.Bytes()
+		if bytes.Equal(payload, []byte("[DONE]")) {
+			data.Reset()
 			return nil, errors.New("LLM response stream not completed")
 		}
 		var event struct {
@@ -36,31 +58,44 @@ func readResponseStream(body io.Reader) ([]byte, error) {
 			Response    jsontext.Value `json:"response"`
 			OutputIndex *int           `json:"output_index"`
 			Item        jsontext.Value `json:"item"`
+			Delta       string         `json:"delta"`
 		}
-		if json.Unmarshal([]byte(payload), &event) != nil || event.Type == "" {
+		err := json.Unmarshal(payload, &event)
+		if err != nil || event.Type == "" {
+			data.Reset()
 			return nil, errors.New("invalid LLM response stream")
 		}
 		switch event.Type {
+		case "response.output_text.delta":
+			data.Reset()
+			if onDelta != nil && event.Delta != "" {
+				onDelta(event.Delta)
+			}
+			return nil, nil
 		case "response.output_item.done":
+			itemCopy := bytes.Clone(event.Item)
+			data.Reset()
 			var item struct {
 				Type string `json:"type"`
 			}
-			if event.OutputIndex == nil || *event.OutputIndex < 0 || json.Unmarshal(event.Item, &item) != nil || item.Type == "" {
+			if event.OutputIndex == nil || *event.OutputIndex < 0 || json.Unmarshal(itemCopy, &item) != nil || item.Type == "" {
 				return nil, errors.New("invalid LLM response stream")
 			}
 			if _, duplicate := items[*event.OutputIndex]; duplicate {
 				return nil, errors.New("invalid LLM response stream")
 			}
-			items[*event.OutputIndex] = event.Item
+			items[*event.OutputIndex] = itemCopy
 			return nil, nil
 		case "response.completed":
-			if len(event.Response) == 0 || string(event.Response) == "null" {
+			respCopy := bytes.Clone(event.Response)
+			data.Reset()
+			if len(respCopy) == 0 || string(respCopy) == "null" {
 				return nil, errors.New("invalid LLM response stream")
 			}
 			if len(items) > 0 {
 				var response map[string]jsontext.Value
 				var output []jsontext.Value
-				if json.Unmarshal(event.Response, &response) != nil {
+				if json.Unmarshal(respCopy, &response) != nil {
 					return nil, errors.New("invalid LLM response stream")
 				}
 				if raw, ok := response["output"]; ok && json.Unmarshal(raw, &output) != nil {
@@ -83,15 +118,19 @@ func readResponseStream(body io.Reader) ([]byte, error) {
 					return json.Marshal(response)
 				}
 			}
-			return event.Response, nil
+			return respCopy, nil
 		case "response.failed", "error":
-			if err := chatGPTErrorCode([]byte(payload)); err != nil {
-				return nil, err
+			coded := chatGPTErrorCode(payload)
+			data.Reset()
+			if coded != nil {
+				return nil, coded
 			}
 			return nil, errors.New("LLM response failed")
 		case "response.incomplete":
+			data.Reset()
 			return nil, errors.New("LLM response incomplete")
 		default:
+			data.Reset()
 			return nil, nil
 		}
 	}
