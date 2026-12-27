@@ -1054,7 +1054,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 						}
 						n.mu.Unlock()
 						if len(tail) > 0 {
-							if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), tail...)); err != nil {
+							if err := n.down(ctx, k, frameAudio(audioStream, tail)); err != nil {
 								return err
 							}
 						}
@@ -1901,12 +1901,14 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			n.recordTurnMetric(p, result.Route, text, true, specHit, decideMS, turnStarted, firstDelta, firstTTS)
 			return
 		}
+		var cancelErrCh chan error
 		if p.gated && !p.streaming {
-			if err := n.sendCancel(p.ctx, p.id); err != nil {
-				return
-			}
+			cancelErrCh = make(chan error, 1)
+			n.wg.Go(func() {
+				cancelErrCh <- n.sendCancel(p.ctx, p.id)
+			})
 		}
-		if err := n.reply(p, result); err != nil {
+		if err := n.replyWithCancel(p, result, cancelErrCh); err != nil {
 			p.cancel()
 			slog.Warn("native_reply_failed", "request", p.reqTag())
 		}
@@ -1922,6 +1924,10 @@ func (n *Native) sendCancel(ctx context.Context, id string) error {
 	return n.up(ctx, websocket.MessageBinary, b)
 }
 func (n *Native) reply(p *nativeRequest, result Resolution) error {
+	return n.replyWithCancel(p, result, nil)
+}
+
+func (n *Native) replyWithCancel(p *nativeRequest, result Resolution, cancelErrCh <-chan error) error {
 	text := result.Answer
 	voice := text
 	speech := result.speech
@@ -1971,6 +1977,11 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 		return err
 	}
 	n.captureDelivered(p, text, true, silentPlayback || hasActionDirectives(answer.Response.Directives), true)
+	if cancelErrCh != nil {
+		if err := <-cancelErrCh; err != nil {
+			return err
+		}
+	}
 	if silentPlayback {
 		return nil
 	}
@@ -2195,14 +2206,19 @@ func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.
 		return
 	}
 	fields := strings.Fields(norm)
+	if aggFinal {
+		if len(fields) == 0 || utf8.RuneCountInString(norm) < 4 {
+			p.specCandidate = norm
+			p.specPartialN = 0
+			return
+		}
+		p.specCandidate = norm
+		n.wg.Go(func() { n.tryLaunchSpeculative(p, cand, norm, canon, true) })
+		return
+	}
 	if len(fields) < 2 || utf8.RuneCountInString(norm) < 8 {
 		p.specCandidate = norm
 		p.specPartialN = 0
-		return
-	}
-	if aggFinal {
-		p.specCandidate = norm
-		n.wg.Go(func() { n.tryLaunchSpeculative(p, cand, norm, canon, true) })
 		return
 	}
 	if incompleteSpecTailWords[fields[len(fields)-1]] {

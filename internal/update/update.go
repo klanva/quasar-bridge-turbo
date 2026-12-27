@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/skrashevich/quasar-bridge/internal/localfile"
@@ -31,7 +32,9 @@ const latestURL = "https://api.github.com/repos/klanva/quasar-bridge-turbo/relea
 const maxArchive = 32 << 20
 const maxExtracted = 96 << 20
 
-var stableVersion = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+var getStableVersion = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+})
 
 type Status struct {
 	CurrentVersion           string `json:"current_version"`
@@ -72,7 +75,7 @@ func New(configPath string) *Updater {
 	// Older releases already ship VERSION next to the launcher scripts.
 	if u.currentVersion == "dev" && filepath.Base(filepath.Dir(executable)) == "bin" {
 		if data, _, err := localfile.Read(filepath.Join(filepath.Dir(filepath.Dir(executable)), "VERSION"), localfile.NoFollow, 4096); err == nil {
-			if version := strings.TrimSpace(string(data)); stableVersion.MatchString(version) {
+			if version := strings.TrimSpace(string(data)); getStableVersion().MatchString(version) {
 				u.currentVersion = version
 			}
 		}
@@ -99,11 +102,11 @@ func (u *Updater) Check(ctx context.Context) (Status, error) {
 		if err != nil {
 			return Status{}, err
 		}
-	} else if json.Unmarshal(data, &release) != nil || release.Draft || release.Prerelease || !strings.HasPrefix(release.Tag, "v") || !stableVersion.MatchString(release.Tag) {
+	} else if json.Unmarshal(data, &release) != nil || release.Draft || release.Prerelease || !strings.HasPrefix(release.Tag, "v") || !getStableVersion().MatchString(release.Tag) {
 		return Status{}, errors.New("GitHub did not return a valid stable release")
 	}
-	current := stableVersion.FindStringSubmatch(u.currentVersion)
-	latest := stableVersion.FindStringSubmatch(release.Tag)
+	current := getStableVersion().FindStringSubmatch(u.currentVersion)
+	latest := getStableVersion().FindStringSubmatch(release.Tag)
 	status := Status{CurrentVersion: u.currentVersion, CurrentVersionKnown: current != nil, LatestVersion: strings.TrimPrefix(release.Tag, "v"), ReleaseURL: repository + "/releases/tag/" + release.Tag}
 	if current != nil {
 		for i := 1; i <= 3; i++ {
@@ -145,7 +148,7 @@ func (u *Updater) latestReleaseTag(ctx context.Context) (string, error) {
 		return "", errors.New("invalid GitHub latest release redirect")
 	}
 	tag, ok := strings.CutPrefix(location.Path, "/klanva/quasar-bridge-turbo/releases/tag/")
-	if !ok || !strings.HasPrefix(tag, "v") || !stableVersion.MatchString(tag) {
+	if !ok || !strings.HasPrefix(tag, "v") || !getStableVersion().MatchString(tag) {
 		return "", errors.New("GitHub latest release redirect is not a stable bridge release")
 	}
 	return tag, nil
@@ -155,7 +158,7 @@ func (u *Updater) installState() (string, error) {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "arm64" && runtime.GOARCH != "arm" || os.Geteuid() != 0 {
 		return "", errors.New("automatic installation requires a standalone Linux ARM64/ARMv7 speaker running as root")
 	}
-	if !stableVersion.MatchString(u.currentVersion) {
+	if !getStableVersion().MatchString(u.currentVersion) {
 		return "", errors.New("current version is unknown; update development builds manually")
 	}
 	return standaloneState(u.executable, u.configPath)
@@ -262,7 +265,7 @@ func (u *Updater) fetch(ctx context.Context, url string, limit int64) ([]byte, e
 }
 
 func (u *Updater) prepare(ctx context.Context, stage, tag, arch string) error {
-	if !strings.HasPrefix(tag, "v") || !stableVersion.MatchString(tag) || arch != "arm64" && arch != "armv7" {
+	if !strings.HasPrefix(tag, "v") || !getStableVersion().MatchString(tag) || arch != "arm64" && arch != "armv7" {
 		return errors.New("invalid release or architecture")
 	}
 	name := "quasar-bridge-linux-" + arch + ".tar.gz"

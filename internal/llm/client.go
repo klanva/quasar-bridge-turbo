@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -74,7 +75,9 @@ type Client struct {
 	SubscriptionModel func() string
 }
 
-var serviceMarkup = regexp.MustCompile(`(?i)(?:</?[|｜]|<\s*/?\s*(?:[\w.-]+:)?(?:(?:tool_calls?|function_calls?|tool_responses?|tool_results?|think(?:ing)?|analysis|reasoning(?:_content)?)\b|(?:function|parameter|invoke)(?:\s*=|\s+|\s*>|$)))`)
+var getServiceMarkup = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(?:</?[|｜]|<\s*/?\s*(?:[\w.-]+:)?(?:(?:tool_calls?|function_calls?|tool_responses?|tool_results?|think(?:ing)?|analysis|reasoning(?:_content)?)\b|(?:function|parameter|invoke)(?:\s*=|\s+|\s*>|$)))`)
+})
 
 // ValidateAnswer rejects service markup rather than speaking unexecuted calls
 // or internal reasoning. Structured planning bypasses this speech check.
@@ -82,7 +85,7 @@ func ValidateAnswer(text string) error {
 	if strings.IndexByte(text, '<') < 0 {
 		return nil
 	}
-	if serviceMarkup.MatchString(text) {
+	if getServiceMarkup().MatchString(text) {
 		return errors.New("LLM returned service markup instead of a final answer")
 	}
 	return nil

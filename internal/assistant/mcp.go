@@ -57,11 +57,13 @@ type mcpRequestTools struct {
 	calls       map[string]mcpCachedCall
 }
 
-var mcpAliasChars = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+var getMCPAliasChars = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`[^A-Za-z0-9_-]`)
+})
 
 func mcpAlias(server, name string) string {
 	prefix := "mcp__" + server + "__"
-	slug := mcpAliasChars.ReplaceAllString(name, "_")
+	slug := getMCPAliasChars().ReplaceAllString(name, "_")
 	hash := sha256.Sum256([]byte(name))
 	return fmt.Sprintf("%s%s_%x", prefix, slug[:min(len(slug), 64-len(prefix)-9)], hash[:4])
 }

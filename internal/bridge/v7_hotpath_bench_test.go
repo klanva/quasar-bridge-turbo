@@ -67,7 +67,7 @@ func BenchmarkRoutingPolicyMatchMiss(b *testing.B) {
 	const query = "Объясни пожалуйста простыми словами почему небо кажется синим днём"
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, ok := builtInRouting.match(query, ""); ok {
+		if _, ok := getBuiltInRouting().match(query, ""); ok {
 			b.Fatal("unexpected match")
 		}
 	}

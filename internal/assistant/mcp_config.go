@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,9 +32,15 @@ type MCPServerConfig struct {
 	MaxResultChars      int               `json:"max_result_chars,omitzero"`
 }
 
-var mcpServerName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,19}$`)
-var mcpEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-var mcpHeaderName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+var getMCPServerName = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[a-z][a-z0-9_-]{0,19}$`)
+})
+var getMCPEnvName = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+})
+var getMCPHeaderName = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+})
 
 func (c MCPServerConfig) transport() string {
 	if c.Transport != "" {
@@ -69,7 +76,7 @@ func validateMCP(servers []MCPServerConfig) error {
 	names := map[string]bool{}
 	for i, c := range servers {
 		fail := func(field string) error { return fmt.Errorf("invalid assistant_tools.mcp_servers[%d]: %s", i, field) }
-		if !mcpServerName.MatchString(c.Name) || names[c.Name] {
+		if !getMCPServerName().MatchString(c.Name) || names[c.Name] {
 			return fail("name must be unique and match [a-z][a-z0-9_-]{0,19}")
 		}
 		names[c.Name] = true
@@ -89,12 +96,12 @@ func validateMCP(servers []MCPServerConfig) error {
 				}
 			}
 			for key, value := range c.Env {
-				if !mcpEnvName.MatchString(key) || strings.ContainsRune(value, 0) {
+				if !getMCPEnvName().MatchString(key) || strings.ContainsRune(value, 0) {
 					return fail("invalid env setting")
 				}
 			}
 			for key, name := range c.EnvFrom {
-				if !mcpEnvName.MatchString(key) || !mcpEnvName.MatchString(name) {
+				if !getMCPEnvName().MatchString(key) || !getMCPEnvName().MatchString(name) {
 					return fail("invalid env_from setting")
 				}
 				if _, ok := os.LookupEnv(name); !ok {
@@ -105,20 +112,20 @@ func validateMCP(servers []MCPServerConfig) error {
 			if c.transport() != "streamable_http" && c.transport() != "sse" || (c.URL == "") == (c.URLEnv == "") || c.Command != "" || len(c.Args)+len(c.Env)+len(c.EnvFrom) > 0 {
 				return fail("HTTP transport requires exactly one of url/url_env and no stdio settings")
 			}
-			if c.URLEnv != "" && !mcpEnvName.MatchString(c.URLEnv) {
+			if c.URLEnv != "" && !getMCPEnvName().MatchString(c.URLEnv) {
 				return fail("invalid url_env name")
 			}
 			u, err := url.Parse(c.endpoint())
 			if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
 				return fail("invalid HTTP endpoint or unset url_env")
 			}
-			if c.BearerTokenEnv != "" && (!mcpEnvName.MatchString(c.BearerTokenEnv) || os.Getenv(c.BearerTokenEnv) == "" || strings.ContainsAny(os.Getenv(c.BearerTokenEnv), "\r\n")) {
+			if c.BearerTokenEnv != "" && (!getMCPEnvName().MatchString(c.BearerTokenEnv) || os.Getenv(c.BearerTokenEnv) == "" || strings.ContainsAny(os.Getenv(c.BearerTokenEnv), "\r\n")) {
 				return fail("bearer_token_env is invalid or not set")
 			}
 			seenHeaders := map[string]bool{}
 			for header, name := range c.HeadersEnv {
 				h := textproto.CanonicalMIMEHeaderKey(header)
-				if seenHeaders[h] || !mcpHeaderName.MatchString(header) || h == "Host" || h == "Content-Type" || h == "Accept" || strings.HasPrefix(strings.ToLower(h), "mcp-") || !mcpEnvName.MatchString(name) || os.Getenv(name) == "" || strings.ContainsAny(os.Getenv(name), "\r\n") || h == "Authorization" && c.BearerTokenEnv != "" {
+				if seenHeaders[h] || !getMCPHeaderName().MatchString(header) || h == "Host" || h == "Content-Type" || h == "Accept" || strings.HasPrefix(strings.ToLower(h), "mcp-") || !getMCPEnvName().MatchString(name) || os.Getenv(name) == "" || strings.ContainsAny(os.Getenv(name), "\r\n") || h == "Authorization" && c.BearerTokenEnv != "" {
 					return fail("invalid or unset headers_env setting")
 				}
 				seenHeaders[h] = true

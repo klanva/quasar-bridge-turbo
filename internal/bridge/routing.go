@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 )
@@ -206,6 +207,34 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 	p := &RoutingPolicy{defaultRoute: cfg.DefaultDestination(), classifier: cfg.Classifier, classifierEnabled: cfg.ClassifierEnabled(), refusalEnabled: cfg.Refusal.Enabled}
 	names := map[string]bool{}
 	defaultMusic := defaultMusicFromSiteRule()
+	compiledRegexes := make([]*regexp.Regexp, len(cfg.Rules))
+	regexErrs := make([]error, len(cfg.Rules))
+	regexCount := 0
+	for _, rule := range cfg.Rules {
+		if rule.Match.Regex != "" {
+			regexCount++
+		}
+	}
+	if regexCount > 1 {
+		var wg sync.WaitGroup
+		for j, rule := range cfg.Rules {
+			if rule.Match.Regex == "" {
+				continue
+			}
+			idx, pat := j, rule.Match.Regex
+			wg.Go(func() {
+				compiledRegexes[idx], regexErrs[idx] = regexp.Compile("(?i)" + pat)
+			})
+		}
+		wg.Wait()
+	} else if regexCount == 1 {
+		for j, rule := range cfg.Rules {
+			if rule.Match.Regex != "" {
+				compiledRegexes[j], regexErrs[j] = regexp.Compile("(?i)" + rule.Match.Regex)
+				break
+			}
+		}
+	}
 	for i, rule := range cfg.Rules {
 		fail := func(reason string) (*RoutingPolicy, error) { return nil, fmt.Errorf("routing rule %d: %s", i, reason) }
 		if strings.TrimSpace(rule.Name) == "" || names[rule.Name] {
@@ -247,7 +276,7 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 			r.groups = append(r.groups, terms)
 		}
 		if m.Regex != "" {
-			r.regex, err = regexp.Compile("(?i)" + m.Regex)
+			r.regex, err = compiledRegexes[i], regexErrs[i]
 			if err != nil {
 				return fail("invalid regex")
 			}
@@ -374,10 +403,10 @@ func (p *RoutingPolicy) isRefusal(text string) bool {
 	return false
 }
 
-var builtInRouting = func() *RoutingPolicy {
+var getBuiltInRouting = sync.OnceValue(func() *RoutingPolicy {
 	p, err := CompileRouting(DefaultRoutingConfig())
 	if err != nil {
 		panic(err)
 	}
 	return p
-}()
+})

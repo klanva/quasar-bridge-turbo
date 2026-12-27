@@ -4,63 +4,73 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
 
-var speechSourceLabel = regexp.MustCompile(`(?i)^(?:(?:https?://|www\.)\S+|(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,63}(?::[0-9]+)?(?:[/#?]\S*)?)$`)
-var speechAudio = regexp.MustCompile(`(?i)<speaker\s+[^<>]*\baudio\s*=\s*(?:"[^"]+"|'[^']+')`)
-
 var (
-	reFencedCode      = regexp.MustCompile("(?s)```[a-zA-Z0-9_+-]*[ \\t]*\\r?\\n?(.*?)```")
-	reInlineCode      = regexp.MustCompile("`([^`\\r\\n]+)`")
-	reBoldDouble      = regexp.MustCompile(`\*\*([^*\r\n]+?)\*\*|__([^_\r\n]+?)__`)
-	reStrike          = regexp.MustCompile(`~~([^~\r\n]+?)~~`)
-	reItalicStar      = regexp.MustCompile(`(^|[\s(\[«"'])\*([^*\s][^*\r\n]*?)\*([\s.,!?;:)\]»"']|$)`)
-	reHeading         = regexp.MustCompile(`(?m)^[ \t]*#{1,6}[ \t]+`)
-	reBlockquote      = regexp.MustCompile(`(?m)^[ \t]*>[ \t]+`)
-	reBullet          = regexp.MustCompile(`(?m)^[ \t]*(?:[-*•▪▫–—])[ \t]+`)
-	reHorizontalRule  = regexp.MustCompile(`(?m)^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$`)
-	reCitationBracket = regexp.MustCompile(`【[^】]*】|\[\d{1,3}\]`)
-	reBareDomainParen = regexp.MustCompile(`(?i)\(\s*(?:[\p{L}\p{N}-]+\.)+(?:ru|com|org|net|io|su|rf|рф|gov|edu|info|by|kz|ua|uk|de|fr|jp|cn|ai|dev|app|me|tv|news)\s*\)`)
-	reMathMul         = regexp.MustCompile(`(\d)\s*×\s*(\d)`)
-	reMathDiv         = regexp.MustCompile(`(\d)\s*÷\s*(\d)`)
-	reAbbrItd         = regexp.MustCompile(`(?i)(^|[\s,(«"'])и\s+т\.\s*д\.`)
-	reAbbrTd          = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*д\.`)
-	reAbbrItp         = regexp.MustCompile(`(?i)(^|[\s,(«"'])и\s+т\.\s*п\.`)
-	reAbbrTp          = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*п\.`)
-	reAbbrTe          = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*е\.`)
-	reAbbrKmh         = regexp.MustCompile(`(?i)(^|[\s\d])км/ч(?:\b|$|[\s.,!?;:)])`)
-	reAbbrMs          = regexp.MustCompile(`(?i)(^|[\s\d])м/с(?:\b|$|[\s.,!?;:)])`)
-	reEmptyParens     = regexp.MustCompile(`\(\s*\)`)
-	reUnitRub            = regexp.MustCompile(`(\d+)\s*₽`)
-	reUnitUsdPrefix      = regexp.MustCompile(`\$\s*(\d+)`)
-	reUnitUsdSuffix      = regexp.MustCompile(`(\d+)\s*\$`)
-	reUnitEurPrefix      = regexp.MustCompile(`€\s*(\d+)`)
-	reUnitEurSuffix      = regexp.MustCompile(`(\d+)\s*€`)
-	reUnitDegC           = regexp.MustCompile(`(\d+)\s*°(?:\s*[CС])?(?:\b|$|[\s.,!?;:)])`)
-	reUnitMah            = regexp.MustCompile(`(?i)(\d+)\s*мАч(?:\b|$|[\s.,!?;:)])`)
-	reUnitGhz            = regexp.MustCompile(`(?i)(\d+)\s*ГГц(?:\b|$|[\s.,!?;:)])`)
-	reUnitMhz            = regexp.MustCompile(`(?i)(\d+)\s*МГц(?:\b|$|[\s.,!?;:)])`)
-	reUnitKhz            = regexp.MustCompile(`(?i)(\d+)\s*кГц(?:\b|$|[\s.,!?;:)])`)
-	reUnitHz             = regexp.MustCompile(`(?i)(\d+)\s*Гц(?:\b|$|[\s.,!?;:)])`)
-	reUnitTb             = regexp.MustCompile(`(\d+)\s*(?:ТБ|Тб)(?:\b|$|[\s.,!?;:)])`)
-	reUnitGb             = regexp.MustCompile(`(\d+)\s*(?:ГБ|Гб)(?:\b|$|[\s.,!?;:)])`)
-	reUnitMb             = regexp.MustCompile(`(\d+)\s*(?:МБ|Мб)(?:\b|$|[\s.,!?;:)])`)
-	reUnitKb             = regexp.MustCompile(`(\d+)\s*(?:КБ|Кб)(?:\b|$|[\s.,!?;:)])`)
-	reUnitGbps           = regexp.MustCompile(`(?i)(\d+)\s*Гбит/с(?:\b|$|[\s.,!?;:)])`)
-	reUnitMbps           = regexp.MustCompile(`(?i)(\d+)\s*Мбит/с(?:\b|$|[\s.,!?;:)])`)
-	reUnitKwh            = regexp.MustCompile(`(?i)(\d+)\s*кВт[·*]ч(?:\b|$|[\s.,!?;:)])`)
-	reUnitKw             = regexp.MustCompile(`(?i)(\d+)\s*кВт(?:\b|$|[\s.,!?;:)])`)
-	reUnitW              = regexp.MustCompile(`(\d+)\s*Вт(?:\b|$|[\s.,!?;:)])`)
-	reUnitDb             = regexp.MustCompile(`(?i)(\d+)\s*дБ(?:\b|$|[\s.,!?;:)])`)
-	reUnitFps            = regexp.MustCompile(`(?i)(\d+)\s*fps(?:\b|$|[\s.,!?;:)])`)
-	reAbbrTk             = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*к\.`)
-	reAbbrTo             = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*о\.`)
-	reAbbrDoNe           = regexp.MustCompile(`(?i)(^|[\s,(«"'\d])до\s+н\.\s*э\.`)
-	reAbbrNe             = regexp.MustCompile(`(?i)(^|[\s,(«"'\d])н\.\s*э\.`)
-	reTechPronounce      = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}_])(Wi-?Fi|Bluetooth|AirPlay|ChatGPT|OpenAI|GitHub|USB-C|USB|HDMI|VPN|API|YouTube|Telegram|Spotify|iPhone|iPad|MacBook|macOS|iOS|Android|Windows|Linux|Google|Apple|Python)($|[^\p{L}\p{N}_])`)
-	reTextOnlyLinkNotice = regexp.MustCompile(`(?i)ссылка\s+доступна\s+в\s+текстовом\s+ответе[.!]?`)
+	speechLinkRegexOnce     sync.Once
+	speechMarkdownRegexOnce sync.Once
+	speechUnitRegexOnce     sync.Once
+	speechAbbrevRegexOnce   sync.Once
+	speechTechRegexOnce     sync.Once
+
+	speechSourceLabel *regexp.Regexp
+	speechAudio       *regexp.Regexp
+
+	reFencedCode         *regexp.Regexp
+	reInlineCode         *regexp.Regexp
+	reBoldDouble         *regexp.Regexp
+	reStrike             *regexp.Regexp
+	reItalicStar         *regexp.Regexp
+	reHeading            *regexp.Regexp
+	reBlockquote         *regexp.Regexp
+	reBullet             *regexp.Regexp
+	reHorizontalRule     *regexp.Regexp
+	reCitationBracket    *regexp.Regexp
+	reBareDomainParen    *regexp.Regexp
+	reEmptyParens        *regexp.Regexp
+	reTextOnlyLinkNotice *regexp.Regexp
+
+	reMathMul   *regexp.Regexp
+	reMathDiv   *regexp.Regexp
+	reAbbrItd   *regexp.Regexp
+	reAbbrTd    *regexp.Regexp
+	reAbbrItp   *regexp.Regexp
+	reAbbrTp    *regexp.Regexp
+	reAbbrTe    *regexp.Regexp
+	reAbbrTk    *regexp.Regexp
+	reAbbrTo    *regexp.Regexp
+	reAbbrDoNe  *regexp.Regexp
+	reAbbrNe    *regexp.Regexp
+	reAbbrKmh   *regexp.Regexp
+	reAbbrMs    *regexp.Regexp
+
+	reUnitRub       *regexp.Regexp
+	reUnitUsdPrefix *regexp.Regexp
+	reUnitUsdSuffix *regexp.Regexp
+	reUnitEurPrefix *regexp.Regexp
+	reUnitEurSuffix *regexp.Regexp
+	reUnitDegC      *regexp.Regexp
+	reUnitMah       *regexp.Regexp
+	reUnitGhz       *regexp.Regexp
+	reUnitMhz       *regexp.Regexp
+	reUnitKhz       *regexp.Regexp
+	reUnitHz        *regexp.Regexp
+	reUnitTb        *regexp.Regexp
+	reUnitGb        *regexp.Regexp
+	reUnitMb        *regexp.Regexp
+	reUnitKb        *regexp.Regexp
+	reUnitGbps      *regexp.Regexp
+	reUnitMbps      *regexp.Regexp
+	reUnitKwh       *regexp.Regexp
+	reUnitKw        *regexp.Regexp
+	reUnitW         *regexp.Regexp
+	reUnitDb        *regexp.Regexp
+	reUnitFps       *regexp.Regexp
+
+	reTechPronounce *regexp.Regexp
 
 	speechMathReplacer = strings.NewReplacer(
 		"→", " — ",
@@ -75,6 +85,82 @@ var (
 	)
 )
 
+func initSpeechLinkRegexes() {
+	speechLinkRegexOnce.Do(func() {
+		speechSourceLabel = regexp.MustCompile(`(?i)^(?:(?:https?://|www\.)\S+|(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,63}(?::[0-9]+)?(?:[/#?]\S*)?)$`)
+		speechAudio = regexp.MustCompile(`(?i)<speaker\s+[^<>]*\baudio\s*=\s*(?:"[^"]+"|'[^']+')`)
+	})
+}
+
+func initSpeechMarkdownRegexes() {
+	speechMarkdownRegexOnce.Do(func() {
+		reFencedCode = regexp.MustCompile("(?s)```[a-zA-Z0-9_+-]*[ \\t]*\\r?\\n?(.*?)```")
+		reInlineCode = regexp.MustCompile("`([^`\\r\\n]+)`")
+		reBoldDouble = regexp.MustCompile(`\*\*([^*\r\n]+?)\*\*|__([^_\r\n]+?)__`)
+		reStrike = regexp.MustCompile(`~~([^~\r\n]+?)~~`)
+		reItalicStar = regexp.MustCompile(`(^|[\s(\[«"'])\*([^*\s][^*\r\n]*?)\*([\s.,!?;:)\]»"']|$)`)
+		reHeading = regexp.MustCompile(`(?m)^[ \t]*#{1,6}[ \t]+`)
+		reBlockquote = regexp.MustCompile(`(?m)^[ \t]*>[ \t]+`)
+		reBullet = regexp.MustCompile(`(?m)^[ \t]*(?:[-*•▪▫–—])[ \t]+`)
+		reHorizontalRule = regexp.MustCompile(`(?m)^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$`)
+		reCitationBracket = regexp.MustCompile(`【[^】]*】|\[\d{1,3}\]`)
+		reBareDomainParen = regexp.MustCompile(`(?i)\(\s*(?:[\p{L}\p{N}-]+\.)+(?:ru|com|org|net|io|su|rf|рф|gov|edu|info|by|kz|ua|uk|de|fr|jp|cn|ai|dev|app|me|tv|news)\s*\)`)
+		reEmptyParens = regexp.MustCompile(`\(\s*\)`)
+		reTextOnlyLinkNotice = regexp.MustCompile(`(?i)ссылка\s+доступна\s+в\s+текстовом\s+ответе[.!]?`)
+	})
+}
+
+func initSpeechUnitRegexes() {
+	speechUnitRegexOnce.Do(func() {
+		reUnitRub = regexp.MustCompile(`(\d+)\s*₽`)
+		reUnitUsdPrefix = regexp.MustCompile(`\$\s*(\d+)`)
+		reUnitUsdSuffix = regexp.MustCompile(`(\d+)\s*\$`)
+		reUnitEurPrefix = regexp.MustCompile(`€\s*(\d+)`)
+		reUnitEurSuffix = regexp.MustCompile(`(\d+)\s*€`)
+		reUnitDegC = regexp.MustCompile(`(\d+)\s*°(?:\s*[CС])?(?:\b|$|[\s.,!?;:)])`)
+		reUnitMah = regexp.MustCompile(`(?i)(\d+)\s*мАч(?:\b|$|[\s.,!?;:)])`)
+		reUnitGhz = regexp.MustCompile(`(?i)(\d+)\s*ГГц(?:\b|$|[\s.,!?;:)])`)
+		reUnitMhz = regexp.MustCompile(`(?i)(\d+)\s*МГц(?:\b|$|[\s.,!?;:)])`)
+		reUnitKhz = regexp.MustCompile(`(?i)(\d+)\s*кГц(?:\b|$|[\s.,!?;:)])`)
+		reUnitHz = regexp.MustCompile(`(?i)(\d+)\s*Гц(?:\b|$|[\s.,!?;:)])`)
+		reUnitTb = regexp.MustCompile(`(\d+)\s*(?:ТБ|Тб)(?:\b|$|[\s.,!?;:)])`)
+		reUnitGb = regexp.MustCompile(`(\d+)\s*(?:ГБ|Гб)(?:\b|$|[\s.,!?;:)])`)
+		reUnitMb = regexp.MustCompile(`(\d+)\s*(?:МБ|Мб)(?:\b|$|[\s.,!?;:)])`)
+		reUnitKb = regexp.MustCompile(`(\d+)\s*(?:КБ|Кб)(?:\b|$|[\s.,!?;:)])`)
+		reUnitGbps = regexp.MustCompile(`(?i)(\d+)\s*Гбит/с(?:\b|$|[\s.,!?;:)])`)
+		reUnitMbps = regexp.MustCompile(`(?i)(\d+)\s*Мбит/с(?:\b|$|[\s.,!?;:)])`)
+		reUnitKwh = regexp.MustCompile(`(?i)(\d+)\s*кВт[·*]ч(?:\b|$|[\s.,!?;:)])`)
+		reUnitKw = regexp.MustCompile(`(?i)(\d+)\s*кВт(?:\b|$|[\s.,!?;:)])`)
+		reUnitW = regexp.MustCompile(`(\d+)\s*Вт(?:\b|$|[\s.,!?;:)])`)
+		reUnitDb = regexp.MustCompile(`(?i)(\d+)\s*дБ(?:\b|$|[\s.,!?;:)])`)
+		reUnitFps = regexp.MustCompile(`(?i)(\d+)\s*fps(?:\b|$|[\s.,!?;:)])`)
+	})
+}
+
+func initSpeechAbbrevRegexes() {
+	speechAbbrevRegexOnce.Do(func() {
+		reMathMul = regexp.MustCompile(`(\d)\s*×\s*(\d)`)
+		reMathDiv = regexp.MustCompile(`(\d)\s*÷\s*(\d)`)
+		reAbbrItd = regexp.MustCompile(`(?i)(^|[\s,(«"'])и\s+т\.\s*д\.`)
+		reAbbrTd = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*д\.`)
+		reAbbrItp = regexp.MustCompile(`(?i)(^|[\s,(«"'])и\s+т\.\s*п\.`)
+		reAbbrTp = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*п\.`)
+		reAbbrTe = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*е\.`)
+		reAbbrTk = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*к\.`)
+		reAbbrTo = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*о\.`)
+		reAbbrDoNe = regexp.MustCompile(`(?i)(^|[\s,(«"'\d])до\s+н\.\s*э\.`)
+		reAbbrNe = regexp.MustCompile(`(?i)(^|[\s,(«"'\d])н\.\s*э\.`)
+		reAbbrKmh = regexp.MustCompile(`(?i)(^|[\s\d])км/ч(?:\b|$|[\s.,!?;:)])`)
+		reAbbrMs = regexp.MustCompile(`(?i)(^|[\s\d])м/с(?:\b|$|[\s.,!?;:)])`)
+	})
+}
+
+func initSpeechTechRegex() {
+	speechTechRegexOnce.Do(func() {
+		reTechPronounce = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}_])(Wi-?Fi|Bluetooth|AirPlay|ChatGPT|OpenAI|GitHub|USB-C|USB|HDMI|VPN|API|YouTube|Telegram|Spotify|iPhone|iPad|MacBook|macOS|iOS|Android|Windows|Linux|Google|Apple|Python)($|[^\p{L}\p{N}_])`)
+	})
+}
+
 // speechText leaves the displayed answer and dialogue history to the caller.
 func speechText(text string) string {
 	stripped, changed := speechLinks(text, 0)
@@ -85,7 +171,7 @@ func speechText(text string) string {
 	stripped = speechSpacing(sanitized)
 	if !speechReadable(stripped) {
 		if changed {
-			return strings.Join(ttsMarkup.FindAllString(stripped, -1), "")
+			return strings.Join(getTTSMarkup().FindAllString(stripped, -1), "")
 		}
 		return stripped
 	}
@@ -167,7 +253,7 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 	var tags []string
 	protected := text
 	if mask&fAnglePlus != 0 {
-		protected = ttsMarkup.ReplaceAllStringFunc(text, func(m string) string {
+		protected = getTTSMarkup().ReplaceAllStringFunc(text, func(m string) string {
 			// Stress marks like "+о" should not be hidden as placeholders.
 			if strings.HasPrefix(m, "+") {
 				return m
@@ -180,6 +266,7 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 
 	s := protected
 	if mask&fBacktick != 0 {
+		initSpeechMarkdownRegexes()
 		if strings.Contains(s, "```") {
 			s = reFencedCode.ReplaceAllString(s, " $1 ")
 		}
@@ -189,46 +276,58 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 		}
 	}
 	if mask&(fStar|fUnder) != 0 && (strings.Contains(s, "**") || strings.Contains(s, "__")) {
+		initSpeechMarkdownRegexes()
 		s = reBoldDouble.ReplaceAllString(s, "$1$2")
 	}
 	if mask&fTilde != 0 && strings.Contains(s, "~~") {
+		initSpeechMarkdownRegexes()
 		s = reStrike.ReplaceAllString(s, "$1")
 	}
 	if mask&fStar != 0 && strings.ContainsRune(s, '*') {
+		initSpeechMarkdownRegexes()
 		s = reItalicStar.ReplaceAllString(s, "$1$2$3")
 	}
 	if mask&fHash != 0 {
+		initSpeechMarkdownRegexes()
 		s = reHeading.ReplaceAllString(s, "")
 	}
 	if mask&fGT != 0 {
+		initSpeechMarkdownRegexes()
 		s = reBlockquote.ReplaceAllString(s, "")
 	}
 	if mask&(fDash|fStar|fUnder) != 0 && (strings.Contains(s, "---") || strings.Contains(s, "***") || strings.Contains(s, "___")) {
+		initSpeechMarkdownRegexes()
 		s = reHorizontalRule.ReplaceAllString(s, "")
 	}
 	if mask&(fDash|fStar|fByte3Plus) != 0 {
 		if mask&(fDash|fStar) != 0 || strings.ContainsAny(s, "•▪▫–—") {
+			initSpeechMarkdownRegexes()
 			s = reBullet.ReplaceAllString(s, "")
 		}
 	}
 
 	if hasLinkNoticeCandidate(s) {
+		initSpeechMarkdownRegexes()
 		s = reTextOnlyLinkNotice.ReplaceAllString(s, " ")
 	}
 	if mask&(fBracket|fByte3Plus) != 0 && (mask&fBracket != 0 || strings.ContainsRune(s, '【')) {
+		initSpeechMarkdownRegexes()
 		s = reCitationBracket.ReplaceAllString(s, " ")
 	}
 	if mask&fParen != 0 {
+		initSpeechMarkdownRegexes()
 		s = reBareDomainParen.ReplaceAllString(s, " ")
 		s = reEmptyParens.ReplaceAllString(s, " ")
 	}
 	if mask&fDigit != 0 {
 		if mask&fByte3Plus != 0 && strings.ContainsRune(s, '₽') {
+			initSpeechUnitRegexes()
 			s = reUnitRub.ReplaceAllStringFunc(s, func(m string) string {
 				return replacePluralUnit(m, reUnitRub, "рубль", "рубля", "рублей")
 			})
 		}
 		if mask&fDollar != 0 {
+			initSpeechUnitRegexes()
 			s = reUnitUsdPrefix.ReplaceAllStringFunc(s, func(m string) string {
 				return replacePluralUnit(m, reUnitUsdPrefix, "доллар", "доллара", "долларов")
 			})
@@ -237,10 +336,12 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 			})
 		}
 		if mask&fByte3Plus != 0 && strings.ContainsRune(s, '€') {
+			initSpeechUnitRegexes()
 			s = reUnitEurPrefix.ReplaceAllString(s, "$1 евро")
 			s = reUnitEurSuffix.ReplaceAllString(s, "$1 евро")
 		}
 		if mask&fC2C3 != 0 && strings.ContainsRune(s, '°') {
+			initSpeechUnitRegexes()
 			s = reUnitDegC.ReplaceAllStringFunc(s, func(m string) string {
 				return replacePluralUnitPreserveSuffix(m, reUnitDegC, "градус", "градуса", "градусов")
 			})
@@ -248,33 +349,41 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 		if strings.ContainsAny(s, "ГМТКВгмтквдfF") {
 			lower := strings.ToLower(s)
 			if strings.Contains(lower, "мач") {
+				initSpeechUnitRegexes()
 				s = reUnitMah.ReplaceAllStringFunc(s, func(m string) string {
 					return replaceUnitPreserve(m, "мач", "миллиампер часов")
 				})
 			}
 			if strings.Contains(lower, "гц") {
+				initSpeechUnitRegexes()
 				s = reUnitGhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "ггц", "гигагерц") })
 				s = reUnitMhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мгц", "мегагерц") })
 				s = reUnitKhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "кгц", "килогерц") })
 				s = reUnitHz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гц", "герц") })
 			}
 			if strings.Contains(lower, "бит/с") {
+				initSpeechUnitRegexes()
 				s = reUnitGbps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гбит/с", "гигабит в секунду") })
 				s = reUnitMbps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мбит/с", "мегабит в секунду") })
 			}
 			if strings.Contains(s, "ТБ") || strings.Contains(s, "Тб") {
+				initSpeechUnitRegexes()
 				s = reUnitTb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "тб", "терабайт") })
 			}
 			if strings.Contains(s, "ГБ") || strings.Contains(s, "Гб") {
+				initSpeechUnitRegexes()
 				s = reUnitGb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гб", "гигабайт") })
 			}
 			if strings.Contains(s, "МБ") || strings.Contains(s, "Мб") {
+				initSpeechUnitRegexes()
 				s = reUnitMb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мб", "мегабайт") })
 			}
 			if strings.Contains(s, "КБ") || strings.Contains(s, "Кб") {
+				initSpeechUnitRegexes()
 				s = reUnitKb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "кб", "килобайт") })
 			}
 			if strings.Contains(lower, "вт") {
+				initSpeechUnitRegexes()
 				s = reUnitKwh.ReplaceAllStringFunc(s, func(m string) string {
 					if strings.ContainsRune(m, '·') {
 						return replaceUnitPreserve(m, "квт·ч", "киловатт-часов")
@@ -285,9 +394,11 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 				s = reUnitW.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "вт", "ватт") })
 			}
 			if strings.Contains(lower, "дб") {
+				initSpeechUnitRegexes()
 				s = reUnitDb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "дб", "децибел") })
 			}
 			if strings.Contains(lower, "fps") {
+				initSpeechUnitRegexes()
 				s = reUnitFps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "fps", "кадров в секунду") })
 			}
 		}
@@ -298,9 +409,11 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 
 	if mask&(fC2C3|fByte3Plus) != 0 && strings.ContainsAny(s, "→←↔⇒≈≠≤≥×÷•") {
 		if mask&fC2C3 != 0 && strings.ContainsRune(s, '×') {
+			initSpeechAbbrevRegexes()
 			s = reMathMul.ReplaceAllString(s, "$1 умножить на $2")
 		}
 		if mask&fC2C3 != 0 && strings.ContainsRune(s, '÷') {
+			initSpeechAbbrevRegexes()
 			s = reMathDiv.ReplaceAllString(s, "$1 разделить на $2")
 		}
 		s = speechMathReplacer.Replace(s)
@@ -314,6 +427,7 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 
 	if mask&fDot != 0 {
 		if strings.Contains(s, "т.") || strings.Contains(s, "Т.") {
+			initSpeechAbbrevRegexes()
 			s = replaceDotAbbrev(s, reAbbrItd, "и так далее")
 			s = replaceDotAbbrev(s, reAbbrTd, "так далее")
 			s = replaceDotAbbrev(s, reAbbrItp, "и тому подобное")
@@ -323,17 +437,20 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 			s = reAbbrTo.ReplaceAllString(s, "${1}таким образом")
 		}
 		if strings.Contains(s, "н.") || strings.Contains(s, "Н.") {
+			initSpeechAbbrevRegexes()
 			s = replaceDotAbbrev(s, reAbbrDoNe, "до нашей эры")
 			s = replaceDotAbbrev(s, reAbbrNe, "нашей эры")
 		}
 	}
 	if mask&fSlash != 0 {
 		if strings.Contains(s, "/ч") || strings.Contains(s, "/Ч") {
+			initSpeechAbbrevRegexes()
 			s = reAbbrKmh.ReplaceAllStringFunc(s, func(m string) string {
 				return replaceUnitPreserve(m, "км/ч", "километров в час")
 			})
 		}
 		if strings.Contains(s, "/с") || strings.Contains(s, "/С") {
+			initSpeechAbbrevRegexes()
 			s = reAbbrMs.ReplaceAllStringFunc(s, func(m string) string {
 				return replaceUnitPreserve(m, "м/с", "метров в секунду")
 			})
@@ -472,6 +589,7 @@ func hasASCIIAlpha(s string) bool {
 }
 
 func replaceTechPronunciation(s string) string {
+	initSpeechTechRegex()
 	// Loop up to 2 passes so adjacent matches separated by one space both transform.
 	for range 2 {
 		locs := reTechPronounce.FindAllStringSubmatchIndex(s, -1)
@@ -640,6 +758,7 @@ func speechLinks(text string, depth int) (string, bool) {
 				if open == '[' && destinationStart < len(text) && text[destinationStart] == '(' {
 					if destination := speechPairEnd(text, destinationStart, '(', ')', &budget); destination > end {
 						label := text[i+1 : end]
+						initSpeechLinkRegexes()
 						if speechSourceLabel.MatchString(strings.TrimSpace(label)) {
 							out.WriteByte(' ')
 						} else {
@@ -658,7 +777,9 @@ func speechLinks(text string, depth int) (string, bool) {
 						out.WriteString(inner)
 						out.WriteByte(close)
 					} else {
-						out.WriteString(strings.Join(ttsMarkup.FindAllString(inner, -1), ""))
+						if strings.ContainsAny(inner, "<+") {
+							out.WriteString(strings.Join(getTTSMarkup().FindAllString(inner, -1), ""))
+						}
 						out.WriteByte(' ')
 					}
 				} else {
@@ -754,10 +875,11 @@ func speechAngleEnd(text string, start int, budget *int) int {
 func speechReadable(text string) bool {
 	plain := text
 	if strings.ContainsAny(text, "<+") {
+		initSpeechLinkRegexes()
 		if speechAudio.MatchString(text) {
 			return true
 		}
-		plain = ttsMarkup.ReplaceAllString(text, "$1")
+		plain = getTTSMarkup().ReplaceAllString(text, "$1")
 	}
 	return strings.ContainsFunc(plain, func(r rune) bool {
 		return !unicode.IsSpace(r) && !unicode.IsPunct(r) && !unicode.IsControl(r)

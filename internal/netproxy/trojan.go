@@ -157,7 +157,7 @@ func NewHTTPClient(cfg Config) *http.Client {
 		// Native HTTP/2 PING frames keep the Trojan-TLS tunnel warm and detect
 		// silent NAT drops without sending periodic unauthenticated HTTP probes.
 		h2t.ReadIdleTimeout = 20 * time.Second
-		h2t.PingTimeout = 3 * time.Second
+		h2t.PingTimeout = 2 * time.Second
 		h2t.WriteByteTimeout = 10 * time.Second
 		h2t.MaxReadFrameSize = 32 << 10
 		h2t.StrictMaxConcurrentStreams = true
@@ -240,7 +240,11 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 	go func() {
 		defer wakeWarmActive.Store(false)
 		for attempt := range 2 {
-			reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			timeout := 1200 * time.Millisecond
+			if attempt > 0 {
+				timeout = 4 * time.Second
+			}
+			reqCtx, cancel := context.WithTimeout(ctx, timeout)
 			req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
 			if err != nil {
 				cancel()

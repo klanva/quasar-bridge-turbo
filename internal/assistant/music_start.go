@@ -7,13 +7,16 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/skrashevich/quasar-bridge/internal/webaddress"
 )
 
-var musicSourceSeparator = regexp.MustCompile(`(?i)(?:^|\s+)(?:со|с|на)(?:\s+(?:сайта|сайте|страницы|странице))?`)
+var getMusicSourceSeparator = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(?:^|\s+)(?:со|с|на)(?:\s+(?:сайта|сайте|страницы|странице))?`)
+})
 
 // CanStartMusic recognizes a current explicit command without consulting history.
 func (t *Tools) CanStartMusic(text string) bool {
@@ -47,7 +50,7 @@ func musicStartRequest(text string) (source, title string, named bool) {
 		}
 		return "", "", false
 	}
-	separators := musicSourceSeparator.FindAllStringIndex(rest, -1)
+	separators := getMusicSourceSeparator().FindAllStringIndex(rest, -1)
 	for i := len(separators) - 1; i >= 0; i-- {
 		separator := separators[i]
 		if separator[1] < len(rest) {
@@ -61,7 +64,7 @@ func musicStartRequest(text string) (source, title string, named bool) {
 			return source, title, title != ""
 		}
 	}
-	if address := explicitURL.FindStringIndex(rest); address != nil {
+	if address := getExplicitURL().FindStringIndex(rest); address != nil {
 		title := strings.TrimSpace(rest[:address[0]])
 		return musicRequestSource(rest[address[0]:]), title, title != ""
 	}
@@ -75,7 +78,7 @@ func musicStartRequest(text string) (source, title string, named bool) {
 }
 
 func musicRequestSource(text string) string {
-	source := strings.TrimRight(explicitURL.FindString(webaddress.Normalize(text)), ".,!?;:)]}")
+	source := strings.TrimRight(getExplicitURL().FindString(webaddress.Normalize(text)), ".,!?;:)]}")
 	u, err := url.Parse(source)
 	if err != nil || len(source) > 2048 || validateWebURL(u) != nil || u.Fragment != "" {
 		return ""

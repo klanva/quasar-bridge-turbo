@@ -286,7 +286,7 @@ func TestDefaultTTSRuleLeavesOtherRequestsToExistingRoutes(t *testing.T) {
 		{"Включи музыку", "yandex"},
 		{"Включи свет", "home"},
 	} {
-		d := builtInRouting.Preview(tc.text, "")
+		d := getBuiltInRouting().Preview(tc.text, "")
 		if d.Route != tc.route || d.Rule == "tts_markup" {
 			t.Errorf("%q: %+v, want route %s", tc.text, d, tc.route)
 		}

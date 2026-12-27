@@ -1,6 +1,9 @@
 package update
 
-import "regexp"
+import (
+	"regexp"
+	"sync"
+)
 
 const requestPrefix = `^\s*(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:спроси\s+(?:нейросеть|свою\s+модель)[:,\s]+)?`
 const checkRequest = `(?:проверь(?:те)?\s+(?:наличие\s+)?обновлени[яй]|есть\s+ли\s+(?:новые\s+)?обновления|доступны\s+ли\s+(?:новые\s+)?обновления)`
@@ -13,6 +16,8 @@ const requestSuffix = `(?:[,.\s!?]+пожалуйста)?[,.\s!?]*$`
 // cannot accidentally become a bridge update.
 const RequestPattern = requestPrefix + `(?:` + checkRequest + `|` + installRequest + `)` + requestTarget + requestSuffix
 
-var checkRequestPattern = regexp.MustCompile(`(?i)` + requestPrefix + checkRequest + requestTarget + requestSuffix)
+var getCheckRequestPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)` + requestPrefix + checkRequest + requestTarget + requestSuffix)
+})
 
-func IsCheckRequest(text string) bool { return checkRequestPattern.MatchString(text) }
+func IsCheckRequest(text string) bool { return getCheckRequestPattern().MatchString(text) }

@@ -5,21 +5,45 @@ package configvoice
 import (
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
 )
 
-var request = regexp.MustCompile(`(?i)(?:(?:quasar|qwazar|quazar)[\s-]*bridge|квазар[\s-]*(?:бридж|блич|брич)|(?:настрой[а-яё]*|конфигурац[а-яё]*|перезапуст[а-яё]*|перезапуск)[\sа-яё]{0,40}(?:мост[а-яё]*|бридж[а-яё]*))`)
+var (
+	reqRegexOnce            sync.Once
+	requestRe               *regexp.Regexp
+	followupRe              *regexp.Regexp
+	modelFollowupRe         *regexp.Regexp
+	routingFollowupRe       *regexp.Regexp
+	routingMutationFollowup *regexp.Regexp
+)
 
-// Only elliptical questions inherit the subject. An explicit object such as
-// "настройки телевизора" must go through its normal routing rules.
-var followup = regexp.MustCompile(`^(?:а\s+)?(?:(?:расскажи|покажи|перечисли|назови|скажи)\s+)?(?:какие\s+)?(?:у тебя\s+)?(?:есть\s+)?(?:текущие\s+)?(?:настройки|функции|утилиты|инструменты|параметры)(?:\s+(?:сейчас|есть|включены|выключены|доступны|активны|установлены|используются|у тебя))*$`)
-var modelFollowup = regexp.MustCompile(`^(?:а\s+)?(?:какая|какую)\s+модель(?:\s+(?:сейчас|выбрана|настроена|используется|используешь|у тебя))*$`)
-var routingFollowup = regexp.MustCompile(`^(?:а\s+)?(?:(?:покажи|перечисли|назови|расскажи)\s+)?(?:какие\s+)?(?:у тебя\s+)?(?:есть\s+)?(?:текущие\s+)?(?:правила|маршруты)(?:\s+(?:сейчас|есть|включены|выключены|доступны|активны|действуют|установлены))*$`)
-var routingMutationFollowup = regexp.MustCompile(`^(?:а\s+)?(?:включи|отключи|выключи|удали|измени|поменяй|перемести|передвинь|поставь)\s+(?:это\s+)?правило(?:\s+.*)?$`)
+func initRequestRegexes() {
+	reqRegexOnce.Do(func() {
+		requestRe = regexp.MustCompile(`(?i)(?:(?:quasar|qwazar|quazar)[\s-]*bridge|квазар[\s-]*(?:бридж|блич|брич)|(?:настрой[а-яё]*|конфигурац[а-яё]*|перезапуст[а-яё]*|перезапуск)[\sа-яё]{0,40}(?:мост[а-яё]*|бридж[а-яё]*))`)
+		followupRe = regexp.MustCompile(`^(?:а\s+)?(?:(?:расскажи|покажи|перечисли|назови|скажи)\s+)?(?:какие\s+)?(?:у тебя\s+)?(?:есть\s+)?(?:текущие\s+)?(?:настройки|функции|утилиты|инструменты|параметры)(?:\s+(?:сейчас|есть|включены|выключены|доступны|активны|установлены|используются|у тебя))*$`)
+		modelFollowupRe = regexp.MustCompile(`^(?:а\s+)?(?:какая|какую)\s+модель(?:\s+(?:сейчас|выбрана|настроена|используется|используешь|у тебя))*$`)
+		routingFollowupRe = regexp.MustCompile(`^(?:а\s+)?(?:(?:покажи|перечисли|назови|расскажи)\s+)?(?:какие\s+)?(?:у тебя\s+)?(?:есть\s+)?(?:текущие\s+)?(?:правила|маршруты)(?:\s+(?:сейчас|есть|включены|выключены|доступны|активны|действуют|установлены))*$`)
+		routingMutationFollowup = regexp.MustCompile(`^(?:а\s+)?(?:включи|отключи|выключи|удали|измени|поменяй|перемести|передвинь|поставь)\s+(?:это\s+)?правило(?:\s+.*)?$`)
+	})
+}
 
-func IsRequest(text string) bool { return request.MatchString(text) || IsRoutingRequest(text) }
+func hasBridgeRequestHint(lower string) bool {
+	return strings.Contains(lower, "bridge") || strings.Contains(lower, "квазар") || strings.Contains(lower, "мост") || strings.Contains(lower, "бридж")
+}
+
+func IsRequest(text string) bool {
+	lower := strings.ToLower(text)
+	if hasBridgeRequestHint(lower) {
+		initRequestRegexes()
+		if requestRe.MatchString(text) {
+			return true
+		}
+	}
+	return IsRoutingRequest(text)
+}
 
 // A request about directing questions is administration, rather than a request
 // to execute the weather/home/media example embedded inside that question.
@@ -28,8 +52,11 @@ func IsRoutingRequest(text string) bool {
 	if strings.Contains(text, "классификатор") {
 		return true
 	}
-	if (strings.Contains(text, "правил") || strings.Contains(text, "маршрут")) && request.MatchString(text) {
-		return true
+	if (strings.Contains(text, "правил") || strings.Contains(text, "маршрут")) && hasBridgeRequestHint(text) {
+		initRequestRegexes()
+		if requestRe.MatchString(text) {
+			return true
+		}
 	}
 	if strings.Contains(text, "маршрутизац") && (strings.Contains(text, "правил") || strings.Contains(text, "запрос") || strings.Contains(text, "настрой")) {
 		return true
@@ -48,7 +75,8 @@ func RoutingInConversation(text string, earlier []llm.Message) bool {
 		return true
 	}
 	text = dialogue.Normalize(text)
-	if !routingFollowup.MatchString(text) && !routingMutationFollowup.MatchString(text) {
+	initRequestRegexes()
+	if !routingFollowupRe.MatchString(text) && !routingMutationFollowup.MatchString(text) {
 		return false
 	}
 	for i := len(earlier) - 1; i >= 0; i-- {
@@ -59,7 +87,7 @@ func RoutingInConversation(text string, earlier []llm.Message) bool {
 			return true
 		}
 		previous := dialogue.Normalize(earlier[i].Content)
-		if !routingFollowup.MatchString(previous) && !routingMutationFollowup.MatchString(previous) && !dialogue.IsFollowup(previous) {
+		if !routingFollowupRe.MatchString(previous) && !routingMutationFollowup.MatchString(previous) && !dialogue.IsFollowup(previous) {
 			return false
 		}
 	}
@@ -72,7 +100,8 @@ func isFollowup(text string) bool {
 	case "подробнее", "расскажи подробнее", "а подробнее", "продолжай", "повтори":
 		return true
 	}
-	return followup.MatchString(text) || modelFollowup.MatchString(text)
+	initRequestRegexes()
+	return followupRe.MatchString(text) || modelFollowupRe.MatchString(text)
 }
 
 // InConversation receives earlier messages, excluding the current user turn.

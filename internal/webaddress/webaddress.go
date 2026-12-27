@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -26,18 +27,50 @@ const spokenLabel = `(?:` + spokenChunk + `(?:\s+` + spokenChunk + `)+|` + label
 const spokenDomain = spokenLabel + `(?:` + spokenDot + spokenLabel + `)*` + spokenDot + `(?:с\s+ю|эс\s+ю|эр\s+ю|[\p{L}]{2,63})`
 const addressTail = `(?::[0-9]{1,5})?(?:[/?#]` + pathToken + `)?` + spokenPath
 
-var addresses = regexp.MustCompile(`(?i)https?://` + pathToken + spokenPath + `|(?:` + spokenDomain + `|` + writtenDomain + `)` + addressTail)
-var dots = regexp.MustCompile(`(?i)` + spokenDot)
-var slashes = regexp.MustCompile(`(?i)` + spokenSlash)
-var absoluteAddress = regexp.MustCompile(`(?i)https?://`)
-var spokenSourceCue = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(?:сайт(?:а|е)?|страниц(?:а|ы|е)|ссылк(?:а|е|и)|адрес(?:а|у)?)\s+`)
-var shortSpokenChunk = regexp.MustCompile(`(?i)^` + spokenChunk + `$`)
-var playbackVerb = regexp.MustCompile(`(?i)(?:^|[\s,;:])(?:включи(?:те)?|проиграй(?:те)?|воспроизведи(?:те)?|поставь(?:те)?|запусти(?:те)?|сыграй(?:те)?)(?:\s|$)`)
-var musicNegation = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])не\s+(?:включ|проигр|воспроиз|став|постав|запус|сыгр|надо|нужно|хочу)`)
-var musicStartCommand = regexp.MustCompile(`(?i)^(?:(?:алиса|пожалуйста|спроси нейросеть|спроси свою модель)[\s,;:]+)*(?:включи(?:те)?|проиграй(?:те)?|воспроизведи(?:те)?|поставь(?:те)?|запусти(?:те)?|сыграй(?:те)?)(?:\s|$)`)
-var musicTitleNoun = regexp.MustCompile(`(?i)^(?:(?:пожалуйста|мне)[\s,;:]+)*(?:трек|песню|песня)(?:\s+|$)`)
-var musicTitleSource = regexp.MustCompile(`(?i)\s+(?:со|с|на)(?:\s+(?:сайта|сайте|страницы|странице))?\s+`)
-var musicTerm = regexp.MustCompile(`(?i)(?:^|[\s,;:])(?:музык|аудио|песн|трек|радио|звук)`)
+var (
+	webAddrRegexOnce  sync.Once
+	addresses         *regexp.Regexp
+	dots              *regexp.Regexp
+	slashes           *regexp.Regexp
+	absoluteAddress   *regexp.Regexp
+	spokenSourceCue   *regexp.Regexp
+	shortSpokenChunk  *regexp.Regexp
+	playbackVerb      *regexp.Regexp
+	musicNegation     *regexp.Regexp
+	musicStartCommand *regexp.Regexp
+	musicTitleNoun    *regexp.Regexp
+	musicTitleSource  *regexp.Regexp
+	musicTerm         *regexp.Regexp
+)
+
+func initWebAddrRegexes() {
+	webAddrRegexOnce.Do(func() {
+		addresses = regexp.MustCompile(`(?i)https?://` + pathToken + spokenPath + `|(?:` + spokenDomain + `|` + writtenDomain + `)` + addressTail)
+		dots = regexp.MustCompile(`(?i)` + spokenDot)
+		slashes = regexp.MustCompile(`(?i)` + spokenSlash)
+		absoluteAddress = regexp.MustCompile(`(?i)https?://`)
+		spokenSourceCue = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(?:сайт(?:а|е)?|страниц(?:а|ы|е)|ссылк(?:а|е|и)|адрес(?:а|у)?)\s+`)
+		shortSpokenChunk = regexp.MustCompile(`(?i)^` + spokenChunk + `$`)
+		playbackVerb = regexp.MustCompile(`(?i)(?:^|[\s,;:])(?:включи(?:те)?|проиграй(?:те)?|воспроизведи(?:те)?|поставь(?:те)?|запусти(?:те)?|сыграй(?:те)?)(?:\s|$)`)
+		musicNegation = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])не\s+(?:включ|проигр|воспроиз|став|постав|запус|сыгр|надо|нужно|хочу)`)
+		musicStartCommand = regexp.MustCompile(`(?i)^(?:(?:алиса|пожалуйста|спроси нейросеть|спроси свою модель)[\s,;:]+)*(?:включи(?:те)?|проиграй(?:те)?|воспроизведи(?:те)?|поставь(?:те)?|запусти(?:те)?|сыграй(?:те)?)(?:\s|$)`)
+		musicTitleNoun = regexp.MustCompile(`(?i)^(?:(?:пожалуйста|мне)[\s,;:]+)*(?:трек|песню|песня)(?:\s+|$)`)
+		musicTitleSource = regexp.MustCompile(`(?i)\s+(?:со|с|на)(?:\s+(?:сайта|сайте|страницы|странице))?\s+`)
+		musicTerm = regexp.MustCompile(`(?i)(?:^|[\s,;:])(?:музык|аудио|песн|трек|радио|звук)`)
+	})
+}
+
+func containsAnySubstr(s string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+var musicTermHints = []string{"музык", "аудио", "песн", "трек", "радио", "звук"}
+var playbackVerbHints = []string{"включ", "проигр", "воспроизвед", "постав", "запуст", "сыгра"}
 
 var suffixAliases = map[string]string{
 	"су": "su", "с ю": "su", "эс ю": "su", "зу": "su", "zu": "su",
@@ -47,6 +80,7 @@ var suffixAliases = map[string]string{
 // Normalize changes only address spans, preserving the rest of the request.
 // Speech aliases identify Latin labels; actual internationalized TLDs keep IDNA.
 func Normalize(text string) string {
+	initWebAddrRegexes()
 	var out strings.Builder
 	previous := 0
 	cues := spokenSourceCue.FindAllStringIndex(text, -1)
@@ -218,6 +252,10 @@ func transliterate(label string) string {
 // MusicRequest excludes ordinary Yandex music and negated playback commands.
 func MusicRequest(text string) bool {
 	lower := strings.ToLower(strings.ReplaceAll(text, "ё", "е"))
+	if !containsAnySubstr(lower, musicTermHints) || !containsAnySubstr(lower, playbackVerbHints) {
+		return false
+	}
+	initWebAddrRegexes()
 	if musicNegation.MatchString(musicCommandText(lower)) {
 		return false
 	}
@@ -263,6 +301,7 @@ func musicCommandText(text string) string {
 // MusicCommandTail consumes only an explicit command at the start, retaining
 // an exact suffix of text so title spans can also be used for negation checks.
 func MusicCommandTail(text string) (string, bool) {
+	initWebAddrRegexes()
 	raw := strings.TrimLeftFunc(text, func(r rune) bool {
 		return unicode.IsSpace(r) || strings.ContainsRune(" .,!?:;«»\"", r)
 	})
@@ -276,6 +315,7 @@ func MusicCommandTail(text string) (string, bool) {
 // MusicTitleTail consumes the optional modifiers and song/track noun immediately
 // after a command. A later noun in a generic music request does not name a title.
 func MusicTitleTail(text string) (string, bool) {
+	initWebAddrRegexes()
 	text = strings.TrimLeftFunc(text, unicode.IsSpace)
 	noun := musicTitleNoun.FindStringIndex(text)
 	if noun == nil {

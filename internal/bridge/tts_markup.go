@@ -3,6 +3,7 @@ package bridge
 import (
 	"regexp"
 	"strings"
+	"sync"
 )
 
 const ttsMarkupPrompt = `
@@ -14,9 +15,11 @@ const ttsMarkupPrompt = `
 Доступные эффекты — behind_the_wall, hamster, megaphone, pitch_down, psychodelic, pulse, train_announce. Сними эффект через <speaker effect="-">. У тегов <speaker> нет закрывающего тега. Пиши разметку прямо в тексте для синтеза, не описывай её словами.
 `
 
-var ttsMarkup = regexp.MustCompile(
-	`</?speaker(?:\s+[^<>]*)?/?>|` +
-		`\bsil\s*<\[\s*[0-9]+\s*\]>|\s*<\[\s*[a-z]+(?:\s+[a-z]+)*\s*\]>|\+([АЕЁИОУЫЭЮЯаеёиоуыэюя])`)
+var getTTSMarkup = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(
+		`</?speaker(?:\s+[^<>]*)?/?>|` +
+			`\bsil\s*<\[\s*[0-9]+\s*\]>|\s*<\[\s*[a-z]+(?:\s+[a-z]+)*\s*\]>|\+([АЕЁИОУЫЭЮЯаеёиоуыэюя])`)
+})
 
 func (e *Engine) ttsInstructions() string {
 	if e.TTSMarkup {
@@ -26,7 +29,11 @@ func (e *Engine) ttsInstructions() string {
 }
 
 func (r *Resolution) setModelAnswer(text string, useMarkup bool) {
-	plain := ttsMarkup.ReplaceAllString(text, "$1")
+	if !strings.ContainsAny(text, "<+") {
+		r.Answer = text
+		return
+	}
+	plain := getTTSMarkup().ReplaceAllString(text, "$1")
 	r.Answer = plain
 	if plain != text {
 		r.Answer = strings.Join(strings.Fields(plain), " ")

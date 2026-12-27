@@ -470,7 +470,7 @@ func (e *Engine) policy() *RoutingPolicy {
 	if p := e.routing.Load(); p != nil {
 		return p
 	}
-	return builtInRouting
+	return getBuiltInRouting()
 }
 
 type RoutingStatus struct {
@@ -485,7 +485,7 @@ func (e *Engine) RoutingStatus() RoutingStatus {
 	return RoutingStatus{Revision: p.revision, ActiveRules: len(p.rules), ClassifierEnabled: p.classifierEnabled, DefaultRoute: p.defaultRoute}
 }
 func (e *Engine) IsRefusal(text string) bool { return e.policy().isRefusal(text) }
-func IsRefusal(text string) bool             { return builtInRouting.isRefusal(text) }
+func IsRefusal(text string) bool             { return getBuiltInRouting().isRefusal(text) }
 
 // DecideWithWakeWord supplies the same activation tag as a speaker session.
 func (e *Engine) DecideWithWakeWord(ctx context.Context, text, word string) RouteDecision {

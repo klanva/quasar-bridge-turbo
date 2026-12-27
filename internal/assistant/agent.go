@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"uuid"
 
@@ -36,7 +37,9 @@ const toolPrompt = configurationPrompt + `Используй доступные 
 
 // Some providers emit textual tool syntax when the final round has no tools.
 // Reject the whole answer: removing tags could turn a failed action into success.
-var toolCallMarkup = regexp.MustCompile(`(?i)<\s*/?\s*(?:tool_calls?\b|function\s*=|parameter\s*=)`)
+var getToolCallMarkup = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)<\s*/?\s*(?:tool_calls?\b|function\s*=|parameter\s*=)`)
+})
 
 func (a *Agent) Complete(ctx context.Context, messages []llm.Message, structured bool) (string, error) {
 	private := false
@@ -146,7 +149,7 @@ func (a *Agent) complete(ctx context.Context, messages []llm.Message, structured
 			return "", err
 		}
 		if len(msg.ToolCalls) == 0 {
-			if toolCallMarkup.MatchString(msg.Content) {
+			if strings.IndexByte(msg.Content, '<') >= 0 && getToolCallMarkup().MatchString(msg.Content) {
 				slog.Warn("assistant_answer_rejected", "reason", "tool_call_markup")
 				return "", errors.New("assistant returned tool-call markup instead of a final answer")
 			}

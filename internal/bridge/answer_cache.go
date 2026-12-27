@@ -13,7 +13,9 @@ const (
 	answerCacheMaxBytes  = 2048
 )
 
-var reAnswerCacheBypass = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:обнов\p{L}*|заново|свеж\p{L}*|ещ[её]\s+раз|друг(?:ой|ую|ое|ие)|придума\p{L}*|сочин\p{L}*|напиш\p{L}*|случайн\p{L}*|анекдот\p{L}*|шутк\p{L}*|сказк\p{L}*|стих\p{L}*|истори\p{L}*\s+на\s+ночь|монетк\p{L}*|кубик\p{L}*)(?:$|[^\p{L}\p{N}])`)
+var getAnswerCacheBypass = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:обнов\p{L}*|заново|свеж\p{L}*|ещ[её]\s+раз|друг(?:ой|ую|ое|ие)|придума\p{L}*|сочин\p{L}*|напиш\p{L}*|случайн\p{L}*|анекдот\p{L}*|шутк\p{L}*|сказк\p{L}*|стих\p{L}*|истори\p{L}*\s+на\s+ночь|монетк\p{L}*|кубик\p{L}*)(?:$|[^\p{L}\p{N}])`)
+})
 
 type answerCacheEntry struct {
 	key       string
@@ -53,7 +55,7 @@ func (c *AnswerCache) now() time.Time {
 
 func cacheKeyForQuery(text string) (string, bool) {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || len(trimmed) > 300 || reAnswerCacheBypass.MatchString(trimmed) {
+	if trimmed == "" || len(trimmed) > 300 || getAnswerCacheBypass().MatchString(trimmed) {
 		return "", false
 	}
 	norm := normalizeSpecText(trimmed)
@@ -68,6 +70,12 @@ func (c *AnswerCache) Get(query string) (string, bool) {
 	if c == nil {
 		return "", false
 	}
+	c.mu.Lock()
+	if len(c.entries) == 0 {
+		c.mu.Unlock()
+		return "", false
+	}
+	c.mu.Unlock()
 	key, ok := cacheKeyForQuery(query)
 	if !ok {
 		return "", false

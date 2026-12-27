@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/skrashevich/quasar-bridge/internal/localfile"
 )
@@ -108,7 +109,9 @@ type installerModelEnv struct {
 	index int
 }
 
-var simpleAssignment = regexp.MustCompile("^(?:export[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)=(?:[A-Za-z0-9_./:@%,+=?#-]*|'[^']*'|\"(?:[^\"\\\\$`]|\\\\.)*\")$")
+var getSimpleAssignment = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("^(?:export[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)=(?:[A-Za-z0-9_./:@%,+=?#-]*|'[^']*'|\"(?:[^\"\\\\$`]|\\\\.)*\")$")
+})
 
 func modelAssignment(model string) string {
 	// Use the same escaping for double-quoted values as packaging/speaker/setup.sh.
@@ -147,7 +150,7 @@ func readInstallerModelEnv(configPath, model string) *installerModelEnv {
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			assignment := simpleAssignment.FindStringSubmatch(line)
+			assignment := getSimpleAssignment().FindStringSubmatch(line)
 			if assignment == nil {
 				return nil
 			}

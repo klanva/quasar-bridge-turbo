@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/skrashevich/quasar-bridge/internal/configvoice"
@@ -153,7 +154,9 @@ func (t *Tools) Call(ctx context.Context, name, args string) (any, error) {
 }
 
 // InitialCalls supplies cheap local context without an extra model round trip.
-var explicitURL = regexp.MustCompile(`(?i)https?://[^\s<>"'«»]+`)
+var getExplicitURL = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)https?://[^\s<>"'«»]+`)
+})
 
 func historyQuestion(text string) bool {
 	text = dialogue.Normalize(text)
@@ -229,7 +232,7 @@ func (t *Tools) initialCalls(text string, history bool, configurationTool string
 	web := strings.Contains(text, "https://") || strings.Contains(text, "http://") || strings.Contains(text, "страниц") || strings.Contains(text, "сайт")
 	playback := t.Config.PlaySound && (webaddress.MusicRequest(original) || strings.Contains(text, "воспроизведи") || strings.Contains(text, "проиграй") || strings.Contains(text, "включи аудио"))
 	if t.Config.Web && !playback {
-		if raw := explicitURL.FindString(original); raw != "" {
+		if raw := getExplicitURL().FindString(original); raw != "" {
 			args, _ := json.Marshal(map[string]string{"url": strings.TrimRight(raw, ".,;")})
 			calls = append(calls, llm.FunctionCall{Name: "read_webpage", Arguments: string(args)})
 			return calls
