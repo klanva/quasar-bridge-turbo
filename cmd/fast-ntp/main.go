@@ -1,0 +1,103 @@
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net"
+	"os"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const ntpEpochOffset = 2208988800 // seconds from 1900-01-01 to 1970-01-01
+
+func queryNTP(addr string, timeout time.Duration) (time.Time, error) {
+	conn, err := net.DialTimeout("udp4", addr, timeout)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	req := make([]byte, 48)
+	req[0] = 0x23 // LI=0, VN=4, Mode=3 (client)
+
+	t1 := time.Now()
+	if _, err := conn.Write(req); err != nil {
+		return time.Time{}, err
+	}
+
+	resp := make([]byte, 48)
+	n, err := conn.Read(resp)
+	rtt := time.Since(t1)
+	if err != nil || n < 48 {
+		return time.Time{}, fmt.Errorf("read failed: %v", err)
+	}
+
+	stratum := resp[1]
+	mode := resp[0] & 0x07
+	if mode != 4 || stratum == 0 || stratum > 15 {
+		return time.Time{}, fmt.Errorf("invalid ntp reply mode=%d stratum=%d", mode, stratum)
+	}
+
+	secs := binary.BigEndian.Uint32(resp[40:44])
+	frac := binary.BigEndian.Uint32(resp[44:48])
+	if secs < ntpEpochOffset+1700000000 { // sanity check: after Nov 2023
+		return time.Time{}, fmt.Errorf("insane ntp timestamp: %d", secs)
+	}
+
+	unixSec := int64(secs) - ntpEpochOffset
+	nsec := (int64(frac) * 1e9) >> 32
+	// Compensate for half RTT
+	t := time.Unix(unixSec, nsec).Add(rtt / 2)
+	return t, nil
+}
+
+func main() {
+	servers := os.Args[1:]
+	if len(servers) == 0 {
+		servers = []string{
+			"92.255.126.144:123",
+			"92.255.126.135:123",
+			"92.255.126.143:123",
+			"ntp.yantp.net:123",
+		}
+	}
+
+	type res struct {
+		t    time.Time
+		addr string
+	}
+	ch := make(chan res, len(servers))
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		wg.Add(1)
+		go func(addr string) {
+			defer wg.Done()
+			if t, err := queryNTP(addr, 1200*time.Millisecond); err == nil {
+				select {
+				case ch <- res{t: t, addr: addr}:
+				default:
+				}
+			}
+		}(s)
+	}
+
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
+	r, ok := <-ch
+	if !ok {
+		os.Exit(1)
+	}
+
+	tv := syscall.NsecToTimeval(r.t.UnixNano())
+	if err := syscall.Settimeofday(&tv); err != nil {
+		fmt.Fprintf(os.Stderr, "settimeofday failed: %v\n", err)
+		os.Exit(2)
+	}
+	fmt.Printf("synced %s -> %s\n", r.addr, r.t.UTC().Format(time.RFC3339Nano))
+}
