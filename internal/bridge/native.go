@@ -1,7 +1,6 @@
 package bridge
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -17,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	device "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/common/device_state"
 	directive "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/directives"
 	request "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_request"
 	response "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_response"
@@ -287,7 +287,10 @@ type nativeRequest struct {
 	gated                           bool
 	input                           []byte
 	id                              string
-	request                         *request.TAliceRequestProto
+	tag                             string
+	requestID                       string
+	dialogID                        string
+	sequenceNumber                  uint32
 	text                            string
 	route                           string
 	ctx                             context.Context
@@ -343,6 +346,13 @@ type nativeRequest struct {
 	expires                         *time.Timer
 }
 
+func (p *nativeRequest) reqTag() string {
+	if p.tag != "" {
+		return p.tag
+	}
+	return requestTag(p.id)
+}
+
 func (p *nativeRequest) setTelemetry(rt llm.ResponseTelemetry) {
 	p.telemetryMu.Lock()
 	p.telemetry = rt
@@ -366,6 +376,8 @@ type Native struct {
 	stopListenAbort    func() bool    // Non-nil only after this turn actually sent ShouldListen.
 	serverMu           sync.Mutex     // Orders inbound output and pending response replay.
 	requests           map[string]*nativeRequest
+	requestsByReqID    map[string]*nativeRequest
+	micStreams         map[int64]*nativeRequest
 	tts                map[string]*nativeRequest
 	streams            map[uint32]*nativeRequest
 	blocked            map[uint32]*nativeRequest
@@ -467,7 +479,22 @@ func (n *Native) cleanupSpecPreTTSLocked(s *speculativeRun) {
 
 func NewNative(ctx context.Context, up, down Sender, resolver Resolver) *Native {
 	ctx, cancel := context.WithCancel(ctx)
-	return &Native{connectionScope: newID(), ctx: ctx, cancel: cancel, up: up, down: down, resolver: resolver, ShouldListen: true, requests: map[string]*nativeRequest{}, tts: map[string]*nativeRequest{}, streams: map[uint32]*nativeRequest{}, blocked: map[uint32]*nativeRequest{}, cloudStreams: map[uint32]*nativeRequest{}}
+	return &Native{
+		connectionScope: newID(),
+		ctx:             ctx,
+		cancel:          cancel,
+		up:              up,
+		down:            down,
+		resolver:        resolver,
+		ShouldListen:    true,
+		requests:        map[string]*nativeRequest{},
+		requestsByReqID: map[string]*nativeRequest{},
+		micStreams:      map[int64]*nativeRequest{},
+		tts:             map[string]*nativeRequest{},
+		streams:         map[uint32]*nativeRequest{},
+		blocked:         map[uint32]*nativeRequest{},
+		cloudStreams:    map[uint32]*nativeRequest{},
+	}
 }
 func (n *Native) Close() {
 	n.cancel()
@@ -500,6 +527,10 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 }
 
 func (n *Native) ClientFrame(ctx context.Context, k websocket.MessageType, data []byte, f wire.Frame) error {
+	return n.ClientFrameWithState(ctx, k, data, f, nil)
+}
+
+func (n *Native) ClientFrameWithState(ctx context.Context, k websocket.MessageType, data []byte, f wire.Frame, predecodedDS *device.TDeviceState) error {
 	if err := n.ctx.Err(); err != nil {
 		return err
 	}
@@ -553,20 +584,40 @@ func (n *Native) ClientFrame(ctx context.Context, k websocket.MessageType, data 
 			pctx = context.WithValue(pctx, wakewordTagKey{}, tag)
 		}
 		pctx = reply.WithPolicy(pctx)
-		deviceState := decodeDeviceState(req)
+		deviceState := predecodedDS
+		if deviceState == nil {
+			deviceState = decodeDeviceState(req)
+		}
 		playerState := nativePlaybackStateFrom(deviceState)
 		pctx = sound.WithPlaybackState(pctx, playerState)
-		slog.Info("native_player_state", "request", requestTag(id), "present", playerState.Present, "player_state", playerState.PlayerState, "offset_known", playerState.OffsetKnown, "offset_ms", playerState.OffsetMS, "has_stream", playerState.StreamID != "", "stream_tag", requestTag(playerState.StreamID))
-		p := &nativeRequest{id: id, request: proto.Clone(req).(*request.TAliceRequestProto), text: req.GetRequest().GetEvent().GetText(), ctx: pctx, cancel: cancel, outputPending: true, musicPlaying: nativeMusicPlayingFrom(deviceState, time.Now())}
+		reqTag := requestTag(id)
+		slog.Info("native_player_state", "request", reqTag, "present", playerState.Present, "player_state", playerState.PlayerState, "offset_known", playerState.OffsetKnown, "offset_ms", playerState.OffsetMS, "has_stream", playerState.StreamID != "", "stream_tag", requestTag(playerState.StreamID))
+		reqHdr := req.GetHeader()
+		isText := f.Kind() == "TextInput"
+		gated := !isText || n.GateText
+		p := &nativeRequest{
+			id:             id,
+			tag:            reqTag,
+			requestID:      reqHdr.GetRequestId(),
+			dialogID:       reqHdr.GetDialogId(),
+			sequenceNumber: reqHdr.GetSequenceNumber(),
+			text:           req.GetRequest().GetEvent().GetText(),
+			ctx:            pctx,
+			cancel:         cancel,
+			outputPending:  true,
+			musicPlaying:   nativeMusicPlayingFrom(deviceState, time.Now()),
+			header:         proto.Clone(e.GetHeader()).(*header.TEventHeader),
+			isText:         isText,
+			gated:          gated,
+		}
 		p.ctx = sound.WithPlayer(p.ctx, func(ctx context.Context, request sound.Request) error {
 			return n.queueSound(ctx, p, request)
 		})
-		p.header = proto.Clone(e.GetHeader()).(*header.TEventHeader)
-		p.isText = f.Kind() == "TextInput"
-		p.input = append([]byte{}, data...)
-		p.gated = !p.isText || n.GateText
+		if !gated {
+			p.input = append([]byte{}, data...)
+		}
 
-		slog.Info("native_request_shape", "request", requestTag(id), "text_bytes", len(p.text), "event_type", req.GetRequest().GetEvent().GetType().String(), "stream", e.GetHeader().GetStreamId(), "unknown_request_bytes", len(req.ProtoReflect().GetUnknown()), "payload_bytes", len(req.GetRequest().GetEvent().GetPayloadRaw()))
+		slog.Info("native_request_shape", "request", reqTag, "text_bytes", len(p.text), "event_type", req.GetRequest().GetEvent().GetType().String(), "stream", e.GetHeader().GetStreamId(), "unknown_request_bytes", len(req.ProtoReflect().GetUnknown()), "payload_bytes", len(req.GetRequest().GetEvent().GetPayloadRaw()))
 		n.mu.Lock()
 		if n.requests[id] != nil {
 			n.mu.Unlock()
@@ -602,6 +653,12 @@ func (n *Native) ClientFrame(ctx context.Context, k websocket.MessageType, data 
 			}
 			n.takeCloudLocked(p, false)
 			delete(n.requests, p.id)
+			if p.requestID != "" && n.requestsByReqID[p.requestID] == p {
+				delete(n.requestsByReqID, p.requestID)
+			}
+			if p.header != nil && p.header.StreamId != nil && n.micStreams[p.header.GetStreamId()] == p {
+				delete(n.micStreams, p.header.GetStreamId())
+			}
 			for id, q := range n.tts {
 				if q == p {
 					delete(n.tts, id)
@@ -619,6 +676,12 @@ func (n *Native) ClientFrame(ctx context.Context, k websocket.MessageType, data 
 			}
 		})
 		n.requests[id] = p
+		if p.requestID != "" {
+			n.requestsByReqID[p.requestID] = p
+		}
+		if !isText && p.header != nil && p.header.StreamId != nil {
+			n.micStreams[p.header.GetStreamId()] = p
+		}
 		n.disarmListenLocked()
 		n.listenTurn = p
 		n.mu.Unlock()
@@ -677,19 +740,20 @@ func (n *Native) findLocked(h *header.TEventHeader) (*nativeRequest, bool) {
 	if h == nil {
 		return nil, false
 	}
-	for _, id := range []string{h.GetRefMessageId(), h.GetSubRequestRef().GetMessageId(), h.GetSubRequestRef().GetRequestId()} {
+	sub := h.GetSubRequestRef()
+	ids := [3]string{h.GetRefMessageId(), sub.GetMessageId(), sub.GetRequestId()}
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
 		if p := n.tts[id]; p != nil {
 			return p, true
 		}
 		if p := n.requests[id]; p != nil {
 			return p, false
 		}
-		if id != "" {
-			for _, p := range n.requests {
-				if p.request.GetHeader().GetRequestId() == id {
-					return p, false
-				}
-			}
+		if p := n.requestsByReqID[id]; p != nil {
+			return p, false
 		}
 	}
 	return nil, false
@@ -711,10 +775,11 @@ func (n *Native) ServerFrame(ctx context.Context, k websocket.MessageType, data 
 	if err := n.ctx.Err(); err != nil {
 		return err
 	}
-	if held, err := n.holdCloud(f, k, data); held || err != nil {
+	held, p, isTTS, resolved, err := n.holdCloud(f, k, data)
+	if held || err != nil {
 		return err
 	}
-	return n.serverFrame(ctx, k, data, f)
+	return n.serverFrameResolved(ctx, k, data, f, p, isTTS, resolved)
 }
 
 func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byte) error {
@@ -722,6 +787,10 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 }
 
 func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data []byte, f wire.Frame) error {
+	return n.serverFrameResolved(ctx, k, data, f, nil, false, false)
+}
+
+func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageType, data []byte, f wire.Frame, resolvedP *nativeRequest, resolvedTTS bool, hasResolved bool) error {
 	if f.Server == nil {
 		if len(data) >= 4 {
 			streamID := binary.BigEndian.Uint32(data)
@@ -762,8 +831,8 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 						p.cueCaptureBytes += len(cp)
 					}
 				}
-				out, err := p.audio.feed(data[4:])
 				audioStream := p.audioStream
+				out, err := p.audio.feedWithPrefix(audioStream, data[4:])
 				if err != nil {
 					p.cancel()
 					n.abortListenLocked(p)
@@ -772,7 +841,7 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 				}
 				n.mu.Unlock()
 				if len(out) > 0 {
-					if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), out...)); err != nil {
+					if err := n.down(ctx, k, out); err != nil {
 						n.mu.Lock()
 						p.cancel()
 						n.abortListenLocked(p)
@@ -866,7 +935,7 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 					}
 					n.mu.Unlock()
 					if len(tail) > 0 {
-						if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), tail...)); err != nil {
+						if err := n.down(ctx, k, frameAudio(audioStream, tail)); err != nil {
 							return err
 						}
 					}
@@ -927,7 +996,7 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 							}
 							n.mu.Unlock()
 							if len(spliced) > 0 {
-								if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), spliced...)); err != nil {
+								if err := n.down(ctx, k, frameAudio(audioStream, spliced)); err != nil {
 									return err
 								}
 							}
@@ -963,7 +1032,7 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 							whisper := p.inputWhisper
 							n.mu.Unlock()
 							if len(tail) > 0 {
-								if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), tail...)); err != nil {
+								if err := n.down(ctx, k, frameAudio(audioStream, tail)); err != nil {
 									return err
 								}
 							}
@@ -1007,7 +1076,7 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 							return err
 						}
 						n.mu.Unlock()
-						if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), end...)); err != nil {
+						if err := n.down(ctx, k, frameAudio(audioStream, end)); err != nil {
 							n.mu.Lock()
 							p.cancel()
 							n.abortListenLocked(p)
@@ -1043,7 +1112,7 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 					return err
 				}
 				n.mu.Unlock()
-				if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), end...)); err != nil {
+				if err := n.down(ctx, k, frameAudio(audioStream, end)); err != nil {
 					n.mu.Lock()
 					n.abortListenLocked(p)
 					n.mu.Unlock()
@@ -1101,17 +1170,19 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 		delete(n.streams, uint32(e.GetHeader().GetStreamId()))
 		delete(n.blocked, uint32(e.GetHeader().GetStreamId()))
 	}
-	p, isTTS := n.findLocked(e.GetHeader())
-	if r := e.GetAliceResponse(); r != nil {
-		var ds []string
-		for _, d := range r.GetResponse().GetDirectives() {
-			ds = append(ds, d.GetType()+":"+d.GetName())
-		}
-
-		slog.Info("native_cloud_shape", "matched", p != nil, "directives", ds, "cards", len(r.GetResponse().GetCards()), "voice_text_bytes", len(r.GetVoiceResponse().GetOutputSpeech().GetText()))
+	var p *nativeRequest
+	var isTTS bool
+	if hasResolved {
+		p, isTTS = resolvedP, resolvedTTS
+	} else {
+		p, isTTS = n.findLocked(e.GetHeader())
 	}
+	cloudResp := e.GetAliceResponse()
 	if p == nil {
 		n.mu.Unlock()
+		if cloudResp != nil {
+			logCloudShape(false, cloudResp)
+		}
 		return n.down(ctx, k, data)
 	}
 	if isTTS {
@@ -1198,8 +1269,11 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 		e.Header.RefMessageId = p.id
 		if ref := e.Header.SubRequestRef; ref != nil {
 			ref.MessageId = p.id
-			ref.RequestId = p.request.GetHeader().GetRequestId()
+			ref.RequestId = p.requestID
 		}
+		ttsReadyLog := false
+		var ttsReadyFmt string
+		var ttsReadyStream int64
 		if e.GetTtsSpeak() != nil {
 			p.ttsSpeakID = p.ttsID
 			if p.cueCaptureID != "" && p.ttsID == p.cueCaptureID && e.GetTtsSpeak().GetFormat() == "audio/opus" {
@@ -1246,14 +1320,20 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 			} else if p.firstTTSAt.IsZero() {
 				p.firstTTSAt = time.Now()
 			}
-			slog.Info("native_tts_ready", "request", requestTag(p.id), "format", e.GetTtsSpeak().GetFormat(), "stream", e.Header.GetStreamId())
+			ttsReadyLog = true
+			ttsReadyFmt = e.GetTtsSpeak().GetFormat()
+			ttsReadyStream = e.Header.GetStreamId()
 		}
 		n.mu.Unlock()
 		out, err := f.Marshal()
 		if err != nil {
 			return err
 		}
-		return n.down(ctx, k, out)
+		err = n.down(ctx, k, out)
+		if ttsReadyLog {
+			slog.Info("native_tts_ready", "request", p.reqTag(), "format", ttsReadyFmt, "stream", ttsReadyStream)
+		}
+		return err
 	}
 
 	if f.Kind() == "TtsSpeak" {
@@ -1268,9 +1348,12 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 	}
 	if p.local || p.canceled {
 		n.mu.Unlock()
+		if cloudResp != nil {
+			logCloudShape(true, cloudResp)
+		}
 		return nil
 	}
-	if r := e.GetAliceResponse(); r != nil && p.cloud && !p.ttsStarted && canReplaceResponse(r) {
+	if r := cloudResp; r != nil && p.cloud && !p.ttsStarted && canReplaceResponse(r) {
 		text := ""
 		for _, card := range r.GetResponse().GetCards() {
 			text += card.GetText() + " "
@@ -1358,16 +1441,16 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 					voice := speechText(result.Answer)
 					if finishErr := n.finishEarlyStream(p, result.Answer, voice, rem); finishErr != nil {
 						p.cancel()
-						slog.Warn("native_reply_failed", "request", requestTag(p.id))
+						slog.Warn("native_reply_failed", "request", p.reqTag())
 					}
 				} else {
 					_ = n.sendCancel(p.ctx, p.id)
 					if err := n.reply(p, result); err != nil {
-						slog.Warn("native_reply_failed", "request", requestTag(p.id))
+						slog.Warn("native_reply_failed", "request", p.reqTag())
 					}
 				}
 				n.recordTurnMetric(p, "llm", query, earlyStream, false, 0, fbStart, firstDelta, firstTTS)
-				slog.Info("native_fallback", "request", requestTag(p.id), "route", "llm", "streaming_tts", earlyStream)
+				slog.Info("native_fallback", "request", p.reqTag(), "route", "llm", "streaming_tts", earlyStream)
 			})
 			return nil
 		}
@@ -1375,14 +1458,14 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 	emptyFinal := false
 	switch f.Kind() {
 	case "ServerRequestReady":
-		slog.Info("native_server_ready", "request", requestTag(p.id))
+		slog.Info("native_server_ready", "request", p.reqTag())
 	case "AsrResult":
 		asr := e.GetAsrResult()
 		aggregate := asr.GetAggregatedRecognition()
 		if aggregate != nil && (!p.aggregateSeen || (aggregate.GetIsFinal() && !p.aggregateFinalSeen)) {
 			p.aggregateSeen = true
 			p.aggregateFinalSeen = p.aggregateFinalSeen || aggregate.GetIsFinal()
-			slog.Info("native_asr_aggregate", "request", requestTag(p.id), "end_of_utt", asr.GetEndOfUtt(), "aggregate_present", true, "aggregate_final", aggregate.GetIsFinal(), "aggregate_index", aggregate.GetIndex(), "aggregate_text_bytes", len(aggregate.GetRecognizedText()))
+			slog.Info("native_asr_aggregate", "request", p.reqTag(), "end_of_utt", asr.GetEndOfUtt(), "aggregate_present", true, "aggregate_final", aggregate.GetIsFinal(), "aggregate_index", aggregate.GetIndex(), "aggregate_text_bytes", len(aggregate.GetRecognizedText()))
 		}
 		if asr.GetEndOfUtt() {
 			p.final = true
@@ -1390,7 +1473,7 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 				p.specTimerCancel()
 				p.specTimerCancel = nil
 			}
-			slog.Info("native_asr_final", "request", requestTag(p.id), "hypotheses", len(asr.GetRecognition()), "code", asr.GetResponseCode().String(), "aggregate_present", aggregate != nil, "aggregate_final", aggregate.GetIsFinal(), "aggregate_index", aggregate.GetIndex(), "aggregate_text_bytes", len(aggregate.GetRecognizedText()))
+			slog.Info("native_asr_final", "request", p.reqTag(), "hypotheses", len(asr.GetRecognition()), "code", asr.GetResponseCode().String(), "aggregate_present", aggregate != nil, "aggregate_final", aggregate.GetIsFinal(), "aggregate_index", aggregate.GetIndex(), "aggregate_text_bytes", len(aggregate.GetRecognizedText()))
 		}
 		if asr.GetEndOfUtt() && len(asr.GetRecognition()) > 0 {
 			p.text = extractAsrRecognition(asr)
@@ -1401,6 +1484,9 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 
 	}
 	n.mu.Unlock()
+	if cloudResp != nil {
+		logCloudShape(true, cloudResp)
+	}
 	if emptyFinal {
 		if listener, ok := n.resolver.(interface{ EmptyInput(context.Context) }); ok {
 			listener.EmptyInput(p.ctx)
@@ -1425,6 +1511,9 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 	audioInput := p.audioInput
 	p.audioInput = nil
 	p.audioInputDone = true
+	if p.header != nil && p.header.StreamId != nil && n.micStreams[p.header.GetStreamId()] == p {
+		delete(n.micStreams, p.header.GetStreamId())
+	}
 	text := p.text
 	if p.specTimerCancel != nil {
 		p.specTimerCancel()
@@ -1492,16 +1581,16 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 					n.mu.Lock()
 					p.inputWhisper = m.Whisper
 					n.mu.Unlock()
-					slog.Info("acoustic_whisper", "request", requestTag(p.id), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced)
+					slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced)
 				} else {
-					slog.Info("acoustic_whisper_unavailable", "request", requestTag(p.id), "audio_bytes", inputBytes, "reason", decErr.Error())
+					slog.Info("acoustic_whisper_unavailable", "request", p.reqTag(), "audio_bytes", inputBytes, "reason", decErr.Error())
 				}
 			})
 		}
 
 		if spec != nil {
 			finalNorm := normalizeSpecText(text)
-			finalCanon := canonicalSpecKey(text)
+			finalCanon := canonicalSpecKeyFromNorm(finalNorm)
 			matched := !spec.aborted.Load() && finalNorm == spec.norm
 			if !matched && !spec.aborted.Load() && finalCanon != "" && finalCanon == spec.canonical && !ShouldUsePerRequestTTSMarkup(text) {
 				if specRes, ok := n.resolver.(speculativeResolver); ok {
@@ -1513,7 +1602,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			if matched {
 				specHit = true
 			} else {
-				slog.Info("native_speculative_miss", "request", requestTag(p.id), "partial_bytes", len(spec.text), "final_bytes", len(text), "elapsed_ms", turnStarted.Sub(spec.started).Milliseconds())
+				slog.Info("native_speculative_miss", "request", p.reqTag(), "partial_bytes", len(spec.text), "final_bytes", len(text), "elapsed_ms", turnStarted.Sub(spec.started).Milliseconds())
 				n.mu.Lock()
 				n.cleanupSpecPreTTSLocked(spec)
 				n.mu.Unlock()
@@ -1536,7 +1625,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				if !whisperChecked {
 					startParallelWhisper()
 				}
-				slog.Info("native_speculative_hit", "request", requestTag(p.id), "route", spec.decision.Route, "headstart_ms", turnStarted.Sub(spec.started).Milliseconds())
+				slog.Info("native_speculative_hit", "request", p.reqTag(), "route", spec.decision.Route, "headstart_ms", turnStarted.Sub(spec.started).Milliseconds())
 				specAlreadyDone := false
 				select {
 				case <-spec.done:
@@ -1635,7 +1724,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				decideStart := time.Now()
 				decision := routed.Decide(p.ctx, text)
 				decideMS = time.Since(decideStart).Milliseconds()
-				slog.Info("native_route_decision", "request", requestTag(p.id), "route", decision.Route, "source", decision.Source)
+				slog.Info("native_route_decision", "request", p.reqTag(), "route", decision.Route, "source", decision.Source)
 				if decision.Route != "yandex" {
 					startParallelWhisper()
 				} else {
@@ -1698,17 +1787,17 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		if err != nil {
 			n.discardSound(p)
 			if result.Route == "recovery" {
-				slog.Warn("native_recovery_failed", "request", requestTag(p.id), "error", err)
+				slog.Warn("native_recovery_failed", "request", p.reqTag(), "error", err)
 				result.Answer = "Не удалось запланировать аварийное восстановление. Проверьте журнал Quasar Bridge и выполните восстановление по SSH."
 			} else if result.Route == "diagnostics" {
-				slog.Warn("native_diagnostics_failed", "request", requestTag(p.id), "error", err)
+				slog.Warn("native_diagnostics_failed", "request", p.reqTag(), "error", err)
 				result.Answer = "Не удалось изменить сетевой доступ к веб-интерфейсу. Проверьте журнал Quasar Bridge."
 			} else if result.Route == "home" {
 				result.Answer = "Не удалось подтвердить выполнение команды в умном доме."
 			} else if result.Route == "airplay" {
 				result.Answer = "Не удалось изменить состояние AirPlay. Проверьте журнал Quasar Bridge."
 			} else if result.Route == "music" {
-				slog.Warn("native_music_failed", "request", requestTag(p.id), "error", err)
+				slog.Warn("native_music_failed", "request", p.reqTag(), "error", err)
 				result.Answer = "Не удалось включить музыку с этой страницы."
 			} else {
 				result.Route = "llm"
@@ -1738,7 +1827,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				n.cancel()
 				n.mu.Unlock()
 				n.serverMu.Unlock()
-				slog.Warn("native_cloud_route_after_local_stream", "request", requestTag(p.id))
+				slog.Warn("native_cloud_route_after_local_stream", "request", p.reqTag())
 				return
 			}
 			p.local = false
@@ -1777,7 +1866,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			}
 			n.serverMu.Unlock()
 			n.recordTurnMetric(p, "yandex", text, false, false, decideMS, turnStarted, time.Time{}, time.Time{})
-			slog.Info("native_route", "request", requestTag(p.id), "route", "yandex", "sent", err == nil)
+			slog.Info("native_route", "request", p.reqTag(), "route", "yandex", "sent", err == nil)
 			return
 		}
 		p.local = true
@@ -1792,7 +1881,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		}
 		n.mu.Unlock()
 		n.serverMu.Unlock()
-		slog.Info("native_route", "request", requestTag(p.id), "route", result.Route)
+		slog.Info("native_route", "request", p.reqTag(), "route", result.Route)
 		if earlyStream {
 			var rem string
 			if err != nil {
@@ -1807,7 +1896,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			}
 			if finishErr := n.finishEarlyStream(p, result.Answer, voice, rem); finishErr != nil {
 				p.cancel()
-				slog.Warn("native_reply_failed", "request", requestTag(p.id))
+				slog.Warn("native_reply_failed", "request", p.reqTag())
 			}
 			n.recordTurnMetric(p, result.Route, text, true, specHit, decideMS, turnStarted, firstDelta, firstTTS)
 			return
@@ -1819,7 +1908,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		}
 		if err := n.reply(p, result); err != nil {
 			p.cancel()
-			slog.Warn("native_reply_failed", "request", requestTag(p.id))
+			slog.Warn("native_reply_failed", "request", p.reqTag())
 		}
 		n.recordTurnMetric(p, result.Route, text, false, specHit, decideMS, turnStarted, firstDelta, firstTTS)
 	})
@@ -1835,19 +1924,25 @@ func (n *Native) sendCancel(ctx context.Context, id string) error {
 func (n *Native) reply(p *nativeRequest, result Resolution) error {
 	text := result.Answer
 	voice := text
-	speech := cmp.Or(result.speech, text)
+	speech := result.speech
 	if result.Route == "llm" {
 		voice = speechText(voice)
-		speech = speechText(speech)
+		if speech == "" {
+			speech = voice
+		} else {
+			speech = speechText(speech)
+		}
+	} else if speech == "" {
+		speech = text
 	}
 	if p.streaming {
 		return n.finishDeferred(p, text, voice, speech)
 	}
-	requestID := p.request.GetHeader().GetRequestId()
+	requestID := p.requestID
 	if requestID == "" {
 		requestID = p.id
 	}
-	answer := &response.TAliceResponseProto{Header: &response.TAliceResponseProto_THeader{RequestId: new(requestID), ResponseId: new(newID()), DialogId: new(p.request.GetHeader().GetDialogId()), SequenceNumber: new(p.request.GetHeader().GetSequenceNumber())}, VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(voice)}, HasVoiceResponse: true}, Response: &response.TAliceResponseProto_TResponse{Cards: []*response.TAliceResponseProto_TResponse_TCard{{Type: "simple_text", Text: new(text), CardId: new(newID())}}}}
+	answer := &response.TAliceResponseProto{Header: &response.TAliceResponseProto_THeader{RequestId: new(requestID), ResponseId: new(newID()), DialogId: new(p.dialogID), SequenceNumber: new(p.sequenceNumber)}, VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(voice)}, HasVoiceResponse: true}, Response: &response.TAliceResponseProto_TResponse{Cards: []*response.TAliceResponseProto_TResponse_TCard{{Type: "simple_text", Text: new(text), CardId: new(newID())}}}}
 	silentPlayback := n.hasSilentPlayback(p)
 	suppressMusicListen := n.skipListenOnMusicEnabled() && p.musicPlaying && !endsWithQuestion(text)
 	allowListen := n.ShouldListen && !silentPlayback && !suppressMusicListen && reply.ListeningAllowed(p.ctx)
@@ -1898,7 +1993,7 @@ func (n *Native) synthesize(p *nativeRequest, text string) error {
 	rawText := text
 	if whisper {
 		text = `<speaker is_whisper="true">` + text
-		slog.Info("tts_whisper_enabled", "request", requestTag(p.id))
+		slog.Info("tts_whisper_enabled", "request", p.reqTag())
 	}
 	if strings.Contains(text, "<speaker") {
 		n.mu.Lock()
@@ -2049,7 +2144,10 @@ var specEdgeFillers = map[string]bool{
 // (already normalized to spaces), and strips edge hesitation/courtesy fillers
 // (never negations or content words) so Yandex final ITN matches speculative runs.
 func canonicalSpecKey(s string) string {
-	norm := normalizeSpecText(s)
+	return canonicalSpecKeyFromNorm(normalizeSpecText(s))
+}
+
+func canonicalSpecKeyFromNorm(norm string) string {
 	if norm == "" {
 		return ""
 	}
@@ -2078,7 +2176,7 @@ func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.
 	}
 	cand := strings.TrimSpace(extractAsrRecognition(asr))
 	norm := normalizeSpecText(cand)
-	canon := canonicalSpecKey(cand)
+	canon := canonicalSpecKeyFromNorm(norm)
 	if p.spec != nil {
 		if norm == "" || norm == p.spec.norm || (canon != "" && canon == p.spec.canonical) {
 			return
@@ -2190,7 +2288,7 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 			spec.whisper = w
 			n.mu.Unlock()
 		}
-		slog.Info("native_speculative_pre_tts", "request", requestTag(p.id), "chunk_bytes", len(chunk), "whisper", w)
+		slog.Info("native_speculative_pre_tts", "request", p.reqTag(), "chunk_bytes", len(chunk), "whisper", w)
 		if err := n.sendTtsGenerate(spec.ctx, preID, chunk, w); err != nil {
 			n.mu.Lock()
 			if spec.preTTSID == preID && !spec.preTTSUsed {
@@ -2277,7 +2375,7 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun) bool 
 	speak.GetEvent().Header.RefMessageId = p.id
 	if ref := speak.GetEvent().Header.SubRequestRef; ref != nil {
 		ref.MessageId = p.id
-		ref.RequestId = p.request.GetHeader().GetRequestId()
+		ref.RequestId = p.requestID
 	}
 	speakBytes, err := (wire.Frame{Server: speak, Prefix: []byte("AAPI")}).Marshal()
 	if err != nil {
@@ -2316,18 +2414,26 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun) bool 
 	}
 	n.mu.Unlock()
 
-	slog.Info("native_speculative_pre_tts_delivered", "request", requestTag(p.id), "buffered_bytes", len(outAudio), "already_closed", closed)
 	if err := n.down(p.ctx, websocket.MessageBinary, speakBytes); err != nil {
 		p.cancel()
 		return false
 	}
 	if len(outAudio) > 0 {
-		if err := n.down(p.ctx, websocket.MessageBinary, append(binary.BigEndian.AppendUint32(nil, streamID), outAudio...)); err != nil {
+		if err := n.down(p.ctx, websocket.MessageBinary, frameAudio(streamID, outAudio)); err != nil {
 			p.cancel()
 			return false
 		}
 	}
+	slog.Info("native_speculative_pre_tts_delivered", "request", p.reqTag(), "buffered_bytes", len(outAudio), "already_closed", closed)
 	return true
+}
+
+func logCloudShape(matched bool, r *response.TAliceResponseProto) {
+	var ds []string
+	for _, d := range r.GetResponse().GetDirectives() {
+		ds = append(ds, d.GetType()+":"+d.GetName())
+	}
+	slog.Info("native_cloud_shape", "matched", matched, "directives", ds, "cards", len(r.GetResponse().GetCards()), "voice_text_bytes", len(r.GetVoiceResponse().GetOutputSpeech().GetText()))
 }
 
 func (n *Native) tryLaunchSpeculative(p *nativeRequest, text, norm, canonical string, force bool) {
@@ -2369,18 +2475,22 @@ func (n *Native) tryLaunchSpeculative(p *nativeRequest, text, norm, canonical st
 	p.spec = spec
 	n.mu.Unlock()
 
-	slog.Info("native_speculative_launch", "request", requestTag(p.id), "route", decision.Route, "text_bytes", len(text))
+	slog.Info("native_speculative_launch", "request", p.reqTag(), "route", decision.Route, "text_bytes", len(text))
 	defer close(spec.done)
 	defer specCancel()
 	launchPreTTS := func(chunk string) {
 		n.startSpecPreTTS(p, spec, chunk)
 	}
 	if decision.Route == "fastpath" {
-		fp, ok := n.resolver.(interface{ PreviewFastPath(string) (string, bool) })
+		ans := decision.fastPathAnswer
+		ok := decision.hasFastPath
 		if !ok {
-			return
+			fp, hasFP := n.resolver.(interface{ PreviewFastPath(string) (string, bool) })
+			if !hasFP {
+				return
+			}
+			ans, ok = fp.PreviewFastPath(text)
 		}
-		ans, ok := fp.PreviewFastPath(text)
 		if !ok || strings.TrimSpace(ans) == "" {
 			return
 		}

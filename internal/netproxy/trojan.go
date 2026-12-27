@@ -134,13 +134,15 @@ func NewHTTPClient(cfg Config) *http.Client {
 	innerCache := tls.NewLRUClientSessionCache(32)
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
+		DialContext:           NewCachingDialer(dialer, 5*time.Minute),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   6,
 		IdleConnTimeout:       10 * time.Minute,
 		TLSHandshakeTimeout:   8 * time.Second,
 		ExpectContinueTimeout: 0,
+		WriteBufferSize:       16 << 10,
+		ReadBufferSize:        16 << 10,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			ClientSessionCache: innerCache,
@@ -155,7 +157,10 @@ func NewHTTPClient(cfg Config) *http.Client {
 		// Native HTTP/2 PING frames keep the Trojan-TLS tunnel warm and detect
 		// silent NAT drops without sending periodic unauthenticated HTTP probes.
 		h2t.ReadIdleTimeout = 20 * time.Second
-		h2t.PingTimeout = 1500 * time.Millisecond
+		h2t.PingTimeout = 3 * time.Second
+		h2t.WriteByteTimeout = 10 * time.Second
+		h2t.MaxReadFrameSize = 32 << 10
+		h2t.StrictMaxConcurrentStreams = true
 	}
 	return &http.Client{Transport: activityRoundTripper{base: transport}}
 }
@@ -173,6 +178,10 @@ func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) 
 		return
 	}
 	probe := func() bool {
+		if !wakeWarmActive.CompareAndSwap(false, true) {
+			return false
+		}
+		defer wakeWarmActive.Store(false)
 		reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
@@ -180,6 +189,7 @@ func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) 
 			recordTunnelProbe("", 0, 0, err)
 			return false
 		}
+		req.Header.Set("Accept-Encoding", "identity")
 		start := time.Now()
 		resp, err := client.Do(req)
 		rtt := time.Since(start)
@@ -230,12 +240,13 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 	go func() {
 		defer wakeWarmActive.Store(false)
 		for attempt := range 2 {
-			reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
 			if err != nil {
 				cancel()
 				return
 			}
+			req.Header.Set("Accept-Encoding", "identity")
 			start := time.Now()
 			resp, err := client.Do(req)
 			rtt := time.Since(start)
@@ -257,23 +268,83 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 	}()
 }
 
+type cachedHostEntry struct {
+	addr string
+	exp  time.Time
+}
+
+// NewCachingDialer returns a DialContext function that caches IPv4 DNS answers
+// for ttl and dials tcp4 directly, avoiding repeated A/AAAA lookups on
+// IPv4-only speakers while falling back to a fresh dial on connection error.
+func NewCachingDialer(dialer *net.Dialer, ttl time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{
+			Timeout:       6 * time.Second,
+			KeepAlive:     15 * time.Second,
+			FallbackDelay: -1,
+		}
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	var mu sync.RWMutex
+	cache := make(map[string]cachedHostEntry, 4)
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network != "tcp" && network != "tcp4" {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		now := time.Now()
+		mu.RLock()
+		entry, ok := cache[addr]
+		mu.RUnlock()
+		if ok && now.Before(entry.exp) {
+			if raw, err := dialer.DialContext(ctx, "tcp4", entry.addr); err == nil {
+				return raw, nil
+			}
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || net.ParseIP(host) != nil {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, lookupErr := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+		if lookupErr == nil && len(ips) > 0 {
+			resolved := net.JoinHostPort(ips[0].String(), port)
+			mu.Lock()
+			cache[addr] = cachedHostEntry{addr: resolved, exp: time.Now().Add(ttl)}
+			mu.Unlock()
+			if raw, dialErr := dialer.DialContext(ctx, "tcp4", resolved); dialErr == nil {
+				return raw, nil
+			}
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+}
+
 type trojanDialer struct {
 	addr      string
+	host      string
+	port      string
+	isIP      bool
 	passHash  []byte
 	dialer    *net.Dialer
 	tlsConfig *tls.Config
 
-	resolveMu   sync.RWMutex
-	resolvedIP  string
-	resolvedExp time.Time
+	resolveMu    sync.RWMutex
+	resolvedAddr string
+	resolvedExp  time.Time
 }
 
 func newTrojanDialer(cfg Config, dialer *net.Dialer) *trojanDialer {
 	sum := sha256.Sum224([]byte(cfg.Password))
 	hashHex := make([]byte, hex.EncodedLen(len(sum)))
 	hex.Encode(hashHex, sum[:])
+	host, port, err := net.SplitHostPort(cfg.Addr)
+	isIP := err != nil || net.ParseIP(host) != nil
 	return &trojanDialer{
 		addr:     cfg.Addr,
+		host:     host,
+		port:     port,
+		isIP:     isIP,
 		passHash: hashHex,
 		dialer:   dialer,
 		tlsConfig: &tls.Config{
@@ -287,28 +358,29 @@ func newTrojanDialer(cfg Config, dialer *net.Dialer) *trojanDialer {
 }
 
 func (d *trojanDialer) dialAddr(ctx context.Context) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(d.addr)
-	if err != nil || net.ParseIP(host) != nil {
+	if d.isIP {
 		return d.dialer.DialContext(ctx, "tcp", d.addr)
 	}
 	now := time.Now()
 	d.resolveMu.RLock()
-	cached := d.resolvedIP
+	cached := d.resolvedAddr
 	valid := cached != "" && now.Before(d.resolvedExp)
 	d.resolveMu.RUnlock()
 	if valid {
-		if raw, dialErr := d.dialer.DialContext(ctx, "tcp", net.JoinHostPort(cached, port)); dialErr == nil {
+		if raw, dialErr := d.dialer.DialContext(ctx, "tcp4", cached); dialErr == nil {
 			return raw, nil
 		}
 	}
-	ips, lookupErr := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	ips, lookupErr := net.DefaultResolver.LookupIP(ctx, "ip4", d.host)
 	if lookupErr == nil && len(ips) > 0 {
-		ipStr := ips[0].String()
+		resolved := net.JoinHostPort(ips[0].String(), d.port)
 		d.resolveMu.Lock()
-		d.resolvedIP = ipStr
+		d.resolvedAddr = resolved
 		d.resolvedExp = time.Now().Add(5 * time.Minute)
 		d.resolveMu.Unlock()
-		return d.dialer.DialContext(ctx, "tcp", net.JoinHostPort(ipStr, port))
+		if raw, dialErr := d.dialer.DialContext(ctx, "tcp4", resolved); dialErr == nil {
+			return raw, nil
+		}
 	}
 	return d.dialer.DialContext(ctx, "tcp", d.addr)
 }
@@ -328,7 +400,9 @@ func (d *trojanDialer) DialContext(ctx context.Context, network, targetAddr stri
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	tlsConn := tls.Client(raw, d.tlsConfig.Clone())
+	// d.tlsConfig is immutable after construction (ServerName/InsecureSkipVerify fixed),
+	// so crypto/tls.Client can reuse it directly without per-dial Clone().
+	tlsConn := tls.Client(raw, d.tlsConfig)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -372,29 +446,57 @@ func buildTrojanHeader(passHash []byte, targetAddr string) ([]byte, error) {
 	return buf, nil
 }
 
+var trojanFirstWritePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 1024)
+		return &b
+	},
+}
+
 // trojanConn coalesces the Trojan header with the first payload write (e.g. inner TLS ClientHello)
 // into a single outer TLS record to save a round-trip write on connection setup.
 type trojanConn struct {
 	net.Conn
-	mu     sync.Mutex
-	header []byte
+	headerSent atomic.Bool
+	mu         sync.Mutex
+	header     []byte
 }
 
 func (c *trojanConn) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	hdr := c.header
-	if len(hdr) > 0 {
-		c.header = nil
-		c.mu.Unlock()
-		combined := make([]byte, len(hdr)+len(p))
-		copy(combined, hdr)
-		copy(combined[len(hdr):], p)
-		n, err := c.Conn.Write(combined)
-		if n <= len(hdr) {
-			return 0, err
-		}
-		return n - len(hdr), err
+	if c.headerSent.Load() {
+		return c.Conn.Write(p)
 	}
+	c.mu.Lock()
+	if c.headerSent.Load() {
+		c.mu.Unlock()
+		return c.Conn.Write(p)
+	}
+	hdr := c.header
+	c.header = nil
+	if len(hdr) == 0 {
+		c.headerSent.Store(true)
+		c.mu.Unlock()
+		return c.Conn.Write(p)
+	}
+	hdrLen := len(hdr)
+	var n int
+	var err error
+	if cap(hdr)-hdrLen >= len(p) {
+		combined := append(hdr, p...)
+		n, err = c.Conn.Write(combined)
+	} else {
+		bp := trojanFirstWritePool.Get().(*[]byte)
+		buf := append(append((*bp)[:0], hdr...), p...)
+		n, err = c.Conn.Write(buf)
+		if cap(buf) <= 8<<10 {
+			*bp = buf[:0]
+			trojanFirstWritePool.Put(bp)
+		}
+	}
+	c.headerSent.Store(true)
 	c.mu.Unlock()
-	return c.Conn.Write(p)
+	if n <= hdrLen {
+		return 0, err
+	}
+	return n - hdrLen, err
 }

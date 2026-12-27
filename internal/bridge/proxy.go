@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
+	"github.com/skrashevich/quasar-bridge/internal/netproxy"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
 	"net"
 	"net/http"
@@ -38,7 +39,7 @@ func (p *Proxy) upstreamHTTPClient() *http.Client {
 		p.httpClient = &http.Client{
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           dialer.DialContext,
+				DialContext:           netproxy.NewCachingDialer(dialer, 5*time.Minute),
 				ForceAttemptHTTP2:     false, // WebSocket Upgrade requires HTTP/1.1.
 				MaxIdleConns:          8,
 				MaxIdleConnsPerHost:   4,
@@ -197,18 +198,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Decode non-audio protobuf frames ONCE and share across journal, observer,
 			// subscription monitor, and native session (cuts ARM64 decode CPU ~3.5x).
 			decoded := wire.Decode(data, dir)
-			if trace != nil {
-				if direction == "client" {
-					trace.clientFrame(decoded)
-				} else {
-					trace.serverFrame(decoded, false)
-				}
-			}
-			if p.FrameObserver != nil {
-				p.FrameObserver(direction, kind, data, decoded)
-			} else if p.Observer != nil {
-				p.Observer(direction, kind, data)
-			}
 			if session != nil {
 				if fastSession != nil {
 					if direction == "client" {
@@ -221,16 +210,28 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				} else {
 					err = session.Server(ctx, kind, data)
 				}
-				if err != nil {
-					return
+			} else {
+				send := Sender(dst.Write)
+				if direction == "server" {
+					send = downSend
 				}
-				continue
+				err = send(ctx, kind, data)
 			}
-			send := Sender(dst.Write)
-			if direction == "server" {
-				send = downSend
+			// Run diagnostic journal & frame observer AFTER forwarding so packet cloning
+			// and stderr slog writes never add latency before the frame leaves the socket.
+			if trace != nil {
+				if direction == "client" {
+					trace.clientFrame(decoded)
+				} else {
+					trace.serverFrame(decoded, false)
+				}
 			}
-			if err := send(ctx, kind, data); err != nil {
+			if p.FrameObserver != nil {
+				p.FrameObserver(direction, kind, data, decoded)
+			} else if p.Observer != nil {
+				p.Observer(direction, kind, data)
+			}
+			if err != nil {
 				return
 			}
 		}

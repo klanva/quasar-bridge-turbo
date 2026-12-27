@@ -61,6 +61,18 @@ var (
 	reAbbrNe             = regexp.MustCompile(`(?i)(^|[\s,(«"'\d])н\.\s*э\.`)
 	reTechPronounce      = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}_])(Wi-?Fi|Bluetooth|AirPlay|ChatGPT|OpenAI|GitHub|USB-C|USB|HDMI|VPN|API|YouTube|Telegram|Spotify|iPhone|iPad|MacBook|macOS|iOS|Android|Windows|Linux|Google|Apple|Python)($|[^\p{L}\p{N}_])`)
 	reTextOnlyLinkNotice = regexp.MustCompile(`(?i)ссылка\s+доступна\s+в\s+текстовом\s+ответе[.!]?`)
+
+	speechMathReplacer = strings.NewReplacer(
+		"→", " — ",
+		"⇒", " — ",
+		"←", " ",
+		"↔", " ",
+		"≈", "примерно ",
+		"≠", " не равно ",
+		"≤", " не больше ",
+		"≥", " не меньше ",
+		"•", " ",
+	)
 )
 
 // speechText leaves the displayed answer and dialogue history to the caller.
@@ -86,61 +98,137 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 	if text == "" {
 		return text, false
 	}
+	// Single-pass UTF-8 byte classification avoids O(N*M) non-ASCII strings.ContainsAny
+	// scans on plain Russian speech (ASCII < 0x80, Cyrillic = 0xD0/0xD1, °/×/÷ = 0xC2/0xC3,
+	// emoji/bullets/arrows/₽/€/【 >= 0xE2).
+	const (
+		fAnglePlus uint32 = 1 << iota
+		fBacktick
+		fStar
+		fUnder
+		fTilde
+		fHash
+		fGT
+		fDash
+		fBracket
+		fParen
+		fDigit
+		fASCIIAlpha
+		fDot
+		fSlash
+		fDollar
+		fC2C3
+		fByte3Plus
+	)
+	var mask uint32
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c < 0x80 {
+			switch {
+			case c >= '0' && c <= '9':
+				mask |= fDigit
+			case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+				mask |= fASCIIAlpha
+			case c == '<' || c == '+':
+				mask |= fAnglePlus
+			case c == '`':
+				mask |= fBacktick
+			case c == '*':
+				mask |= fStar
+			case c == '_':
+				mask |= fUnder
+			case c == '~':
+				mask |= fTilde
+			case c == '#':
+				mask |= fHash
+			case c == '>':
+				mask |= fGT
+			case c == '-':
+				mask |= fDash
+			case c == '[':
+				mask |= fBracket
+			case c == '(':
+				mask |= fParen
+			case c == '.':
+				mask |= fDot
+			case c == '/':
+				mask |= fSlash
+			case c == '$':
+				mask |= fDollar
+			}
+		} else if c >= 0xE2 {
+			mask |= fByte3Plus
+		} else if c == 0xC2 || c == 0xC3 {
+			mask |= fC2C3
+		}
+	}
+
 	// Preserve <speaker ...>, sil <[500]>, and <[phonemes]> verbatim.
 	var tags []string
-	protected := ttsMarkup.ReplaceAllStringFunc(text, func(m string) string {
-		// Stress marks like "+о" should not be hidden as placeholders.
-		if strings.HasPrefix(m, "+") {
-			return m
-		}
-		idx := len(tags)
-		tags = append(tags, m)
-		return "\x00T" + string(rune('A'+idx%26)) + string(rune('0'+idx/26)) + "\x00"
-	})
+	protected := text
+	if mask&fAnglePlus != 0 {
+		protected = ttsMarkup.ReplaceAllStringFunc(text, func(m string) string {
+			// Stress marks like "+о" should not be hidden as placeholders.
+			if strings.HasPrefix(m, "+") {
+				return m
+			}
+			idx := len(tags)
+			tags = append(tags, m)
+			return "\x00T" + string(rune('A'+idx%26)) + string(rune('0'+idx/26)) + "\x00"
+		})
+	}
 
 	s := protected
-	if strings.Contains(s, "```") {
-		s = reFencedCode.ReplaceAllString(s, " $1 ")
+	if mask&fBacktick != 0 {
+		if strings.Contains(s, "```") {
+			s = reFencedCode.ReplaceAllString(s, " $1 ")
+		}
+		if strings.ContainsRune(s, '`') {
+			s = reInlineCode.ReplaceAllString(s, "$1")
+			s = strings.ReplaceAll(s, "`", "")
+		}
 	}
-	if strings.ContainsRune(s, '`') {
-		s = reInlineCode.ReplaceAllString(s, "$1")
-		s = strings.ReplaceAll(s, "`", "")
-	}
-	if strings.Contains(s, "**") || strings.Contains(s, "__") {
+	if mask&(fStar|fUnder) != 0 && (strings.Contains(s, "**") || strings.Contains(s, "__")) {
 		s = reBoldDouble.ReplaceAllString(s, "$1$2")
 	}
-	if strings.Contains(s, "~~") {
+	if mask&fTilde != 0 && strings.Contains(s, "~~") {
 		s = reStrike.ReplaceAllString(s, "$1")
 	}
-	if strings.ContainsRune(s, '*') {
+	if mask&fStar != 0 && strings.ContainsRune(s, '*') {
 		s = reItalicStar.ReplaceAllString(s, "$1$2$3")
 	}
-	if strings.ContainsRune(s, '#') {
+	if mask&fHash != 0 {
 		s = reHeading.ReplaceAllString(s, "")
 	}
-	if strings.ContainsRune(s, '>') {
+	if mask&fGT != 0 {
 		s = reBlockquote.ReplaceAllString(s, "")
 	}
-	s = reHorizontalRule.ReplaceAllString(s, "")
-	s = reBullet.ReplaceAllString(s, "")
+	if mask&(fDash|fStar|fUnder) != 0 && (strings.Contains(s, "---") || strings.Contains(s, "***") || strings.Contains(s, "___")) {
+		s = reHorizontalRule.ReplaceAllString(s, "")
+	}
+	if mask&(fDash|fStar|fByte3Plus) != 0 {
+		if mask&(fDash|fStar) != 0 || strings.ContainsAny(s, "•▪▫–—") {
+			s = reBullet.ReplaceAllString(s, "")
+		}
+	}
 
-	if strings.Contains(strings.ToLower(s), "ссылка") {
+	if hasLinkNoticeCandidate(s) {
 		s = reTextOnlyLinkNotice.ReplaceAllString(s, " ")
 	}
-	if strings.ContainsAny(s, "[【") {
+	if mask&(fBracket|fByte3Plus) != 0 && (mask&fBracket != 0 || strings.ContainsRune(s, '【')) {
 		s = reCitationBracket.ReplaceAllString(s, " ")
 	}
-	if strings.ContainsRune(s, '(') {
+	if mask&fParen != 0 {
 		s = reBareDomainParen.ReplaceAllString(s, " ")
 		s = reEmptyParens.ReplaceAllString(s, " ")
 	}
-	if strings.ContainsAny(s, "₽°$€") || strings.ContainsAny(s, "ГМТКВгмтквдfF") {
-		if strings.ContainsRune(s, '₽') {
+	if mask&fDigit != 0 {
+		if mask&fByte3Plus != 0 && strings.ContainsRune(s, '₽') {
 			s = reUnitRub.ReplaceAllStringFunc(s, func(m string) string {
 				return replacePluralUnit(m, reUnitRub, "рубль", "рубля", "рублей")
 			})
 		}
-		if strings.ContainsRune(s, '$') {
+		if mask&fDollar != 0 {
 			s = reUnitUsdPrefix.ReplaceAllStringFunc(s, func(m string) string {
 				return replacePluralUnit(m, reUnitUsdPrefix, "доллар", "доллара", "долларов")
 			})
@@ -148,100 +236,108 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 				return replacePluralUnit(m, reUnitUsdSuffix, "доллар", "доллара", "долларов")
 			})
 		}
-		if strings.ContainsRune(s, '€') {
+		if mask&fByte3Plus != 0 && strings.ContainsRune(s, '€') {
 			s = reUnitEurPrefix.ReplaceAllString(s, "$1 евро")
 			s = reUnitEurSuffix.ReplaceAllString(s, "$1 евро")
 		}
-		if strings.ContainsRune(s, '°') {
+		if mask&fC2C3 != 0 && strings.ContainsRune(s, '°') {
 			s = reUnitDegC.ReplaceAllStringFunc(s, func(m string) string {
 				return replacePluralUnitPreserveSuffix(m, reUnitDegC, "градус", "градуса", "градусов")
 			})
 		}
-		lower := strings.ToLower(s)
-		if strings.Contains(lower, "мач") {
-			s = reUnitMah.ReplaceAllStringFunc(s, func(m string) string {
-				return replaceUnitPreserve(m, "мач", "миллиампер часов")
-			})
-		}
-		if strings.Contains(lower, "гц") {
-			s = reUnitGhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "ггц", "гигагерц") })
-			s = reUnitMhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мгц", "мегагерц") })
-			s = reUnitKhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "кгц", "килогерц") })
-			s = reUnitHz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гц", "герц") })
-		}
-		if strings.Contains(lower, "бит/с") {
-			s = reUnitGbps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гбит/с", "гигабит в секунду") })
-			s = reUnitMbps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мбит/с", "мегабит в секунду") })
-		}
-		if strings.Contains(s, "ТБ") || strings.Contains(s, "Тб") {
-			s = reUnitTb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "тб", "терабайт") })
-		}
-		if strings.Contains(s, "ГБ") || strings.Contains(s, "Гб") {
-			s = reUnitGb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гб", "гигабайт") })
-		}
-		if strings.Contains(s, "МБ") || strings.Contains(s, "Мб") {
-			s = reUnitMb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мб", "мегабайт") })
-		}
-		if strings.Contains(s, "КБ") || strings.Contains(s, "Кб") {
-			s = reUnitKb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "кб", "килобайт") })
-		}
-		if strings.Contains(lower, "вт") {
-			s = reUnitKwh.ReplaceAllStringFunc(s, func(m string) string {
-				if strings.ContainsRune(m, '·') {
-					return replaceUnitPreserve(m, "квт·ч", "киловатт-часов")
-				}
-				return replaceUnitPreserve(m, "квт*ч", "киловатт-часов")
-			})
-			s = reUnitKw.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "квт", "киловатт") })
-			s = reUnitW.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "вт", "ватт") })
-		}
-		if strings.Contains(lower, "дб") {
-			s = reUnitDb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "дб", "децибел") })
-		}
-		if strings.Contains(lower, "fps") {
-			s = reUnitFps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "fps", "кадров в секунду") })
+		if strings.ContainsAny(s, "ГМТКВгмтквдfF") {
+			lower := strings.ToLower(s)
+			if strings.Contains(lower, "мач") {
+				s = reUnitMah.ReplaceAllStringFunc(s, func(m string) string {
+					return replaceUnitPreserve(m, "мач", "миллиампер часов")
+				})
+			}
+			if strings.Contains(lower, "гц") {
+				s = reUnitGhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "ггц", "гигагерц") })
+				s = reUnitMhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мгц", "мегагерц") })
+				s = reUnitKhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "кгц", "килогерц") })
+				s = reUnitHz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гц", "герц") })
+			}
+			if strings.Contains(lower, "бит/с") {
+				s = reUnitGbps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гбит/с", "гигабит в секунду") })
+				s = reUnitMbps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мбит/с", "мегабит в секунду") })
+			}
+			if strings.Contains(s, "ТБ") || strings.Contains(s, "Тб") {
+				s = reUnitTb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "тб", "терабайт") })
+			}
+			if strings.Contains(s, "ГБ") || strings.Contains(s, "Гб") {
+				s = reUnitGb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гб", "гигабайт") })
+			}
+			if strings.Contains(s, "МБ") || strings.Contains(s, "Мб") {
+				s = reUnitMb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мб", "мегабайт") })
+			}
+			if strings.Contains(s, "КБ") || strings.Contains(s, "Кб") {
+				s = reUnitKb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "кб", "килобайт") })
+			}
+			if strings.Contains(lower, "вт") {
+				s = reUnitKwh.ReplaceAllStringFunc(s, func(m string) string {
+					if strings.ContainsRune(m, '·') {
+						return replaceUnitPreserve(m, "квт·ч", "киловатт-часов")
+					}
+					return replaceUnitPreserve(m, "квт*ч", "киловатт-часов")
+				})
+				s = reUnitKw.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "квт", "киловатт") })
+				s = reUnitW.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "вт", "ватт") })
+			}
+			if strings.Contains(lower, "дб") {
+				s = reUnitDb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "дб", "децибел") })
+			}
+			if strings.Contains(lower, "fps") {
+				s = reUnitFps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "fps", "кадров в секунду") })
+			}
 		}
 	}
-	if hasASCIIAlpha(s) {
+	if mask&fASCIIAlpha != 0 {
 		s = replaceTechPronunciation(s)
 	}
 
-	if strings.ContainsAny(s, "→←↔⇒≈≠≤≥×÷•") {
-		s = reMathMul.ReplaceAllString(s, "$1 умножить на $2")
-		s = reMathDiv.ReplaceAllString(s, "$1 разделить на $2")
-		s = strings.NewReplacer(
-			"→", " — ",
-			"⇒", " — ",
-			"←", " ",
-			"↔", " ",
-			"≈", "примерно ",
-			"≠", " не равно ",
-			"≤", " не больше ",
-			"≥", " не меньше ",
-			"•", " ",
-		).Replace(s)
+	if mask&(fC2C3|fByte3Plus) != 0 && strings.ContainsAny(s, "→←↔⇒≈≠≤≥×÷•") {
+		if mask&fC2C3 != 0 && strings.ContainsRune(s, '×') {
+			s = reMathMul.ReplaceAllString(s, "$1 умножить на $2")
+		}
+		if mask&fC2C3 != 0 && strings.ContainsRune(s, '÷') {
+			s = reMathDiv.ReplaceAllString(s, "$1 разделить на $2")
+		}
+		s = speechMathReplacer.Replace(s)
 	}
 
-	if cleaned, removed := stripSpeechEmoji(s); removed {
-		s = cleaned
+	if mask&fByte3Plus != 0 {
+		if cleaned, removed := stripSpeechEmoji(s); removed {
+			s = cleaned
+		}
 	}
 
-	if strings.ContainsAny(s, "./") {
-		s = replaceDotAbbrev(s, reAbbrItd, "и так далее")
-		s = replaceDotAbbrev(s, reAbbrTd, "так далее")
-		s = replaceDotAbbrev(s, reAbbrItp, "и тому подобное")
-		s = replaceDotAbbrev(s, reAbbrTp, "тому подобное")
-		s = reAbbrTe.ReplaceAllString(s, "${1}то есть")
-		s = reAbbrTk.ReplaceAllString(s, "${1}так как")
-		s = reAbbrTo.ReplaceAllString(s, "${1}таким образом")
-		s = replaceDotAbbrev(s, reAbbrDoNe, "до нашей эры")
-		s = replaceDotAbbrev(s, reAbbrNe, "нашей эры")
-		s = reAbbrKmh.ReplaceAllStringFunc(s, func(m string) string {
-			return replaceUnitPreserve(m, "км/ч", "километров в час")
-		})
-		s = reAbbrMs.ReplaceAllStringFunc(s, func(m string) string {
-			return replaceUnitPreserve(m, "м/с", "метров в секунду")
-		})
+	if mask&fDot != 0 {
+		if strings.Contains(s, "т.") || strings.Contains(s, "Т.") {
+			s = replaceDotAbbrev(s, reAbbrItd, "и так далее")
+			s = replaceDotAbbrev(s, reAbbrTd, "так далее")
+			s = replaceDotAbbrev(s, reAbbrItp, "и тому подобное")
+			s = replaceDotAbbrev(s, reAbbrTp, "тому подобное")
+			s = reAbbrTe.ReplaceAllString(s, "${1}то есть")
+			s = reAbbrTk.ReplaceAllString(s, "${1}так как")
+			s = reAbbrTo.ReplaceAllString(s, "${1}таким образом")
+		}
+		if strings.Contains(s, "н.") || strings.Contains(s, "Н.") {
+			s = replaceDotAbbrev(s, reAbbrDoNe, "до нашей эры")
+			s = replaceDotAbbrev(s, reAbbrNe, "нашей эры")
+		}
+	}
+	if mask&fSlash != 0 {
+		if strings.Contains(s, "/ч") || strings.Contains(s, "/Ч") {
+			s = reAbbrKmh.ReplaceAllStringFunc(s, func(m string) string {
+				return replaceUnitPreserve(m, "км/ч", "километров в час")
+			})
+		}
+		if strings.Contains(s, "/с") || strings.Contains(s, "/С") {
+			s = reAbbrMs.ReplaceAllStringFunc(s, func(m string) string {
+				return replaceUnitPreserve(m, "м/с", "метров в секунду")
+			})
+		}
 	}
 
 	if s == protected {
@@ -338,6 +434,33 @@ var techPronunciationMap = map[string]string{
 	"python":    "Пайтон",
 }
 
+func hasASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// hasLinkNoticeCandidate is a zero-alloc pre-filter for "ссылка" (any case).
+// UTF-8 Cyrillic 'с' = D1 81, 'С' = D0 A1, 'ы' = D1 8B, 'Ы' = D0 AB.
+func hasLinkNoticeCandidate(s string) bool {
+	for i := 0; i+5 < len(s); i++ {
+		b0, b1 := s[i], s[i+1]
+		if (b0 == 0xD1 && b1 == 0x81) || (b0 == 0xD0 && b1 == 0xA1) {
+			b2, b3 := s[i+2], s[i+3]
+			if (b2 == 0xD1 && b3 == 0x81) || (b2 == 0xD0 && b3 == 0xA1) {
+				b4, b5 := s[i+4], s[i+5]
+				if (b4 == 0xD1 && b5 == 0x8B) || (b4 == 0xD0 && b5 == 0xAB) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func hasASCIIAlpha(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -351,20 +474,31 @@ func hasASCIIAlpha(s string) bool {
 func replaceTechPronunciation(s string) string {
 	// Loop up to 2 passes so adjacent matches separated by one space both transform.
 	for range 2 {
-		next := reTechPronounce.ReplaceAllStringFunc(s, func(m string) string {
-			sub := reTechPronounce.FindStringSubmatch(m)
-			if len(sub) < 4 {
-				return m
-			}
-			if spoken, ok := techPronunciationMap[strings.ToLower(sub[2])]; ok {
-				return sub[1] + spoken + sub[3]
-			}
-			return m
-		})
-		if next == s {
+		locs := reTechPronounce.FindAllStringSubmatchIndex(s, -1)
+		if len(locs) == 0 {
 			break
 		}
-		s = next
+		var out strings.Builder
+		out.Grow(len(s) + len(locs)*8)
+		last := 0
+		changed := false
+		for _, loc := range locs {
+			out.WriteString(s[last:loc[0]])
+			if spoken, ok := techPronunciationMap[strings.ToLower(s[loc[4]:loc[5]])]; ok {
+				out.WriteString(s[loc[2]:loc[3]])
+				out.WriteString(spoken)
+				out.WriteString(s[loc[6]:loc[7]])
+				changed = true
+			} else {
+				out.WriteString(s[loc[0]:loc[1]])
+			}
+			last = loc[1]
+		}
+		if !changed {
+			break
+		}
+		out.WriteString(s[last:])
+		s = out.String()
 	}
 	return s
 }
@@ -387,6 +521,18 @@ func replaceUnitPreserve(match, unit, spoken string) string {
 }
 
 func stripSpeechEmoji(s string) (string, bool) {
+	// All emoji/variation-selector runes in isSpeechEmojiRune are >= U+200D
+	// (UTF-8 leading byte >= 0xE2); pure ASCII + Cyrillic (0xD0/0xD1) skips rune decoding.
+	has3Byte := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0xE2 {
+			has3Byte = true
+			break
+		}
+	}
+	if !has3Byte {
+		return s, false
+	}
 	found := false
 	for _, r := range s {
 		if isSpeechEmojiRune(r) {
@@ -425,14 +571,39 @@ func isSpeechEmojiRune(r rune) bool {
 	}
 }
 
+func hasSpeechLinkCandidate(text string) bool {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '<', '[', '(':
+			return true
+		case ':':
+			if i+2 < len(text) && text[i+1] == '/' && text[i+2] == '/' {
+				return true
+			}
+		case 'w', 'W':
+			if i+3 < len(text) && text[i+3] == '.' &&
+				(text[i+1] == 'w' || text[i+1] == 'W') &&
+				(text[i+2] == 'w' || text[i+2] == 'W') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func speechLinks(text string, depth int) (string, bool) {
+	if !hasSpeechLinkCandidate(text) {
+		return text, false
+	}
 	var out strings.Builder
+	out.Grow(len(text))
 	changed := false
 	// Exhausted markup parsing falls through to flat URL removal. Bound both
 	// nesting and failed delimiter scans, including malformed bracket runs.
 	budget := 2 * len(text)
 	for i := 0; i < len(text); {
-		if text[i] == '<' {
+		c := text[i]
+		if c == '<' {
 			if end := speechAngleEnd(text, i, &budget); end > i {
 				inside := text[i+1 : end-1]
 				if speechURLPrefix(inside) && !strings.ContainsFunc(inside, unicode.IsSpace) {
@@ -446,13 +617,13 @@ func speechLinks(text string, depth int) (string, bool) {
 				continue
 			}
 		}
-		if speechURLPrefix(text[i:]) && speechURLBoundary(text, i) {
+		if (c == 'h' || c == 'H' || c == 'w' || c == 'W') && speechURLPrefix(text[i:]) && speechURLBoundary(text, i) {
 			out.WriteByte(' ')
 			changed = true
 			i = speechURLEnd(text, i)
 			continue
 		}
-		if depth < 16 && budget > 0 && (text[i] == '[' || text[i] == '(') {
+		if depth < 16 && budget > 0 && (c == '[' || c == '(') {
 			open, close := text[i], byte(')')
 			if open == '[' {
 				close = ']'
@@ -581,10 +752,13 @@ func speechAngleEnd(text string, start int, budget *int) int {
 }
 
 func speechReadable(text string) bool {
-	if speechAudio.MatchString(text) {
-		return true
+	plain := text
+	if strings.ContainsAny(text, "<+") {
+		if speechAudio.MatchString(text) {
+			return true
+		}
+		plain = ttsMarkup.ReplaceAllString(text, "$1")
 	}
-	plain := ttsMarkup.ReplaceAllString(text, "$1")
 	return strings.ContainsFunc(plain, func(r rune) bool {
 		return !unicode.IsSpace(r) && !unicode.IsPunct(r) && !unicode.IsControl(r)
 	})
@@ -592,6 +766,7 @@ func speechReadable(text string) bool {
 
 func speechSpacing(text string) string {
 	var out strings.Builder
+	out.Grow(len(text))
 	var previous rune
 	space := false
 	budget := 2 * len(text)

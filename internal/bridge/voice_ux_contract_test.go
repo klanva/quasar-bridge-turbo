@@ -9,7 +9,6 @@ import (
 	"github.com/coder/websocket"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
-	request "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_request"
 )
 
 // Voice UX Contract (a): follow-up listening stays enabled on conversational
@@ -79,7 +78,7 @@ func TestVoiceUXContractFollowUpListeningOnConversationalQuestions(t *testing.T)
 			defer cancel()
 			p := &nativeRequest{
 				id:           "ux-" + tc.name,
-				request:      &request.TAliceRequestProto{Header: &request.TAliceRequestProto_THeader{RequestId: new("req-" + tc.name)}},
+				requestID:    "req-" + tc.name,
 				ctx:          pctx,
 				cancel:       cancel,
 				musicPlaying: tc.musicPlaying,

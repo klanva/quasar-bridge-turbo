@@ -12,11 +12,24 @@ import (
 // modelMessages keeps model addresses out of subsequent turns too, without
 // changing the original dialogue or assistant/tool content.
 func (e *Engine) modelMessages(messages []llm.Message) []llm.Message {
-	out := slices.Clone(messages)
-	for i := range out {
-		if out[i].Role == "user" {
-			out[i].Content = e.stripModelPrefix(out[i].Content)
+	if len(e.StripPrefixes) == 0 {
+		return messages
+	}
+	var out []llm.Message
+	for i := range messages {
+		if messages[i].Role != "user" {
+			continue
 		}
+		stripped := e.stripModelPrefix(messages[i].Content)
+		if stripped != messages[i].Content {
+			if out == nil {
+				out = slices.Clone(messages)
+			}
+			out[i].Content = stripped
+		}
+	}
+	if out == nil {
+		return messages
 	}
 	return out
 }

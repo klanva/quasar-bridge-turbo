@@ -2,7 +2,6 @@ package bridge
 
 import (
 	"context"
-	"encoding/binary"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -35,9 +34,9 @@ const (
 // avoids false positives on static words like "процент", "оценка", "центр",
 // "реакция", "транзакция", "за счёт", "найди корень", etc.
 var (
-	reWebSearchExplicit = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:поищ\p{L}*|погугл\p{L}*|загугл\p{L}*|гугл\p{L}*|ресерч\p{L}*|рес[её]рч\p{L}*|исследован\p{L}*|research\p{L}*|web[\s-]*search|google|look\s+up|в интернете|в сети|на сайте|на ютубе|в телеграме|на вики|на озоне|на вайлдберриз|на авито|на яндекс маркете)(?:$|[^\p{L}\p{N}])`)
+	reWebSearchExplicit = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:поищ\p{L}*|погугл\p{L}*|загугл\p{L}*|гугл\p{L}*|ресерч\p{L}*|рес[её]рч\p{L}*|исследован\p{L}*|research\p{L}*|web[\s-]*search|google|look\s+up|в интернете|в сети|на сайте|на ютубе|в телеграме|на вики|на озоне|на вайлдберриз|на авито|на яндекс маркете)(?:$|[^\p{L}\p{N}])`)
 
-	reWebSearchStaticVeto = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:` +
+	reWebSearchStaticVeto = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:` +
 		`как (?:работает|устроен\p{L}*|летает|образует\p{L}*|происходит)|` +
 		`кто (?:изобр[её]л|написал|открыл|создал|основал)|` +
 		`дата (?:рождения|смерти|основания|создания)|` +
@@ -47,7 +46,7 @@ var (
 		`найд(?:и|ите|ём|ем|и-ка)\s+(?:корень|синоним\p{L}*|антоним\p{L}*|площадь|периметр|производн\p{L}*|рифм\p{L}*|ошибк\p{L}*|значение|сумму|разность|интеграл|гипотенуз\p{L}*)` +
 		`)(?:$|[^\p{L}\p{N}])`)
 
-	reWebSearchLive = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:` +
+	reWebSearchLive = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:` +
 		// Lookup verbs ("найди / проверь / узнай / посмотри / глянь / выясни / пробей / зачекай")
 		`найд(?:и|ите|и-ка)|найти|провер(?:ь|ьте|ить)|узна(?:й|йте|ть)|выясн(?:и|ите|ить)|посмотр(?:и|ите|еть)|глян(?:ь|ьте)|пробе(?:й|йте)|зачека(?:й|йте)|чекн(?:и|ите)|подскажи (?:где|как доехать|какой сейчас)|сравни(?:\s+цены)?|есть(?:\s+ли)?\s+так(?:ая|ой|ое|ие)|существует\s+ли|что\s+за\s+модел\p{L}*|` +
 		// Temporal / recency
@@ -82,22 +81,25 @@ func needsWebSearch(text string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if reWebSearchExplicit.MatchString(trimmed) {
+	lower := strings.ToLower(trimmed)
+	if reWebSearchExplicit.MatchString(lower) {
 		return true
 	}
-	if reWebSearchStaticVeto.MatchString(trimmed) {
+	if reWebSearchStaticVeto.MatchString(lower) {
 		return false
 	}
-	if reWebSearchLive.MatchString(trimmed) {
+	if reWebSearchLive.MatchString(lower) {
 		return true
 	}
-	nowYear := time.Now().Year()
-	for _, m := range reYearToken.FindAllStringSubmatch(trimmed, -1) {
-		if len(m) < 2 {
-			continue
-		}
-		if y, err := strconv.Atoi(m[1]); err == nil && y >= nowYear-1 && y <= nowYear+1 {
-			return true
+	if hasASCIIDigit(lower) {
+		nowYear := time.Now().Year()
+		for _, m := range reYearToken.FindAllStringSubmatch(lower, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			if y, err := strconv.Atoi(m[1]); err == nil && y >= nowYear-1 && y <= nowYear+1 {
+				return true
+			}
 		}
 	}
 	return false
@@ -444,7 +446,7 @@ func (n *Native) armTTSWatchdog(p *nativeRequest, ttsID, text string, whisper bo
 		n.tts[retryID] = p
 		n.mu.Unlock()
 
-		slog.Warn("native_tts_watchdog_retry", "request", requestTag(p.id), "timeout_ms", timeout.Milliseconds())
+		slog.Warn("native_tts_watchdog_retry", "request", p.tag, "timeout_ms", timeout.Milliseconds())
 		_ = n.sendCancel(p.ctx, ttsID)
 		if err := n.sendTtsGenerate(p.ctx, retryID, text, whisper); err != nil {
 			p.cancel()
@@ -550,12 +552,14 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 		n.mu.Unlock()
 
 		n.wg.Go(func() {
+			// Fire WAN sendCancel concurrently with loopback sendDeferredStart +
+			// deferredPart while guaranteeing sendCancel completes before sendTtsGenerate on n.up.
+			var cancelErrCh chan error
 			if gated {
-				if n.sendCancel(p.ctx, p.id) != nil {
-					close(ready)
-					p.cancel()
-					return
-				}
+				cancelErrCh = make(chan error, 1)
+				n.wg.Go(func() {
+					cancelErrCh <- n.sendCancel(p.ctx, p.id)
+				})
 			} else {
 				if n.ack(p) != nil {
 					close(ready)
@@ -577,6 +581,13 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 			close(ready)
 			n.keepaliveEarlyStream(p)
 			n.waitWhisperReady(p)
+			if cancelErrCh != nil {
+				if <-cancelErrCh != nil {
+					n.abortOpenStream(p)
+					p.cancel()
+					return
+				}
+			}
 			n.mu.Lock()
 			canceled := p.canceled || p.ctx.Err() != nil
 			whisper := p.inputWhisper
@@ -584,7 +595,7 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 			if canceled {
 				return
 			}
-			slog.Info("native_stream_tts_started", "request", requestTag(p.id), "chunk_bytes", len(chunk))
+			slog.Info("native_stream_tts_started", "request", p.tag, "chunk_bytes", len(chunk))
 			if err := n.sendTtsGenerate(p.ctx, ttsID, chunk, whisper); err != nil {
 				n.abortOpenStream(p)
 				p.cancel()
@@ -622,7 +633,7 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 			n.tts[ttsID] = p
 			whisper := p.inputWhisper
 			n.mu.Unlock()
-			slog.Info("native_stream_tts_attached", "request", requestTag(p.id), "chunk_bytes", len(merged))
+			slog.Info("native_stream_tts_attached", "request", p.tag, "chunk_bytes", len(merged))
 			if err := n.sendTtsGenerate(p.ctx, ttsID, merged, whisper); err != nil {
 				n.abortOpenStream(p)
 				p.cancel()
@@ -720,9 +731,8 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 		}
 	}
 	tail = strings.TrimSpace(speechText(tail))
-	if err := n.deferredPart(p, text, voice, true); err != nil {
-		return err
-	}
+	// Dispatch any remaining tail/queued TTS to Yandex before sending the final
+	// deferredPart so synthesis starts immediately while Station receives isLast=true.
 	n.serverMu.Lock()
 	n.mu.Lock()
 	if p.canceled || p.ctx.Err() != nil {
@@ -753,12 +763,12 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 						p.clearNextTTS(n, nextID)
 					}
 				})
-				return nil
+				return n.deferredPart(p, text, voice, true)
 			}
 			p.ttsQueue = append(p.ttsQueue, tail)
 			n.mu.Unlock()
 			n.serverMu.Unlock()
-			return nil
+			return n.deferredPart(p, text, voice, true)
 		}
 		if len(p.ttsQueue) > 0 {
 			p.ttsQueue = append(p.ttsQueue, tail)
@@ -776,7 +786,7 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 			return err
 		}
 		n.armTTSWatchdog(p, ttsID, tail, whisper)
-		return nil
+		return n.deferredPart(p, text, voice, true)
 	}
 	if len(p.ttsQueue) > 0 && p.ttsInFlight && p.nextTTSID == "" {
 		merged := strings.Join(p.ttsQueue, " ")
@@ -792,7 +802,7 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 				p.clearNextTTS(n, nextID)
 			}
 		})
-		return nil
+		return n.deferredPart(p, text, voice, true)
 	}
 	if len(p.ttsQueue) > 0 && !p.ttsInFlight {
 		merged := strings.Join(p.ttsQueue, " ")
@@ -808,14 +818,26 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 			return err
 		}
 		n.armTTSWatchdog(p, ttsID, merged, whisper)
-		return nil
+		return n.deferredPart(p, text, voice, true)
 	}
 	if p.ttsInFlight {
 		n.mu.Unlock()
 		n.serverMu.Unlock()
+		return n.deferredPart(p, text, voice, true)
+	}
+	n.mu.Unlock()
+	n.serverMu.Unlock()
+	// All chunks finished playing while LLM was finalizing; send final card then close Ogg stream.
+	if err := n.deferredPart(p, text, voice, true); err != nil {
+		return err
+	}
+	n.serverMu.Lock()
+	n.mu.Lock()
+	if p.canceled || p.ctx.Err() != nil {
+		n.mu.Unlock()
+		n.serverMu.Unlock()
 		return nil
 	}
-	// All chunks finished playing while LLM was finalizing; close the Ogg stream now.
 	if !p.audioStarted {
 		if n.listenTurn == p {
 			n.disarmListenLocked()
@@ -837,7 +859,7 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 	n.mu.Unlock()
 
 	defer n.serverMu.Unlock()
-	if err := n.down(p.ctx, websocket.MessageBinary, append(binary.BigEndian.AppendUint32(nil, streamID), end...)); err != nil {
+	if err := n.down(p.ctx, websocket.MessageBinary, frameAudio(streamID, end)); err != nil {
 		return err
 	}
 	m := &server.TServerMessage{Message: &server.TServerMessage_StreamControl{StreamControl: &stream.TStreamControl{

@@ -79,6 +79,9 @@ var serviceMarkup = regexp.MustCompile(`(?i)(?:</?[|｜]|<\s*/?\s*(?:[\w.-]+:)?(
 // ValidateAnswer rejects service markup rather than speaking unexecuted calls
 // or internal reasoning. Structured planning bypasses this speech check.
 func ValidateAnswer(text string) error {
+	if strings.IndexByte(text, '<') < 0 {
+		return nil
+	}
 	if serviceMarkup.MatchString(text) {
 		return errors.New("LLM returned service markup instead of a final answer")
 	}
@@ -235,9 +238,9 @@ func isTransientTransportErr(err error) bool {
 		strings.Contains(msg, "http2: server closed idle connection")
 }
 
-func (c *Client) post(ctx context.Context, path string, request any) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+func (c *Client) doPost(ctx context.Context, path string, request any, streamingSSE bool) (*http.Response, error) {
 	baseURL, apiKey := c.BaseURL, c.APIKey
 	if c.API == "chatgpt" {
 		if baseURL != "" && strings.TrimRight(baseURL, "/") != "https://api.openai.com/v1" {
@@ -263,10 +266,24 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 	if err != nil {
 		return nil, errors.New("cannot encode LLM request")
 	}
-	streamingSSE := c.API == "chatgpt" || (c.API == "responses" && path == "/responses" && textDeltaFromContext(ctx) != nil)
+	endpointURL := strings.TrimRight(baseURL, "/") + path
+	if c.API == "chatgpt" && path == "/responses" {
+		endpointURL = "https://api.openai.com/v1/responses"
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	if c.API == "chatgpt" {
+		// An OAuth credential is valid only for this endpoint. A redirect must not
+		// forward it or turn an inference request into a different operation.
+		clone := *hc
+		clone.CheckRedirect = noRedirect
+		hc = &clone
+	}
 	var resp *http.Response
 	for attempt := range 2 {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
 		if err != nil {
 			return nil, errors.New("invalid LLM endpoint")
 		}
@@ -274,20 +291,9 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 		if apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
-		hc := c.HTTP
-		if hc == nil {
-			hc = http.DefaultClient
-		}
 		if streamingSSE {
 			req.Header.Set("Accept", "text/event-stream")
 			req.Header.Set("Accept-Encoding", "identity")
-		}
-		if c.API == "chatgpt" {
-			// An OAuth credential is valid only for this endpoint. A redirect must not
-			// forward it or turn an inference request into a different operation.
-			clone := *hc
-			clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-			hc = &clone
 		}
 		resp, err = hc.Do(req)
 		if err == nil {
@@ -324,13 +330,25 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 		}
 		return nil, errors.New("LLM transport failed")
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
 		if c.API == "chatgpt" {
 			return nil, chatGPTHTTPError(resp)
 		}
 		return nil, llmHTTPError(resp)
 	}
+	return resp, nil
+}
+
+func (c *Client) post(ctx context.Context, path string, request any) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	streamingSSE := c.API == "chatgpt" || (c.API == "responses" && path == "/responses" && textDeltaFromContext(ctx) != nil)
+	resp, err := c.doPost(ctx, path, request, streamingSSE)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
 	if streamingSSE {
 		data, err := readResponseStreamWithHooks(resp.Body, streamHooks{
 			onDelta:          textDeltaFromContext(ctx),
@@ -355,4 +373,38 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 		return nil, errors.New("LLM response exceeded size limit")
 	}
 	return data, nil
+}
+
+func (c *Client) postResponses(ctx context.Context, request any, streamingSSE bool) (Message, error) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	resp, err := c.doPost(ctx, "/responses", request, streamingSSE)
+	if err != nil {
+		return Message{}, err
+	}
+	defer resp.Body.Close()
+	if streamingSSE {
+		msg, err := readParsedResponseStream(resp.Body, streamHooks{
+			onDelta:          textDeltaFromContext(ctx),
+			onDone:           textDoneFromContext(ctx),
+			onWebSearchStart: webSearchStartFromContext(ctx),
+			onTelemetry:      responseTelemetryFromContext(ctx),
+		})
+		if err != nil && ctx.Err() != nil {
+			return Message{}, fmt.Errorf("LLM transport: %w", ctx.Err())
+		}
+		return msg, err
+	}
+	const maxResponseBytes = 2 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return Message{}, fmt.Errorf("LLM transport: %w", ctx.Err())
+		}
+		return Message{}, errors.New("cannot read LLM response")
+	}
+	if len(data) > maxResponseBytes {
+		return Message{}, errors.New("LLM response exceeded size limit")
+	}
+	return parseResponse(data)
 }

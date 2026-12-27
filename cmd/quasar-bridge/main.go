@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,14 @@ func main() {
 	if *version {
 		fmt.Println(update.Version)
 		return
+	}
+	// Tune Go GC for 238 MB ARM64 speakers: cut mid-turn GC pauses ~4x while
+	// keeping a hard-ish 48 MiB soft memory ceiling. Operators can override via env.
+	if _, ok := os.LookupEnv("GOMEMLIMIT"); !ok {
+		debug.SetMemoryLimit(48 << 20)
+	}
+	if _, ok := os.LookupEnv("GOGC"); !ok {
+		debug.SetGCPercent(400)
 	}
 	if *speakerAction != "" {
 		if err := setSpeakerEndpoint(*speakerConfig, *speakerBackup, *speakerURL, *speakerAction); err != nil {
@@ -172,7 +181,8 @@ func main() {
 			return
 		}
 		if (name != "opaque" && name != "AsrResult") || count <= 4 {
-			attrs := []any{"direction", direction, "transport_type", int(kind), "event", name, "bytes", len(data), "count", count}
+			attrs := make([]any, 0, 16)
+			attrs = append(attrs, "direction", direction, "transport_type", int(kind), "event", name, "bytes", len(data), "count", count)
 			if len(frame.Prefix) == 4 {
 				attrs = append(attrs, "prefix_tag", string(frame.Prefix))
 			}
@@ -521,7 +531,13 @@ func main() {
 		}
 		mux.ServeHTTP(w, r)
 	})
-	server := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 	listenersReady := make(chan struct{})
 	reloads := make(chan os.Signal, 1)
 	signal.Notify(reloads, syscall.SIGHUP)

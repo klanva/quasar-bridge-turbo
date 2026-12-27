@@ -28,8 +28,31 @@ type oggSource struct {
 	samples        uint64
 }
 
+// frameAudio builds a single-allocation [4-byte big-endian streamID][payload] frame.
+func frameAudio(streamID uint32, payload []byte) []byte {
+	buf := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(buf[:4], streamID)
+	copy(buf[4:], payload)
+	return buf
+}
+
 func (o *oggSpeech) next() { o.source = new(oggSource); o.trim = 0 }
+
+// feedWithPrefix feeds raw Ogg bytes and directly builds a single-allocation
+// [4-byte streamID][Ogg pages...] frame (returns nil if no output pages emitted).
+func (o *oggSpeech) feedWithPrefix(streamID uint32, b []byte) ([]byte, error) {
+	out, err := o.feedTo(nil, streamID, true, b)
+	if err != nil || len(out) <= 4 {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (o *oggSpeech) feed(b []byte) ([]byte, error) {
+	return o.feedTo(nil, 0, false, b)
+}
+
+func (o *oggSpeech) feedTo(out []byte, streamID uint32, withPrefix bool, b []byte) ([]byte, error) {
 	if o.source == nil {
 		o.next()
 	}
@@ -38,7 +61,6 @@ func (o *oggSpeech) feed(b []byte) ([]byte, error) {
 		return nil, errors.New("oversized Ogg input")
 	}
 	s.buffer = append(s.buffer, b...)
-	var out []byte
 	for len(s.buffer) >= 27 {
 		p := s.buffer
 		if string(p[:4]) != "OggS" || p[4] != 0 {
@@ -101,6 +123,10 @@ func (o *oggSpeech) feed(b []byte) ([]byte, error) {
 				}
 				if len(o.head) == 0 {
 					o.head = bytes.Clone(packet)
+					if out == nil && withPrefix {
+						out = make([]byte, 4, 4+len(b)+64)
+						binary.BigEndian.PutUint32(out[:4], streamID)
+					}
 					out = o.appendPage(out, packet, 2, 0)
 				} else if packet[9] != o.head[9] || !bytes.Equal(packet[18:], o.head[18:]) {
 					return nil, errors.New("incompatible Opus segments")
@@ -110,6 +136,10 @@ func (o *oggSpeech) feed(b []byte) ([]byte, error) {
 					return nil, errors.New("missing OpusTags")
 				}
 				if o.sequence == 1 {
+					if out == nil && withPrefix {
+						out = make([]byte, 4, 4+len(b)+64)
+						binary.BigEndian.PutUint32(out[:4], streamID)
+					}
 					out = o.appendPage(out, packet, 0, 0)
 				}
 			default:
@@ -119,7 +149,13 @@ func (o *oggSpeech) feed(b []byte) ([]byte, error) {
 				}
 				if !s.discardAudio {
 					s.samples += samples
-					out = o.appendFlushPending(out, 0, 0)
+					if o.hasPending {
+						if out == nil && withPrefix {
+							out = make([]byte, 4, 4+len(b)+64)
+							binary.BigEndian.PutUint32(out[:4], streamID)
+						}
+						out = o.appendFlushPending(out, 0, 0)
+					}
 					o.pending = append(o.pending[:0], packet...)
 					o.hasPending = true
 					o.pendingSamples = samples
@@ -151,8 +187,18 @@ func (o *oggSpeech) endSource() error {
 	return nil
 }
 func (o *oggSpeech) silence() []byte {
+	return o.appendSilence(make([]byte, 0, 5*36))
+}
+
+func (o *oggSpeech) silenceWithPrefix(streamID uint32) []byte {
+	out := make([]byte, 4, 4+5*36+64)
+	binary.BigEndian.PutUint32(out[:4], streamID)
+	return o.appendSilence(out)
+}
+
+func (o *oggSpeech) appendSilence(dst []byte) []byte {
 	// RFC 6716: one 20ms CELT frame, with the standard Opus silence payload.
-	out := o.appendFlushPending(nil, 0, 0)
+	out := o.appendFlushPending(dst, 0, 0)
 	for range 5 {
 		o.granule += 960
 		out = o.appendPage(out, []byte{0xf8, 0xff, 0xfe}, 0, o.granule)

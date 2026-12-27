@@ -105,11 +105,16 @@ func (m *SubscriptionMonitor) Speaker() SpeakerInfo {
 	return SpeakerInfo{}
 }
 
+type deviceStateFrameSession interface {
+	ClientFrameWithState(context.Context, websocket.MessageType, []byte, wire.Frame, *device.TDeviceState) error
+}
+
 func (s *subscriptionSession) Client(ctx context.Context, kind websocket.MessageType, data []byte) error {
 	return s.ClientFrame(ctx, kind, data, wire.Decode(data, wire.ClientToServer))
 }
 
 func (s *subscriptionSession) ClientFrame(ctx context.Context, kind websocket.MessageType, data []byte, f wire.Frame) error {
+	var decodedDS *device.TDeviceState
 	if e := f.Client.GetEvent(); e != nil {
 		if update := e.GetCapabilityUpdateState(); update != nil {
 			s.capability(update.GetEndpointId(), update.GetCapability(), update.GetAnyCapability())
@@ -128,6 +133,7 @@ func (s *subscriptionSession) ClientFrame(ctx context.Context, kind websocket.Me
 					ds = nil
 				}
 			}
+			decodedDS = ds
 			deviceID := ds.GetDeviceId()
 			applicationID := req.GetApplication().GetDeviceId()
 			// Conflicting identities cannot establish ownership of account state.
@@ -188,6 +194,9 @@ func (s *subscriptionSession) ClientFrame(ctx context.Context, kind websocket.Me
 		}
 	}
 	if s.delegate != nil {
+		if fastDS, ok := s.delegate.(deviceStateFrameSession); ok && decodedDS != nil {
+			return fastDS.ClientFrameWithState(ctx, kind, data, f, decodedDS)
+		}
 		if fast, ok := s.delegate.(frameSession); ok {
 			return fast.ClientFrame(ctx, kind, data, f)
 		}

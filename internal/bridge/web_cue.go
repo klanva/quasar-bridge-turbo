@@ -1,7 +1,6 @@
 package bridge
 
 import (
-	"encoding/binary"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -169,7 +168,7 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 				ev.Header.StreamId = new(int64(streamID))
 				if ref := ev.Header.SubRequestRef; ref != nil {
 					ref.MessageId = p.id
-					ref.RequestId = p.request.GetHeader().GetRequestId()
+					ref.RequestId = p.requestID
 				}
 			}
 			speakBytes, err := (wire.Frame{Server: speak, Prefix: []byte("AAPI")}).Marshal()
@@ -209,17 +208,17 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 			}
 			n.mu.Unlock()
 
-			slog.Info("native_web_search_cue_cached", "request", requestTag(p.id), "stream", streamID, "bytes", len(outAudio))
 			if err := n.down(p.ctx, websocket.MessageBinary, speakBytes); err != nil {
 				p.cancel()
 				return
 			}
 			if len(outAudio) > 0 {
-				if err := n.down(p.ctx, websocket.MessageBinary, append(binary.BigEndian.AppendUint32(nil, streamID), outAudio...)); err != nil {
+				if err := n.down(p.ctx, websocket.MessageBinary, frameAudio(streamID, outAudio)); err != nil {
 					p.cancel()
 					return
 				}
 			}
+			slog.Info("native_web_search_cue_cached", "request", p.reqTag(), "stream", streamID, "bytes", len(outAudio))
 		})
 		return
 	}
@@ -238,12 +237,12 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 	n.mu.Unlock()
 
 	n.wg.Go(func() {
+		var cancelErrCh chan error
 		if gated {
-			if n.sendCancel(p.ctx, p.id) != nil {
-				close(ready)
-				p.cancel()
-				return
-			}
+			cancelErrCh = make(chan error, 1)
+			n.wg.Go(func() {
+				cancelErrCh <- n.sendCancel(p.ctx, p.id)
+			})
 		} else {
 			if n.ack(p) != nil {
 				close(ready)
@@ -264,7 +263,14 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 		}
 		close(ready)
 		n.keepaliveEarlyStream(p)
-		slog.Info("native_web_search_cue_live", "request", requestTag(p.id))
+		if cancelErrCh != nil {
+			if <-cancelErrCh != nil {
+				n.abortOpenStream(p)
+				p.cancel()
+				return
+			}
+		}
+		slog.Info("native_web_search_cue_live", "request", p.reqTag())
 		if err := n.sendTtsGenerate(p.ctx, cueID, cueText, false); err != nil {
 			n.abortOpenStream(p)
 			p.cancel()

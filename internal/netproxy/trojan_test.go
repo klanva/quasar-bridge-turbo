@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -137,5 +138,84 @@ func TestWarmOnWakeRetriesOnceOnTransportError(t *testing.T) {
 	}
 	if h := GlobalTunnelHealth(); !h.OK || h.Status != http.StatusUnauthorized {
 		t.Fatalf("unexpected tunnel health after retry: %+v", h)
+	}
+}
+
+func TestNewCachingDialerConnectsAndCaches(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	dial := NewCachingDialer(&net.Dialer{Timeout: 2 * time.Second}, time.Minute)
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{ln.Addr().String(), net.JoinHostPort("localhost", port), net.JoinHostPort("localhost", port)} {
+		c, err := dial(t.Context(), "tcp", target)
+		if err != nil {
+			t.Fatalf("dial %s: %v", target, err)
+		}
+		_ = c.Close()
+	}
+}
+
+type nopNetConn struct{}
+
+func (nopNetConn) Read(b []byte) (int, error)         { return 0, io.EOF }
+func (nopNetConn) Write(b []byte) (int, error)        { return len(b), nil }
+func (nopNetConn) Close() error                       { return nil }
+func (nopNetConn) LocalAddr() net.Addr                { return nil }
+func (nopNetConn) RemoteAddr() net.Addr               { return nil }
+func (nopNetConn) SetDeadline(time.Time) error        { return nil }
+func (nopNetConn) SetReadDeadline(time.Time) error    { return nil }
+func (nopNetConn) SetWriteDeadline(time.Time) error   { return nil }
+
+func BenchmarkTrojanConnWriteSteady(b *testing.B) {
+	sum := sha256.Sum224([]byte("secret"))
+	passHash := []byte(hex.EncodeToString(sum[:]))
+	hdr, err := buildTrojanHeader(passHash, "api.openai.com:443")
+	if err != nil {
+		b.Fatal(err)
+	}
+	tc := &trojanConn{Conn: nopNetConn{}, header: hdr}
+	if _, err := tc.Write([]byte("clienthello")); err != nil {
+		b.Fatal(err)
+	}
+	frame := make([]byte, 512)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := tc.Write(frame); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkTrojanConnFirstWrite(b *testing.B) {
+	sum := sha256.Sum224([]byte("secret"))
+	passHash := []byte(hex.EncodeToString(sum[:]))
+	clientHello := make([]byte, 512)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		hdr, err := buildTrojanHeader(passHash, "api.openai.com:443")
+		if err != nil {
+			b.Fatal(err)
+		}
+		tc := &trojanConn{Conn: nopNetConn{}, header: hdr}
+		if _, err := tc.Write(clientHello); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

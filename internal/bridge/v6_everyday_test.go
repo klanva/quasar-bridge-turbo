@@ -296,10 +296,8 @@ func TestWebSearchCueLiveCaptureCachedSpliceAndWhisperSkip(t *testing.T) {
 		defer cancel()
 		pctx = engine.Prepare(pctx)
 		p := &nativeRequest{
-			id: reqID,
-			request: &request.TAliceRequestProto{
-				Header: &request.TAliceRequestProto_THeader{RequestId: new("app-" + reqID)},
-			},
+			id:           reqID,
+			requestID:    "app-" + reqID,
 			text:         "Какой курс доллара?",
 			final:        true,
 			ctx:          pctx,
@@ -486,12 +484,10 @@ func TestEarlyNextTTSLookaheadBeforeAudioStarted(t *testing.T) {
 	pctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	p := &nativeRequest{
-		id: "early-lookahead",
-		request: &request.TAliceRequestProto{
-			Header: &request.TAliceRequestProto_THeader{RequestId: new("app-early-lookahead")},
-		},
-		ctx:    pctx,
-		cancel: cancel,
+		id:        "early-lookahead",
+		requestID: "app-early-lookahead",
+		ctx:       pctx,
+		cancel:    cancel,
 	}
 	n.mu.Lock()
 	n.requests[p.id] = p
@@ -560,12 +556,10 @@ func TestTTSWatchdogRetriesStalledTtsGenerateOnce(t *testing.T) {
 	pctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	p := &nativeRequest{
-		id: "tts-watchdog",
-		request: &request.TAliceRequestProto{
-			Header: &request.TAliceRequestProto_THeader{RequestId: new("app-watchdog")},
-		},
-		ctx:    pctx,
-		cancel: cancel,
+		id:        "tts-watchdog",
+		requestID: "app-watchdog",
+		ctx:       pctx,
+		cancel:    cancel,
 	}
 	n.mu.Lock()
 	n.requests[p.id] = p

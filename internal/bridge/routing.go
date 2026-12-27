@@ -49,17 +49,22 @@ type RefusalConfig struct {
 	ContainsAny []string `json:"contains_any"`
 }
 type RouteDecision struct {
-	ticket   dialogue.Ticket
-	prepared bool
-	Route    string `json:"route"`
-	Rule     string `json:"rule,omitempty"`
-	Source   string `json:"source"`
+	ticket          dialogue.Ticket
+	prepared        bool
+	fastPathAnswer  string
+	hasFastPath     bool
+	ttsMarkupKnown  bool
+	ttsMarkupNeeded bool
+	Route           string `json:"route"`
+	Rule            string `json:"rule,omitempty"`
+	Source          string `json:"source"`
 }
 type compiledRule struct {
 	musicFromSite     bool // Only the unchanged shipped rule uses semantic music negation.
 	name, route       string
 	wakewordTags      []string
 	any, none, prefix []string
+	preFilter         []string // Optional zero-alloc literal pre-filter for shipped regex rules.
 	groups            [][]string
 	regex             *regexp.Regexp
 }
@@ -125,6 +130,8 @@ func defaultMusicFromSiteRule() RoutingRule {
 	}}
 }
 
+const speakerPlaybackPattern = `^\s*(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:хватит|стоп|пауза|останови(?:те)?|(?:останови(?:те)?|выключи(?:те)?|прекрати(?:те)?) (?:музыку|воспроизведение|песню|песни|трек|радио)|поставь(?:те)? на паузу|(?:продолжи(?:те)?|возобнови(?:те)?) (?:музыку|воспроизведение|песню|трек))[,\s]*(?:пожалуйста)?[.!?]*\s*$`
+
 func DefaultRoutingConfig() RoutingConfig {
 	ttsHowTo := []string{
 		"скажи как ", "скажи, как ", "скажите как ", "скажите, как ",
@@ -134,7 +141,7 @@ func DefaultRoutingConfig() RoutingConfig {
 	return RoutingConfig{
 		Rules: []RoutingRule{
 			{Name: "bridge_updates", Route: "llm", Match: RoutingMatch{Regex: update.RequestPattern}},
-			{Name: "speaker_playback", Route: "yandex", Match: RoutingMatch{Regex: `^\s*(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:хватит|стоп|пауза|останови(?:те)?|(?:останови(?:те)?|выключи(?:те)?|прекрати(?:те)?) (?:музыку|воспроизведение|песню|песни|трек|радио)|поставь(?:те)? на паузу|(?:продолжи(?:те)?|возобнови(?:те)?) (?:музыку|воспроизведение|песню|трек))[,\s]*(?:пожалуйста)?[.!?]*\s*$`}},
+			{Name: "speaker_playback", Route: "yandex", Match: RoutingMatch{Regex: speakerPlaybackPattern}},
 			defaultMusicFromSiteRule(),
 			{Name: "assistant_readonly", Route: "llm", Match: RoutingMatch{ContainsAny: []string{"о чем мы", "о чём мы", "что мы обсуждали", "в истории", "истории сообщени", "истории диалога", "найди в истории", "что я спрашивал", "когда я спрашивал", "что я просил", "когда я просил", "что ты отвечал", "что ты ответил", "истории запросов", "историю запросов", "прочитай страницу", "открой страницу", "прочитай веб-страницу", "открой веб-страницу", "посмотри сайт", "открой сайт", "http://", "https://"}}},
 			{Name: "tts_whisper", Route: "yandex", Match: RoutingMatch{Regex: ttsNativeWhisperPattern}},
@@ -244,6 +251,16 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 			if err != nil {
 				return fail("invalid regex")
 			}
+			switch m.Regex {
+			case update.RequestPattern:
+				r.preFilter = []string{"обновлени", "новую версию"}
+			case speakerPlaybackPattern:
+				r.preFilter = []string{"хватит", "стоп", "пауз", "останови", "выключи", "прекрати", "продолжи", "возобнови"}
+			case ttsNativeWhisperPattern:
+				r.preFilter = []string{"шёпот", "шепот"}
+			case ttsMarkupRequestPattern:
+				r.preFilter = ttsMarkupKeywords
+			}
 		}
 		r.musicFromSite = reflect.DeepEqual(rule, defaultMusic)
 		if !rule.Disabled {
@@ -277,13 +294,6 @@ func (p *RoutingPolicy) match(text, wakewordTag string) (RouteDecision, bool) {
 		if len(r.any) > 0 && !containsOne(lower, r.any) {
 			continue
 		}
-		if r.musicFromSite {
-			if !webaddress.MusicRequest(text) {
-				continue
-			}
-		} else if containsOne(lower, r.none) {
-			continue
-		}
 		matched := true
 		for _, group := range r.groups {
 			if !containsOne(lower, group) {
@@ -306,8 +316,20 @@ func (p *RoutingPolicy) match(text, wakewordTag string) (RouteDecision, bool) {
 				continue
 			}
 		}
-		if r.regex != nil && !r.regex.MatchString(text) {
+		if r.musicFromSite {
+			if !webaddress.MusicRequest(text) {
+				continue
+			}
+		} else if len(r.none) > 0 && containsOne(lower, r.none) {
 			continue
+		}
+		if r.regex != nil {
+			if len(r.preFilter) > 0 && !containsOne(lower, r.preFilter) {
+				continue
+			}
+			if !r.regex.MatchString(text) {
+				continue
+			}
 		}
 		return RouteDecision{Route: r.route, Rule: r.name, Source: "rule"}, true
 	}

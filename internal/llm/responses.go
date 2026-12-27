@@ -16,6 +16,139 @@ func WithoutHostedTools(ctx context.Context) context.Context {
 	return context.WithValue(ctx, withoutHostedToolsKey{}, true)
 }
 
+var (
+	includeEncryptedReasoning = []string{"reasoning.encrypted_content"}
+	responsesBoolFalse        = false
+	responsesTextJSONFormat   = &responsesText{Format: &responsesTextFormat{Type: "json_object"}}
+	responsesCodeInterpreter  = responsesCodeInterpreterTool{
+		Type:      "code_interpreter",
+		Container: responsesContainerAuto{Type: "auto"},
+	}
+)
+
+type responsesRequest struct {
+	Model             string               `json:"model"`
+	Input             []responsesInputItem `json:"input"`
+	Stream            bool                 `json:"stream"`
+	Store             bool                 `json:"store"`
+	MaxOutputTokens   *int                 `json:"max_output_tokens,omitzero"`
+	Include           []string             `json:"include,omitzero"`
+	Reasoning         *responsesReasoning  `json:"reasoning,omitzero"`
+	PromptCacheKey    string               `json:"prompt_cache_key,omitzero"`
+	Text              *responsesText       `json:"text,omitzero"`
+	Tools             []any                `json:"tools,omitzero"`
+	ToolChoice        string               `json:"tool_choice,omitzero"`
+	ParallelToolCalls *bool                `json:"parallel_tool_calls,omitzero"`
+}
+
+type responsesReasoning struct {
+	Effort string `json:"effort"`
+}
+
+type responsesTextFormat struct {
+	Type string `json:"type"`
+}
+
+type responsesText struct {
+	Format    *responsesTextFormat `json:"format,omitzero"`
+	Verbosity string               `json:"verbosity,omitzero"`
+}
+
+type responsesFunctionTool struct {
+	Type        string         `json:"type"`
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+	Strict      bool           `json:"strict"`
+}
+
+type responsesNamespaceTool struct {
+	Type        string                  `json:"type"`
+	Name        string                  `json:"name"`
+	Description string                  `json:"description"`
+	Tools       []responsesFunctionTool `json:"tools"`
+}
+
+type responsesWebSearchTool struct {
+	Type              string            `json:"type"`
+	SearchContextSize string            `json:"search_context_size,omitzero"`
+	UserLocation      map[string]string `json:"user_location,omitempty"`
+}
+
+type responsesContainerAuto struct {
+	Type string `json:"type"`
+}
+
+type responsesCodeInterpreterTool struct {
+	Type      string                 `json:"type"`
+	Container responsesContainerAuto `json:"container"`
+}
+
+type responsesInputItem struct {
+	raw       jsontext.Value
+	typ       string
+	role      string
+	content   string
+	callID    string
+	name      string
+	arguments string
+	namespace string
+}
+
+func (it responsesInputItem) MarshalJSONTo(enc *jsontext.Encoder) error {
+	if len(it.raw) > 0 {
+		return enc.WriteValue(it.raw)
+	}
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
+	}
+	switch it.typ {
+	case "function_call_output":
+		if err := writeJSONStringKV(enc, "type", "function_call_output"); err != nil {
+			return err
+		}
+		if err := writeJSONStringKV(enc, "call_id", it.callID); err != nil {
+			return err
+		}
+		if err := writeJSONStringKV(enc, "output", it.content); err != nil {
+			return err
+		}
+	case "function_call":
+		if err := writeJSONStringKV(enc, "type", "function_call"); err != nil {
+			return err
+		}
+		if err := writeJSONStringKV(enc, "call_id", it.callID); err != nil {
+			return err
+		}
+		if err := writeJSONStringKV(enc, "name", it.name); err != nil {
+			return err
+		}
+		if err := writeJSONStringKV(enc, "arguments", it.arguments); err != nil {
+			return err
+		}
+		if it.namespace != "" {
+			if err := writeJSONStringKV(enc, "namespace", it.namespace); err != nil {
+				return err
+			}
+		}
+	default:
+		if err := writeJSONStringKV(enc, "role", it.role); err != nil {
+			return err
+		}
+		if err := writeJSONStringKV(enc, "content", it.content); err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndObject)
+}
+
+func writeJSONStringKV(enc *jsontext.Encoder, key, val string) error {
+	if err := enc.WriteToken(jsontext.String(key)); err != nil {
+		return err
+	}
+	return enc.WriteToken(jsontext.String(val))
+}
+
 func (c *Client) responses(ctx context.Context, messages []Message, structured bool, tools []Tool) (Message, error) {
 	subscription := c.API == "chatgpt"
 	if subscription {
@@ -25,30 +158,41 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 			}
 		}
 	}
-	input := make([]any, 0, len(messages))
+	input := make([]responsesInputItem, 0, len(messages))
 	for _, message := range messages {
 		if len(message.responseOutput) > 0 {
 			for _, item := range message.responseOutput {
-				input = append(input, item)
+				input = append(input, responsesInputItem{raw: item})
 			}
 			continue
 		}
 		if message.Role == "tool" {
-			input = append(input, map[string]any{"type": "function_call_output", "call_id": message.ToolCallID, "output": message.Content})
+			input = append(input, responsesInputItem{
+				typ:     "function_call_output",
+				callID:  message.ToolCallID,
+				content: message.Content,
+			})
 			continue
 		}
 		if message.Content != "" || len(message.ToolCalls) == 0 {
-			if subscription && message.Role == "system" {
-				message.Role = "developer"
+			role := message.Role
+			if subscription && role == "system" {
+				role = "developer"
 			}
-			input = append(input, map[string]any{"role": message.Role, "content": message.Content})
+			input = append(input, responsesInputItem{role: role, content: message.Content})
 		}
 		for _, call := range message.ToolCalls {
-			item := map[string]any{"type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments}
+			ns := ""
 			if subscription {
-				item["namespace"] = "quasar"
+				ns = "quasar"
 			}
-			input = append(input, item)
+			input = append(input, responsesInputItem{
+				typ:       "function_call",
+				callID:    call.ID,
+				name:      call.Function.Name,
+				arguments: call.Function.Arguments,
+				namespace: ns,
+			})
 		}
 	}
 	budget := c.MaxOutputTokens
@@ -59,93 +203,123 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 		return Message{}, errors.New("invalid LLM output token budget")
 	}
 	streamResponses := subscription || textDeltaFromContext(ctx) != nil
-	request := map[string]any{
-		"model": c.Model, "input": input, "stream": streamResponses,
-		"store": false, "max_output_tokens": budget,
+	model := c.Model
+	if subscription && c.SubscriptionModel != nil {
+		model = c.SubscriptionModel()
+	}
+	request := responsesRequest{
+		Model:          model,
+		Input:          input,
+		Stream:         streamResponses,
+		Store:          false,
+		PromptCacheKey: c.PromptCacheKey,
+	}
+	if !subscription {
+		request.MaxOutputTokens = &budget
 	}
 	if c.ReasoningEffort != "none" && len(tools) > 0 {
-		request["include"] = []string{"reasoning.encrypted_content"}
+		request.Include = includeEncryptedReasoning
 	}
 	if c.ReasoningEffort != "" {
-		request["reasoning"] = map[string]string{"effort": c.ReasoningEffort}
-	}
-	if c.PromptCacheKey != "" {
-		request["prompt_cache_key"] = c.PromptCacheKey
-	}
-	if subscription {
-		if c.SubscriptionModel != nil {
-			request["model"] = c.SubscriptionModel()
-		}
-		request["stream"] = true
-		delete(request, "max_output_tokens")
+		request.Reasoning = &responsesReasoning{Effort: c.ReasoningEffort}
 	}
 	if structured && !subscription {
-		request["text"] = map[string]any{"format": map[string]string{"type": "json_object"}}
+		request.Text = responsesTextJSONFormat
 	} else if !structured && c.TextVerbosity != "" {
-		request["text"] = map[string]any{"verbosity": c.TextVerbosity}
+		request.Text = &responsesText{Verbosity: c.TextVerbosity}
 	}
-	definitions := make([]any, 0, len(tools)+len(c.HostedTools))
-	for _, tool := range tools {
-		if tool.Type != "function" {
-			return Message{}, errors.New("unsupported LLM function tool")
+	var definitions []any
+	if len(tools) > 0 {
+		if subscription {
+			fnDefs := make([]responsesFunctionTool, 0, len(tools))
+			for _, tool := range tools {
+				if tool.Type != "function" {
+					return Message{}, errors.New("unsupported LLM function tool")
+				}
+				fnDefs = append(fnDefs, responsesFunctionTool{
+					Type:        "function",
+					Name:        tool.Function.Name,
+					Description: tool.Function.Description,
+					Parameters:  tool.Function.Parameters,
+					Strict:      false,
+				})
+			}
+			definitions = make([]any, 0, 1+len(c.HostedTools))
+			definitions = append(definitions, responsesNamespaceTool{
+				Type:        "namespace",
+				Name:        "quasar",
+				Description: "Quasar Bridge assistant tools",
+				Tools:       fnDefs,
+			})
+		} else {
+			definitions = make([]any, 0, len(tools)+len(c.HostedTools))
+			for _, tool := range tools {
+				if tool.Type != "function" {
+					return Message{}, errors.New("unsupported LLM function tool")
+				}
+				definitions = append(definitions, responsesFunctionTool{
+					Type:        "function",
+					Name:        tool.Function.Name,
+					Description: tool.Function.Description,
+					Parameters:  tool.Function.Parameters,
+					Strict:      false,
+				})
+			}
 		}
-		definitions = append(definitions, map[string]any{
-			"type": "function", "name": tool.Function.Name,
-			"description": tool.Function.Description, "parameters": tool.Function.Parameters,
-			"strict": false,
-		})
 	}
-	if subscription && len(definitions) > 0 {
-		definitions = []any{map[string]any{
-			"type": "namespace", "name": "quasar",
-			"description": "Quasar Bridge assistant tools", "tools": definitions,
-		}}
-	}
-	if !structured && ctx.Value(withoutHostedToolsKey{}) != true {
+	if !structured && len(c.HostedTools) > 0 && ctx.Value(withoutHostedToolsKey{}) != true {
+		if definitions == nil {
+			definitions = make([]any, 0, len(c.HostedTools))
+		}
 		for _, tool := range c.HostedTools {
 			switch tool {
 			case "web_search":
-				ws := map[string]any{"type": tool}
-				if c.SearchContextSize != "" {
-					ws["search_context_size"] = c.SearchContextSize
-				}
-				if len(c.WebSearchLocation) > 0 {
-					ws["user_location"] = c.WebSearchLocation
-				}
-				definitions = append(definitions, ws)
+				definitions = append(definitions, responsesWebSearchTool{
+					Type:              "web_search",
+					SearchContextSize: c.SearchContextSize,
+					UserLocation:      c.WebSearchLocation,
+				})
 			case "code_interpreter":
-				definitions = append(definitions, map[string]any{"type": tool, "container": map[string]string{"type": "auto"}})
+				definitions = append(definitions, responsesCodeInterpreter)
 			default:
 				return Message{}, errors.New("unsupported LLM hosted tool")
 			}
 		}
 	}
 	if len(definitions) > 0 {
-		request["tools"] = definitions
-		request["tool_choice"] = "auto"
+		request.Tools = definitions
+		request.ToolChoice = "auto"
 	}
 	if len(tools) > 0 {
-		request["parallel_tool_calls"] = false
+		request.ParallelToolCalls = &responsesBoolFalse
 	}
-	data, err := c.post(ctx, "/responses", request)
-	if err != nil {
-		return Message{}, err
-	}
-	return parseResponse(data)
+	return c.postResponses(ctx, &request, streamResponses)
+}
+
+type completedResponse struct {
+	Status            string           `json:"status"`
+	Output            []jsontext.Value `json:"output"`
+	Error             jsontext.Value   `json:"error"`
+	IncompleteDetails struct {
+		Reason string `json:"reason"`
+	} `json:"incomplete_details"`
+	Usage struct {
+		InputTokens        int `json:"input_tokens"`
+		InputTokensDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
+	} `json:"usage"`
 }
 
 func parseResponse(data []byte) (Message, error) {
-	var response struct {
-		Status            string           `json:"status"`
-		Output            []jsontext.Value `json:"output"`
-		Error             jsontext.Value   `json:"error"`
-		IncompleteDetails struct {
-			Reason string `json:"reason"`
-		} `json:"incomplete_details"`
-	}
+	var response completedResponse
 	if err := json.Unmarshal(data, &response); err != nil {
 		return Message{}, errors.New("invalid LLM response")
 	}
+	return parseCompletedResponse(&response)
+}
+
+func parseCompletedResponse(response *completedResponse) (Message, error) {
 	if response.Status == "failed" || (len(response.Error) > 0 && string(response.Error) != "null") {
 		return Message{}, errors.New("LLM response failed")
 	}

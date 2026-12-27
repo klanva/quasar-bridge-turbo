@@ -282,3 +282,22 @@ func TestWarmTokenRefreshesExpiredAndSkipsFresh(t *testing.T) {
 		t.Fatalf("unexpected refresh on fresh token: refreshes=%d", refreshes.Load())
 	}
 }
+
+func BenchmarkStoreTokenCached(b *testing.B) {
+	s := &Store{Path: filepath.Join(b.TempDir(), "private", "chatgpt.json")}
+	if err := s.save(activeCredentials()); err != nil {
+		b.Fatal(err)
+	}
+	ctx := b.Context()
+	if _, err := s.Token(ctx); err != nil {
+		b.Skipf("platform does not support private store: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		tok, err := s.Token(ctx)
+		if err != nil || tok == "" {
+			b.Fatal(err)
+		}
+	}
+}

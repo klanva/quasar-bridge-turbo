@@ -2,7 +2,6 @@ package bridge
 
 import (
 	"context"
-	"encoding/binary"
 	"log/slog"
 	"sync"
 	"time"
@@ -92,8 +91,8 @@ func (n *Native) progress(p *nativeRequest) func() {
 	return func() { cancelSignal(); <-done }
 }
 func (p *nativeRequest) applicationID() string {
-	if id := p.request.GetHeader().GetRequestId(); id != "" {
-		return id
+	if p.requestID != "" {
+		return p.requestID
 	}
 	return p.id
 }
@@ -109,13 +108,31 @@ func (n *Native) beginDeferred(p *nativeRequest) error {
 }
 func (n *Native) sendDeferredStart(p *nativeRequest) error {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if n.listenTurn != p || p.ctx.Err() != nil {
+		n.mu.Unlock()
 		return context.Canceled
 	}
-	r := &response.TAliceResponseProto{Header: &response.TAliceResponseProto_THeader{RequestId: new(p.applicationID()), ResponseId: new(p.responseID), DialogId: new(p.request.GetHeader().GetDialogId()), SequenceNumber: new(p.request.GetHeader().GetSequenceNumber())}, VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{HasVoiceResponse: true, OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new("")}}, Response: &response.TAliceResponseProto_TResponse{IsStreaming: true, Directives: []*directive.TDirective{{Type: "client_action", Name: "tts_play_placeholder"}}}}
-	// Station schedules post-speech listening from the initial stream envelope.
-	r.VoiceResponse.ShouldListen = n.ShouldListen && p.listenOnStreamStart && !p.silentPlaybackLocked() && !(n.skipListenOnMusicEnabled() && p.musicPlaying) && reply.ListeningAllowed(p.ctx)
+	shouldListen := n.ShouldListen && p.listenOnStreamStart && !p.silentPlaybackLocked() && !(n.skipListenOnMusicEnabled() && p.musicPlaying) && reply.ListeningAllowed(p.ctx)
+	responseID := p.responseID
+	n.mu.Unlock()
+
+	r := &response.TAliceResponseProto{
+		Header: &response.TAliceResponseProto_THeader{
+			RequestId:      new(p.applicationID()),
+			ResponseId:     new(responseID),
+			DialogId:       new(p.dialogID),
+			SequenceNumber: new(p.sequenceNumber),
+		},
+		VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{
+			HasVoiceResponse: true,
+			OutputSpeech:     &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new("")},
+			ShouldListen:     shouldListen,
+		},
+		Response: &response.TAliceResponseProto_TResponse{
+			IsStreaming: true,
+			Directives:  []*directive.TDirective{{Type: "client_action", Name: "tts_play_placeholder"}},
+		},
+	}
 	m := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{Header: &header.TEventHeader{MessageId: newID(), RefMessageId: p.id}, Event: &server.TServerMessage_TEvent_AliceResponse{AliceResponse: r}}}}
 	b, err := (wire.Frame{Server: m, Prefix: []byte("AAPI")}).Marshal()
 	if err != nil {
@@ -124,12 +141,16 @@ func (n *Native) sendDeferredStart(p *nativeRequest) error {
 	if err := n.down(p.ctx, websocket.MessageBinary, b); err != nil {
 		return err
 	}
-	if r.VoiceResponse.ShouldListen {
-		n.stopListenAbort = context.AfterFunc(p.ctx, func() {
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			n.abortListenLocked(p)
-		})
+	if shouldListen {
+		n.mu.Lock()
+		if n.listenTurn == p && !p.canceled && p.ctx.Err() == nil {
+			n.stopListenAbort = context.AfterFunc(p.ctx, func() {
+				n.mu.Lock()
+				defer n.mu.Unlock()
+				n.abortListenLocked(p)
+			})
+		}
+		n.mu.Unlock()
 	}
 	return nil
 }
@@ -209,7 +230,7 @@ func (n *Native) finishSilentAudio(p *nativeRequest) error {
 	end := p.audio.finishSilence()
 	streamID := p.audioStream
 	n.mu.Unlock()
-	if err := n.down(p.ctx, websocket.MessageBinary, append(binary.BigEndian.AppendUint32(nil, streamID), end...)); err != nil {
+	if err := n.down(p.ctx, websocket.MessageBinary, frameAudio(streamID, end)); err != nil {
 		return err
 	}
 	m := &server.TServerMessage{Message: &server.TServerMessage_StreamControl{StreamControl: &stream.TStreamControl{MessageId: p.id, StreamId: int64(streamID), Action: &stream.TStreamControl_Close{Close: &stream.TStreamControl_TActionClose{}}}}}
@@ -255,7 +276,7 @@ func (n *Native) waitAudioAfter(p *nativeRequest, initialDelay time.Duration) {
 					n.serverMu.Unlock()
 					return
 				}
-				b := append(binary.BigEndian.AppendUint32(nil, p.audioStream), p.audio.silence()...)
+				b := p.audio.silenceWithPrefix(p.audioStream)
 				n.mu.Unlock()
 				err := n.down(p.ctx, websocket.MessageBinary, b)
 				n.serverMu.Unlock()

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -34,9 +35,21 @@ func (c Config) Validate() error {
 
 type speakerKey struct{}
 
+type cachedSpeakerHash struct {
+	id   string
+	hash string
+}
+
+var lastSpeakerHash atomic.Pointer[cachedSpeakerHash]
+
 // WithSpeaker scopes context without retaining the raw device identifier.
 func WithSpeaker(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, speakerKey{}, fmt.Sprintf("%x", sha256.Sum256([]byte(id))))
+	if c := lastSpeakerHash.Load(); c != nil && c.id == id {
+		return context.WithValue(ctx, speakerKey{}, c.hash)
+	}
+	h := fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
+	lastSpeakerHash.Store(&cachedSpeakerHash{id: id, hash: h})
+	return context.WithValue(ctx, speakerKey{}, h)
 }
 func key(ctx context.Context) string { s, _ := ctx.Value(speakerKey{}).(string); return s }
 

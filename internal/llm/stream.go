@@ -10,10 +10,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 )
 
-const maxStreamBytes = 2 << 20
+const (
+	maxStreamBytes     = 2 << 20
+	sseInitScanBufSize = 16 << 10
+	sseMaxPooledBuf    = 64 << 10
+)
 
 // ResponseTelemetry captures per-turn token, prompt-cache, and hosted web_search
 // telemetry extracted from OpenAI Responses SSE frames.
@@ -127,71 +132,287 @@ var (
 	sseDoneMarker   = []byte("[DONE]")
 	sseUTF8BOM      = []byte("\xef\xbb\xbf")
 	sseDataPrefix   = []byte("data:")
-	sseDeltaNeedle  = []byte(`"response.output_text.delta"`)
-	sseDoneNeedle   = []byte(`"response.output_text.done"`)
-	sseHeavyNeedles = [][]byte{
-		[]byte(`"response.completed"`),
-		[]byte(`"response.output_item.done"`),
-		[]byte(`"response.failed"`),
-		[]byte(`"response.incomplete"`),
-		[]byte(`"error"`),
-	}
+	sseWebSearchTag = []byte(`"web_search_call"`)
 )
 
-// extractSSEDeltaFast scans a JSON object with a reusable jsontext.Decoder without reflection,
-// verifying full JSON syntax and returning (eventType, delta, ok).
-func extractSSEDeltaFast(dec *jsontext.Decoder, br *bytes.Reader, payload []byte) (eventType string, delta string, ok bool) {
+type sseStreamState struct {
+	scanBuf []byte
+	data    bytes.Buffer
+	reader  bytes.Reader
+	dec     *jsontext.Decoder
+}
+
+var sseStreamPool = sync.Pool{
+	New: func() any {
+		st := &sseStreamState{
+			scanBuf: make([]byte, sseInitScanBufSize),
+		}
+		st.data.Grow(4096)
+		st.dec = jsontext.NewDecoder(&st.reader)
+		return st
+	},
+}
+
+type sseEventKind uint8
+
+const (
+	sseEvNone sseEventKind = iota
+	sseEvIgnore
+	sseEvDelta
+	sseEvDone
+	sseEvWSStart
+	sseEvWSCompleted
+	sseEvHeavy
+)
+
+func classifySSEEventType(raw []byte) sseEventKind {
+	switch string(raw) {
+	case "":
+		return sseEvNone
+	case "response.output_text.delta":
+		return sseEvDelta
+	case "response.output_text.done":
+		return sseEvDone
+	case "response.web_search_call.in_progress", "response.web_search_call.searching":
+		return sseEvWSStart
+	case "response.web_search_call.completed":
+		return sseEvWSCompleted
+	case "response.completed", "response.output_item.done", "response.failed", "response.incomplete", "error":
+		return sseEvHeavy
+	default:
+		return sseEvIgnore
+	}
+}
+
+func skipJSONSpace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONStringRaw(b []byte, i int) (start, end int, hasEsc, ok bool) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, i, false, false
+	}
+	i++
+	start = i
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return start, i, hasEsc, true
+		}
+		if c == '\\' {
+			hasEsc = true
+			i += 2
+			continue
+		}
+		i++
+	}
+	return 0, i, hasEsc, false
+}
+
+func skipJSONValueRaw(b []byte, i int) (int, bool) {
+	i = skipJSONSpace(b, i)
+	if i >= len(b) {
+		return i, false
+	}
+	switch b[i] {
+	case '"':
+		_, end, _, ok := scanJSONStringRaw(b, i)
+		if !ok {
+			return i, false
+		}
+		return end + 1, true
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				_, end, _, ok := scanJSONStringRaw(b, i)
+				if !ok {
+					return i, false
+				}
+				i = end + 1
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return i, false
+	default:
+		start := i
+		for i < len(b) {
+			switch b[i] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				return i, i > start
+			}
+			i++
+		}
+		return i, i > start
+	}
+}
+
+// scanSSEEventDecoder is the fallback decoder path for SSE frames with escaped
+// JSON keys or escaped "type" values.
+func scanSSEEventDecoder(dec *jsontext.Decoder, br *bytes.Reader, payload []byte) (kind sseEventKind, delta string, ok bool) {
 	br.Reset(payload)
 	dec.Reset(br)
 	tok, err := dec.ReadToken()
 	if err != nil || tok.Kind() != '{' {
-		return "", "", false
+		return sseEvNone, "", false
 	}
 	for dec.PeekKind() != '}' {
 		kTok, err := dec.ReadToken()
 		if err != nil || kTok.Kind() != '"' {
-			return "", "", false
+			return sseEvNone, "", false
 		}
-		key := kTok.String()
-		switch key {
+		switch kTok.String() {
 		case "type":
 			vTok, err := dec.ReadToken()
 			if err != nil || vTok.Kind() != '"' {
-				return "", "", false
+				return sseEvNone, "", false
 			}
-			eventType = vTok.String()
+			kind = classifySSEEventType([]byte(vTok.String()))
+			if kind == sseEvHeavy {
+				return sseEvHeavy, "", true
+			}
 		case "delta":
 			if dec.PeekKind() == '"' {
 				vTok, err := dec.ReadToken()
 				if err != nil {
-					return "", "", false
+					return sseEvNone, "", false
 				}
 				delta = vTok.String()
 			} else if err := dec.SkipValue(); err != nil {
-				return "", "", false
+				return sseEvNone, "", false
 			}
 		default:
 			if err := dec.SkipValue(); err != nil {
-				return "", "", false
+				return sseEvNone, "", false
 			}
 		}
 	}
 	if _, err := dec.ReadToken(); err != nil { // closing '}'
-		return "", "", false
+		return sseEvNone, "", false
 	}
 	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return "", "", false
+		return sseEvNone, "", false
 	}
-	return eventType, delta, eventType != ""
+	return kind, delta, kind != sseEvNone
 }
 
-func isHeavySSEEvent(payload []byte) bool {
-	for _, needle := range sseHeavyNeedles {
-		if bytes.Contains(payload, needle) {
-			return true
+// scanSSEEventFast parses an SSE JSON object in a zero-allocation byte pass
+// paired with strict RFC 8259 validation via jsontext.Value.IsValid. Heavy
+// events (response.completed, response.output_item.done, response.failed,
+// response.incomplete, error) bail immediately after reading "type" (~25 B) so
+// the caller can unmarshal the full payload once.
+func scanSSEEventFast(dec *jsontext.Decoder, br *bytes.Reader, payload []byte, wantDelta bool) (kind sseEventKind, delta string, ok bool) {
+	i := skipJSONSpace(payload, 0)
+	if i >= len(payload) || payload[i] != '{' {
+		return sseEvNone, "", false
+	}
+	i = skipJSONSpace(payload, i+1)
+	var (
+		hasDelta   bool
+		deltaStart int
+		deltaEnd   int
+		deltaEsc   bool
+	)
+	for i < len(payload) && payload[i] != '}' {
+		kStart, kEnd, kEsc, kOK := scanJSONStringRaw(payload, i)
+		if !kOK {
+			return sseEvNone, "", false
+		}
+		if kEsc {
+			return scanSSEEventDecoder(dec, br, payload)
+		}
+		i = skipJSONSpace(payload, kEnd+1)
+		if i >= len(payload) || payload[i] != ':' {
+			return sseEvNone, "", false
+		}
+		i = skipJSONSpace(payload, i+1)
+		if i >= len(payload) {
+			return sseEvNone, "", false
+		}
+		key := payload[kStart:kEnd]
+		switch string(key) {
+		case "type":
+			vStart, vEnd, vEsc, vOK := scanJSONStringRaw(payload, i)
+			if !vOK {
+				return sseEvNone, "", false
+			}
+			if vEsc {
+				return scanSSEEventDecoder(dec, br, payload)
+			}
+			kind = classifySSEEventType(payload[vStart:vEnd])
+			if kind == sseEvNone {
+				return sseEvNone, "", false
+			}
+			if kind == sseEvHeavy {
+				return sseEvHeavy, "", true
+			}
+			i = vEnd + 1
+		case "delta":
+			if payload[i] == '"' {
+				vStart, vEnd, vEsc, vOK := scanJSONStringRaw(payload, i)
+				if !vOK {
+					return sseEvNone, "", false
+				}
+				hasDelta, deltaStart, deltaEnd, deltaEsc = true, vStart, vEnd, vEsc
+				i = vEnd + 1
+			} else {
+				next, vOK := skipJSONValueRaw(payload, i)
+				if !vOK {
+					return sseEvNone, "", false
+				}
+				i = next
+			}
+		default:
+			next, vOK := skipJSONValueRaw(payload, i)
+			if !vOK {
+				return sseEvNone, "", false
+			}
+			i = next
+		}
+		i = skipJSONSpace(payload, i)
+		if i < len(payload) && payload[i] == ',' {
+			i = skipJSONSpace(payload, i+1)
+			continue
+		}
+		break
+	}
+	if i >= len(payload) || payload[i] != '}' || kind == sseEvNone {
+		return sseEvNone, "", false
+	}
+	if !jsontext.Value(payload).IsValid() {
+		return sseEvNone, "", false
+	}
+	if kind == sseEvDelta && wantDelta && hasDelta {
+		if !deltaEsc {
+			delta = string(payload[deltaStart:deltaEnd])
+		} else {
+			br.Reset(payload[deltaStart-1 : deltaEnd+1])
+			dec.Reset(br)
+			vTok, err := dec.ReadToken()
+			if err != nil || vTok.Kind() != '"' {
+				return sseEvNone, "", false
+			}
+			delta = vTok.String()
 		}
 	}
-	return false
+	return kind, delta, true
 }
 
 type streamHooks struct {
@@ -206,13 +427,75 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 }
 
 func readResponseStreamWithHooks(body io.Reader, hooks streamHooks) ([]byte, error) {
+	raw, _, err := readResponseStreamCore(body, hooks, false)
+	return raw, err
+}
+
+func readParsedResponseStream(body io.Reader, hooks streamHooks) (Message, error) {
+	_, msg, err := readResponseStreamCore(body, hooks, true)
+	return msg, err
+}
+
+func emitCompletedTelemetry(completed *completedResponse, onTelemetry func(ResponseTelemetry), wsCalls, wsItemCalls int, wsFirstStart, wsActiveStart time.Time, wsElapsed time.Duration) {
+	calls := wsCalls
+	if calls == 0 {
+		if wsItemCalls > 0 {
+			calls = wsItemCalls
+		} else {
+			for _, raw := range completed.Output {
+				if !bytes.Contains(raw, sseWebSearchTag) {
+					continue
+				}
+				var out struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(raw, &out) == nil && out.Type == "web_search_call" {
+					calls++
+				}
+			}
+		}
+		if calls == 0 && !wsFirstStart.IsZero() {
+			calls = 1
+		}
+	}
+	elapsed := wsElapsed
+	if !wsActiveStart.IsZero() {
+		elapsed += time.Since(wsActiveStart)
+	} else if elapsed == 0 && !wsFirstStart.IsZero() {
+		elapsed = time.Since(wsFirstStart)
+	}
+	onTelemetry(ResponseTelemetry{
+		InputTokens:    completed.Usage.InputTokens,
+		CachedTokens:   completed.Usage.InputTokensDetails.CachedTokens,
+		WebSearchCalls: calls,
+		WebSearchMS:    elapsed.Milliseconds(),
+	})
+}
+
+func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([]byte, Message, error) {
+	st := sseStreamPool.Get().(*sseStreamState)
+	st.data.Reset()
+	defer func() {
+		st.reader.Reset(nil)
+		st.dec.Reset(&st.reader)
+		if cap(st.scanBuf) > sseMaxPooledBuf {
+			st.scanBuf = make([]byte, sseInitScanBufSize)
+		}
+		if st.data.Cap() > sseMaxPooledBuf {
+			st.data = bytes.Buffer{}
+		} else {
+			st.data.Reset()
+		}
+		sseStreamPool.Put(st)
+	}()
+
 	limited := &io.LimitedReader{R: body, N: maxStreamBytes + 1}
 	scanner := bufio.NewScanner(limited)
-	scanner.Buffer(make([]byte, 4096), maxStreamBytes+1)
-	var data bytes.Buffer
-	var sseReader bytes.Reader
-	sseDec := jsontext.NewDecoder(&sseReader)
-	items := make(map[int]jsontext.Value)
+	scanner.Buffer(st.scanBuf, maxStreamBytes+1)
+	data := &st.data
+	sseReader := &st.reader
+	sseDec := st.dec
+	var items map[int]jsontext.Value
 	first := true
 	var (
 		wsNotified    bool
@@ -244,216 +527,142 @@ func readResponseStreamWithHooks(body io.Reader, hooks streamHooks) ([]byte, err
 			wsActiveStart = time.Time{}
 		}
 	}
-	consume := func() ([]byte, error) {
+	consume := func() (bool, []byte, Message, error) {
 		if data.Len() == 0 {
-			return nil, nil
+			return false, nil, Message{}, nil
 		}
 		payload := data.Bytes()
 		if bytes.Equal(payload, sseDoneMarker) {
 			data.Reset()
-			return nil, errors.New("LLM response stream not completed")
+			return true, nil, Message{}, errors.New("LLM response stream not completed")
 		}
-		// Zero-reflection fast path for the 95%+ high-frequency SSE events
-		// (deltas, output_text.done, web_search lifecycle, and progress frames).
-		if bytes.Contains(payload, sseDeltaNeedle) {
-			evType, delta, ok := extractSSEDeltaFast(sseDec, &sseReader, payload)
-			if !ok {
-				data.Reset()
-				return nil, errors.New("invalid LLM response stream")
-			}
-			if evType == "response.output_text.delta" {
-				data.Reset()
+		evKind, delta, ok := scanSSEEventFast(sseDec, sseReader, payload, hooks.onDelta != nil)
+		if !ok {
+			data.Reset()
+			return true, nil, Message{}, errors.New("invalid LLM response stream")
+		}
+		if evKind != sseEvHeavy {
+			data.Reset()
+			switch evKind {
+			case sseEvDelta:
 				if hooks.onDelta != nil && delta != "" {
 					hooks.onDelta(delta)
 				}
-				return nil, nil
-			}
-		} else if bytes.Contains(payload, sseDoneNeedle) {
-			evType, _, ok := extractSSEDeltaFast(sseDec, &sseReader, payload)
-			if !ok {
-				data.Reset()
-				return nil, errors.New("invalid LLM response stream")
-			}
-			if evType == "response.output_text.done" {
-				data.Reset()
+			case sseEvDone:
 				if hooks.onDone != nil {
 					hooks.onDone()
 				}
-				return nil, nil
-			}
-		} else if !isHeavySSEEvent(payload) {
-			evType, _, ok := extractSSEDeltaFast(sseDec, &sseReader, payload)
-			if !ok {
-				data.Reset()
-				return nil, errors.New("invalid LLM response stream")
-			}
-			switch evType {
-			case "response.web_search_call.in_progress", "response.web_search_call.searching":
-				data.Reset()
+			case sseEvWSStart:
 				recordWebSearchStart()
-				return nil, nil
-			case "response.web_search_call.completed":
-				data.Reset()
+			case sseEvWSCompleted:
 				recordWebSearchCompleted()
-				return nil, nil
-			case "response.output_text.delta", "response.output_text.done", "response.output_item.done", "response.completed", "response.failed", "error", "response.incomplete":
-				// Fall through to full handler below.
-			default:
-				data.Reset()
-				return nil, nil
 			}
+			return false, nil, Message{}, nil
 		}
 		var event struct {
 			Type        string         `json:"type"`
 			Response    jsontext.Value `json:"response"`
 			OutputIndex *int           `json:"output_index"`
 			Item        jsontext.Value `json:"item"`
-			Delta       string         `json:"delta"`
 		}
 		err := json.Unmarshal(payload, &event)
 		if err != nil || event.Type == "" {
 			data.Reset()
-			return nil, errors.New("invalid LLM response stream")
+			return true, nil, Message{}, errors.New("invalid LLM response stream")
 		}
 		switch event.Type {
-		case "response.output_text.delta":
-			data.Reset()
-			if hooks.onDelta != nil && event.Delta != "" {
-				hooks.onDelta(event.Delta)
-			}
-			return nil, nil
-		case "response.output_text.done":
-			data.Reset()
-			if hooks.onDone != nil {
-				hooks.onDone()
-			}
-			return nil, nil
-		case "response.web_search_call.in_progress", "response.web_search_call.searching":
-			data.Reset()
-			recordWebSearchStart()
-			return nil, nil
-		case "response.web_search_call.completed":
-			data.Reset()
-			recordWebSearchCompleted()
-			return nil, nil
 		case "response.output_item.done":
+			if event.OutputIndex == nil || *event.OutputIndex < 0 {
+				data.Reset()
+				return true, nil, Message{}, errors.New("invalid LLM response stream")
+			}
+			if _, duplicate := items[*event.OutputIndex]; duplicate {
+				data.Reset()
+				return true, nil, Message{}, errors.New("invalid LLM response stream")
+			}
 			itemCopy := bytes.Clone(event.Item)
 			data.Reset()
 			var item struct {
 				Type string `json:"type"`
 			}
-			if event.OutputIndex == nil || *event.OutputIndex < 0 || json.Unmarshal(itemCopy, &item) != nil || item.Type == "" {
-				return nil, errors.New("invalid LLM response stream")
-			}
-			if _, duplicate := items[*event.OutputIndex]; duplicate {
-				return nil, errors.New("invalid LLM response stream")
+			if json.Unmarshal(itemCopy, &item) != nil || item.Type == "" {
+				return true, nil, Message{}, errors.New("invalid LLM response stream")
 			}
 			if item.Type == "web_search_call" {
 				wsItemCalls++
 			}
+			if items == nil {
+				items = make(map[int]jsontext.Value, 4)
+			}
 			items[*event.OutputIndex] = itemCopy
-			return nil, nil
+			return false, nil, Message{}, nil
 		case "response.completed":
-			respCopy := bytes.Clone(event.Response)
+			if len(event.Response) == 0 || string(event.Response) == "null" {
+				data.Reset()
+				return true, nil, Message{}, errors.New("invalid LLM response stream")
+			}
+			var completed completedResponse
+			if json.Unmarshal(event.Response, &completed) != nil {
+				data.Reset()
+				return true, nil, Message{}, errors.New("invalid LLM response stream")
+			}
+			var respCopy []byte
+			if !parseMsg {
+				respCopy = bytes.Clone(event.Response)
+			}
 			data.Reset()
-			if len(respCopy) == 0 || string(respCopy) == "null" {
-				return nil, errors.New("invalid LLM response stream")
-			}
-			emitTelemetry := func(finalResp []byte) {
-				if hooks.onTelemetry == nil {
-					return
-				}
-				var meta struct {
-					Usage struct {
-						InputTokens        int `json:"input_tokens"`
-						InputTokensDetails struct {
-							CachedTokens int `json:"cached_tokens"`
-						} `json:"input_tokens_details"`
-					} `json:"usage"`
-					Output []struct {
-						Type string `json:"type"`
-					} `json:"output"`
-				}
-				_ = json.Unmarshal(finalResp, &meta)
-				calls := wsCalls
-				if calls == 0 {
-					if wsItemCalls > 0 {
-						calls = wsItemCalls
-					} else {
-						for _, out := range meta.Output {
-							if out.Type == "web_search_call" {
-								calls++
-							}
-						}
+			if len(items) > 0 && len(completed.Output) == 0 {
+				// Allocate by item count, never by an untrusted output index.
+				output := make([]jsontext.Value, len(items))
+				for index, item := range items {
+					if index >= len(output) {
+						return true, nil, Message{}, errors.New("invalid LLM response stream")
 					}
-					if calls == 0 && !wsFirstStart.IsZero() {
-						calls = 1
-					}
+					output[index] = item
 				}
-				elapsed := wsElapsed
-				if !wsActiveStart.IsZero() {
-					elapsed += time.Since(wsActiveStart)
-				} else if elapsed == 0 && !wsFirstStart.IsZero() {
-					elapsed = time.Since(wsFirstStart)
-				}
-				hooks.onTelemetry(ResponseTelemetry{
-					InputTokens:    meta.Usage.InputTokens,
-					CachedTokens:   meta.Usage.InputTokensDetails.CachedTokens,
-					WebSearchCalls: calls,
-					WebSearchMS:    elapsed.Milliseconds(),
-				})
-			}
-			if len(items) > 0 {
-				var response map[string]jsontext.Value
-				var output []jsontext.Value
-				if json.Unmarshal(respCopy, &response) != nil {
-					return nil, errors.New("invalid LLM response stream")
-				}
-				if raw, ok := response["output"]; ok && json.Unmarshal(raw, &output) != nil {
-					return nil, errors.New("invalid LLM response stream")
-				}
-				if len(output) == 0 {
-					// Allocate by item count, never by an untrusted output index.
-					output = make([]jsontext.Value, len(items))
-					for index, item := range items {
-						if index >= len(output) {
-							return nil, errors.New("invalid LLM response stream")
-						}
-						output[index] = item
+				completed.Output = output
+				if !parseMsg {
+					var response map[string]jsontext.Value
+					if json.Unmarshal(respCopy, &response) != nil {
+						return true, nil, Message{}, errors.New("invalid LLM response stream")
 					}
 					var err error
 					response["output"], err = json.Marshal(output)
 					if err != nil {
-						return nil, errors.New("invalid LLM response stream")
+						return true, nil, Message{}, errors.New("invalid LLM response stream")
 					}
-					merged, err := json.Marshal(response)
+					respCopy, err = json.Marshal(response)
 					if err != nil {
-						return nil, errors.New("invalid LLM response stream")
+						return true, nil, Message{}, errors.New("invalid LLM response stream")
 					}
-					emitTelemetry(merged)
-					return merged, nil
 				}
 			}
-			emitTelemetry(respCopy)
-			return respCopy, nil
+			if hooks.onTelemetry != nil {
+				emitCompletedTelemetry(&completed, hooks.onTelemetry, wsCalls, wsItemCalls, wsFirstStart, wsActiveStart, wsElapsed)
+			}
+			if parseMsg {
+				msg, err := parseCompletedResponse(&completed)
+				return true, nil, msg, err
+			}
+			return true, respCopy, Message{}, nil
 		case "response.failed", "error":
 			coded := chatGPTErrorCode(payload)
 			data.Reset()
 			if coded != nil {
-				return nil, coded
+				return true, nil, Message{}, coded
 			}
-			return nil, errors.New("LLM response failed")
+			return true, nil, Message{}, errors.New("LLM response failed")
 		case "response.incomplete":
 			data.Reset()
-			return nil, errors.New("LLM response incomplete")
+			return true, nil, Message{}, errors.New("LLM response incomplete")
 		default:
 			data.Reset()
-			return nil, nil
+			return false, nil, Message{}, nil
 		}
 	}
 	for scanner.Scan() {
 		if limited.N <= 0 {
-			return nil, errors.New("LLM response exceeded size limit")
+			return nil, Message{}, errors.New("LLM response exceeded size limit")
 		}
 		line := scanner.Bytes()
 		if first {
@@ -461,8 +670,8 @@ func readResponseStreamWithHooks(body io.Reader, hooks streamHooks) ([]byte, err
 			first = false
 		}
 		if len(line) == 0 {
-			if response, err := consume(); response != nil || err != nil {
-				return response, err
+			if done, response, msg, err := consume(); done || err != nil {
+				return response, msg, err
 			}
 			continue
 		}
@@ -479,15 +688,15 @@ func readResponseStreamWithHooks(body io.Reader, hooks streamHooks) ([]byte, err
 		data.Write(value)
 	}
 	if limited.N <= 0 {
-		return nil, errors.New("LLM response exceeded size limit")
+		return nil, Message{}, errors.New("LLM response exceeded size limit")
 	}
 	if scanner.Err() != nil {
-		return nil, errors.New("cannot read LLM response stream")
+		return nil, Message{}, errors.New("cannot read LLM response stream")
 	}
-	if response, err := consume(); response != nil || err != nil {
-		return response, err
+	if done, response, msg, err := consume(); done || err != nil {
+		return response, msg, err
 	}
-	return nil, errors.New("LLM response stream not completed")
+	return nil, Message{}, errors.New("LLM response stream not completed")
 }
 
 // Only documented error codes are surfaced; upstream messages may contain

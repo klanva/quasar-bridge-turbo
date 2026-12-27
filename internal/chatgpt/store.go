@@ -25,6 +25,7 @@ const (
 	planScope          = "chatgpt.tokens.use.direct"
 	dynamicClient      = "dynamic_agent_client"
 	maxCredentialBytes = 1 << 20
+	tokenStatTTL       = 2 * time.Second
 )
 
 // Store keeps one account registration. Select another file to use a different
@@ -45,11 +46,12 @@ type tokenCacheEntry struct {
 	cachedModTime time.Time
 	cachedSize    int64
 	cachedValid   bool
+	lastVerified  time.Time
 	bgRefreshing  bool
 }
 
 var (
-	storeCacheMu sync.Mutex
+	storeCacheMu sync.RWMutex
 	storeCaches  = map[string]*tokenCacheEntry{}
 )
 
@@ -169,6 +171,7 @@ func (s *Store) invalidateCache() {
 	storeCacheMu.Lock()
 	if e := storeCaches[path]; e != nil {
 		e.cachedValid = false
+		e.lastVerified = time.Time{}
 	}
 	storeCacheMu.Unlock()
 }
@@ -177,16 +180,18 @@ func (s *Store) updateCache(path string, c credentials) {
 	if path == "" {
 		return
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	modTime, size, ok := statPrivate(path)
+	if !ok {
 		return
 	}
+	now := time.Now()
 	storeCacheMu.Lock()
 	e := tokenCacheFor(path)
 	e.cached = c
-	e.cachedModTime = info.ModTime()
-	e.cachedSize = info.Size()
+	e.cachedModTime = modTime
+	e.cachedSize = size
 	e.cachedValid = true
+	e.lastVerified = now
 	storeCacheMu.Unlock()
 }
 
@@ -195,17 +200,31 @@ func (s *Store) tryCachedToken(account *Status) (token string, ok bool, triggerR
 	if err != nil || path == "" {
 		return "", false, false
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return "", false, false
-	}
-	storeCacheMu.Lock()
-	defer storeCacheMu.Unlock()
+	storeCacheMu.RLock()
 	e := storeCaches[path]
-	if e == nil || !e.cachedValid || !e.cachedModTime.Equal(info.ModTime()) || e.cachedSize != info.Size() {
+	if e == nil || !e.cachedValid {
+		storeCacheMu.RUnlock()
 		return "", false, false
 	}
+	verifiedFresh := time.Since(e.lastVerified) < tokenStatTTL
+	cachedModTime := e.cachedModTime
+	cachedSize := e.cachedSize
 	c := e.cached
+	bgRefreshing := e.bgRefreshing
+	storeCacheMu.RUnlock()
+
+	if !verifiedFresh {
+		modTime, size, statOK := statPrivate(path)
+		if !statOK || !cachedModTime.Equal(modTime) || cachedSize != size {
+			return "", false, false
+		}
+		now := time.Now()
+		storeCacheMu.Lock()
+		if cur := storeCaches[path]; cur != nil && cur.cachedValid && cur.cachedModTime.Equal(modTime) && cur.cachedSize == size {
+			cur.lastVerified = now
+		}
+		storeCacheMu.Unlock()
+	}
 	if !c.signedIn() {
 		return "", false, false
 	}
@@ -216,9 +235,13 @@ func (s *Store) tryCachedToken(account *Status) (token string, ok bool, triggerR
 	if remaining <= 2*time.Minute {
 		return "", false, false
 	}
-	if remaining < 10*time.Minute && !e.bgRefreshing {
-		e.bgRefreshing = true
-		triggerRefresh = true
+	if remaining < 10*time.Minute && !bgRefreshing {
+		storeCacheMu.Lock()
+		if cur := storeCaches[path]; cur != nil && cur.cachedValid && !cur.bgRefreshing {
+			cur.bgRefreshing = true
+			triggerRefresh = true
+		}
+		storeCacheMu.Unlock()
 	}
 	return c.AccessToken, true, triggerRefresh
 }

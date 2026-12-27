@@ -21,51 +21,68 @@ func (n *Native) collectWhisperAudio(data []byte) {
 	}
 	stream := int64(binary.BigEndian.Uint32(data[:4]))
 	n.mu.Lock()
+	p := n.micStreams[stream]
+	if p == nil && len(n.micStreams) == 0 && len(n.requests) > 0 {
+		for _, cand := range n.requests {
+			if cand.canceled || cand.ctx.Err() != nil {
+				cand.audioInput = nil
+				cand.audioInputDone = true
+				continue
+			}
+			if cand.header != nil && cand.header.GetStreamId() == stream && !cand.audioInputDone {
+				p = cand
+				break
+			}
+		}
+	}
+	if p == nil || p.audioInputDone {
+		n.mu.Unlock()
+		return
+	}
+	if p.canceled || p.ctx.Err() != nil {
+		p.audioInput = nil
+		p.audioInputDone = true
+		delete(n.micStreams, stream)
+		n.mu.Unlock()
+		return
+	}
+	if len(p.audioInput)+len(data)-4 > 192*1024 {
+		p.audioInput = nil
+		p.audioInputDone = true
+		delete(n.micStreams, stream)
+		n.mu.Unlock()
+		return
+	}
+	if p.audioInput == nil {
+		p.audioInput = make([]byte, 0, 8192)
+	}
+	p.audioInput = append(p.audioInput, data[4:]...)
 	var launchReq *nativeRequest
 	var rawSnap []byte
 	var done chan struct{}
-	for _, p := range n.requests {
-		if p.canceled || p.ctx.Err() != nil {
-			p.audioInput = nil
-			p.audioInputDone = true
-			continue
-		}
-		if p.header == nil || p.header.GetStreamId() != stream || p.audioInputDone {
-			continue
-		}
-		if len(p.audioInput)+len(data)-4 > 192*1024 {
-			p.audioInput = nil
-			p.audioInputDone = true
-			n.mu.Unlock()
-			return
-		}
-		p.audioInput = append(p.audioInput, data[4:]...)
-		if len(p.audioInput) >= earlyWhisperThresholdBytes && p.whisperDone == nil && !p.started {
-			done = make(chan struct{})
-			p.whisperDone = done
-			rawSnap = append([]byte(nil), p.audioInput...)
-			launchReq = p
-		}
-		n.mu.Unlock()
-		if launchReq != nil {
-			n.wg.Go(func() {
-				defer close(done)
-				pcm, decErr := decodeWhisperOpus(rawSnap)
-				if decErr == nil {
-					m := acousticWhisper(pcm)
-					n.mu.Lock()
-					launchReq.inputWhisper = m.Whisper
-					if m.Active >= 35 {
-						launchReq.whisperEarlyDone = true
-					}
-					n.mu.Unlock()
-					slog.Info("acoustic_whisper_early", "request", requestTag(launchReq.id), "whisper", m.Whisper, "active_frames", m.Active)
-				}
-			})
-		}
-		return
+	if len(p.audioInput) >= earlyWhisperThresholdBytes && p.whisperDone == nil && !p.started {
+		done = make(chan struct{})
+		p.whisperDone = done
+		rawSnap = append([]byte(nil), p.audioInput...)
+		launchReq = p
 	}
 	n.mu.Unlock()
+	if launchReq != nil {
+		n.wg.Go(func() {
+			defer close(done)
+			pcm, decErr := decodeWhisperOpus(rawSnap)
+			if decErr == nil {
+				m := acousticWhisper(pcm)
+				n.mu.Lock()
+				launchReq.inputWhisper = m.Whisper
+				if m.Active >= 35 {
+					launchReq.whisperEarlyDone = true
+				}
+				n.mu.Unlock()
+				slog.Info("acoustic_whisper_early", "request", launchReq.reqTag(), "whisper", m.Whisper, "active_frames", m.Active)
+			}
+		})
+	}
 }
 
 func decodeWhisperOpus(b []byte) (pcm []float32, err error) {
@@ -73,14 +90,13 @@ func decodeWhisperOpus(b []byte) (pcm []float32, err error) {
 	if len(b) > 192*1024 {
 		return nil, errors.New("audio limit")
 	}
-	d, err := opus.NewDecoderWithOutput(16000, 1)
-	if err != nil {
-		return nil, err
-	}
+	var d opus.Decoder
+	hasDecoder := false
 	var packet []byte
 	headers := 0
 	const maxWhisperSamples = 16000*2 + 16000/2 // 2.5s @ 16kHz
-	pcm = make([]float32, 0, maxWhisperSamples)
+	initCap := min(maxWhisperSamples, max(8000, len(b)*4))
+	pcm = make([]float32, 0, initCap)
 	scratch := make([]float32, 1920)
 	for len(b) >= 27 {
 		if string(b[:4]) != "OggS" || b[4] != 0 {
@@ -122,6 +138,7 @@ func decodeWhisperOpus(b []byte) (pcm []float32, err error) {
 				if err != nil {
 					return nil, err
 				}
+				hasDecoder = true
 				headers = 0
 			} else if bytes.HasPrefix(packet, []byte("OpusTags")) {
 				if headers == 0 {
@@ -132,7 +149,7 @@ func decodeWhisperOpus(b []byte) (pcm []float32, err error) {
 					continue
 				}
 			} else {
-				if headers < 2 {
+				if headers < 2 || !hasDecoder {
 					return nil, errors.New("missing audio headers")
 				}
 				count, err := d.DecodeToFloat32(packet, scratch)

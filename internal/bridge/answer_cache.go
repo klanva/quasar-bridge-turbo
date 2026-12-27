@@ -89,6 +89,10 @@ func (c *AnswerCache) Get(query string) (string, bool) {
 
 // Put stores a standalone non-private answer with a TTL tuned to query volatility.
 func (c *AnswerCache) Put(query, answer string) {
+	c.putWithWebHint(query, answer, false, false)
+}
+
+func (c *AnswerCache) putWithWebHint(query, answer string, webKnown, webNeeded bool) {
 	if c == nil {
 		return
 	}
@@ -101,7 +105,11 @@ func (c *AnswerCache) Put(query, answer string) {
 		return
 	}
 	ttl := answerCacheStaticTTL
-	if needsWebSearch(query) {
+	if webKnown {
+		if webNeeded {
+			ttl = answerCacheLiveTTL
+		}
+	} else if needsWebSearch(query) {
 		ttl = answerCacheLiveTTL
 	}
 	now := c.now()

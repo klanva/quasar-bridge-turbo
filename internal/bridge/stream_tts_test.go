@@ -316,12 +316,10 @@ func TestFinishEarlyStreamEmitsOggEOSWhenPendingFlushed(t *testing.T) {
 	pctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	p := &nativeRequest{
-		id: "eos-req",
-		request: &request.TAliceRequestProto{
-			Header: &request.TAliceRequestProto_THeader{RequestId: new("app-eos")},
-		},
-		ctx:    pctx,
-		cancel: cancel,
+		id:        "eos-req",
+		requestID: "app-eos",
+		ctx:       pctx,
+		cancel:    cancel,
 	}
 	n.mu.Lock()
 	n.requests[p.id] = p
@@ -391,12 +389,10 @@ func TestEarlyStreamFinalChunkEmitsOggEOS(t *testing.T) {
 	pctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	p := &nativeRequest{
-		id: "eos-final-chunk",
-		request: &request.TAliceRequestProto{
-			Header: &request.TAliceRequestProto_THeader{RequestId: new("app-eos-final")},
-		},
-		ctx:    pctx,
-		cancel: cancel,
+		id:        "eos-final-chunk",
+		requestID: "app-eos-final",
+		ctx:       pctx,
+		cancel:    cancel,
 	}
 	n.mu.Lock()
 	n.requests[p.id] = p
@@ -776,7 +772,7 @@ func TestEarlyStreamCoalescesQueuedSentences(t *testing.T) {
 	defer cancel()
 	p := &nativeRequest{
 		id:      "coalesce-req",
-		request: &request.TAliceRequestProto{Header: &request.TAliceRequestProto_THeader{RequestId: new("app-coalesce")}},
+		requestID: "app-coalesce",
 		ctx:     pctx,
 		cancel:  cancel,
 	}
@@ -866,7 +862,7 @@ func TestEarlyStreamLookaheadSplicesZeroGap(t *testing.T) {
 	defer cancel()
 	p := &nativeRequest{
 		id:      "lookahead-req",
-		request: &request.TAliceRequestProto{Header: &request.TAliceRequestProto_THeader{RequestId: new("app-lookahead")}},
+		requestID: "app-lookahead",
 		ctx:     pctx,
 		cancel:  cancel,
 	}
@@ -985,7 +981,7 @@ func TestSkipListenOnMusicRespectsQuestion(t *testing.T) {
 			defer cancel()
 			p := &nativeRequest{
 				id:           "music-" + tc.name,
-				request:      &request.TAliceRequestProto{Header: &request.TAliceRequestProto_THeader{RequestId: new("app-" + tc.name)}},
+				requestID: "app-" + tc.name,
 				ctx:          pctx,
 				cancel:       cancel,
 				musicPlaying: true,

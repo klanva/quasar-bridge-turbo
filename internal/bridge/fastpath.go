@@ -41,6 +41,12 @@ var (
 	reFastPercent    = regexp.MustCompile(`(?i)^(-?\d+(?:[.,]\d+)?)\s*(?:%|процент(?:а|ов)?)\s+от\s+(-?\d+(?:[.,]\d+)?)$`)
 	reFastBinary     = regexp.MustCompile(`(?i)^(-?\d+(?:[.,]\d+)?)\s*(\+|-|−|\*|×|х|x|/|÷|плюс|минус|умножить\s+на|умнож(?:ь|ить)\s+на|на|разделить\s+на|поделить\s+на|делить\s+на)\s+(-?\d+(?:[.,]\d+)?)$`)
 
+	ttsMarkupKeywords = []string{
+		"голос", "шёпот", "шепот", "эффект", "мегафон", "мяукань", "звук",
+	}
+
+	tzLocationCache sync.Map // map[string]*time.Location
+
 	fastReplyMu   sync.Mutex
 	fastReplyLast = map[string]int{}
 
@@ -141,10 +147,13 @@ func ShouldUsePerRequestTTSMarkup(text string) bool {
 	if strings.TrimSpace(text) == "" {
 		return false
 	}
+	lower := strings.ToLower(text)
+	if !containsOne(lower, ttsMarkupKeywords) {
+		return false
+	}
 	if reNativeWhisperOnly.MatchString(text) {
 		return false
 	}
-	lower := strings.ToLower(text)
 	for _, ex := range ttsMarkupExclusions {
 		if strings.Contains(lower, ex) {
 			return false
@@ -152,6 +161,15 @@ func ShouldUsePerRequestTTSMarkup(text string) bool {
 	}
 	return rePerRequestTTSMarkup.MatchString(text)
 }
+
+var (
+	fastGreetingHints = []string{"привет", "здравствуй", "добр", "хай", "йоу", "здорово", "ты тут", "ты здесь", "ты слышишь", "проверка связи", "тест связи", "как дела", "как ты"}
+	fastThanksHints   = []string{"спасибо", "благодарю", "молодец", "красава", "отлично", "супер", "круто"}
+	fastGoodbyeHints  = []string{"ночи", "снов", "пока", "свидания", "встречи"}
+	fastStatusHints   = []string{"бридж", "мост", "bridge", "модел"}
+	fastDateHints     = []string{"число", "дата", "день"}
+	fastMathHints     = []string{"корень", "%", "процент", "+", "-", "−", "*", "×", "х", "x", "/", "÷", "плюс", "минус", "умнож", " на ", "делить"}
+)
 
 // TryFastPath answers high-frequency local queries (exact time/date/weekday,
 // simple arithmetic, and Bridge status) in <1ms without hitting the LLM.
@@ -164,63 +182,78 @@ func tryFastPathAt(text string, timezone string, now time.Time, statusFn func() 
 	if trimmed == "" {
 		return "", false
 	}
-	if m := reFastGreeting.FindStringSubmatch(trimmed); m != nil {
-		phrase := strings.Join(strings.Fields(strings.ToLower(m[1])), " ")
-		switch phrase {
-		case "привет", "приветик", "хай", "йоу", "здорово":
-			return pickFastReply("hello", fastRepliesHello), true
-		case "здравствуй", "здравствуйте":
-			return pickFastReply("hello_formal", fastRepliesHelloFormal), true
-		case "доброе утро":
-			return pickFastReply("morning", fastRepliesMorning), true
-		case "добрый день":
-			return pickFastReply("day", fastRepliesDay), true
-		case "добрый вечер":
-			return pickFastReply("evening", fastRepliesEvening), true
-		case "ты тут", "ты здесь", "ты слышишь", "проверка связи", "тест связи":
-			return pickFastReply("check", fastRepliesCheck), true
-		case "как дела", "как ты":
-			return pickFastReply("howareyou", fastRepliesHowAreYou), true
+	lower := strings.ToLower(trimmed)
+	if containsOne(lower, fastGreetingHints) {
+		if m := reFastGreeting.FindStringSubmatch(trimmed); m != nil {
+			phrase := strings.Join(strings.Fields(strings.ToLower(m[1])), " ")
+			switch phrase {
+			case "привет", "приветик", "хай", "йоу", "здорово":
+				return pickFastReply("hello", fastRepliesHello), true
+			case "здравствуй", "здравствуйте":
+				return pickFastReply("hello_formal", fastRepliesHelloFormal), true
+			case "доброе утро":
+				return pickFastReply("morning", fastRepliesMorning), true
+			case "добрый день":
+				return pickFastReply("day", fastRepliesDay), true
+			case "добрый вечер":
+				return pickFastReply("evening", fastRepliesEvening), true
+			case "ты тут", "ты здесь", "ты слышишь", "проверка связи", "тест связи":
+				return pickFastReply("check", fastRepliesCheck), true
+			case "как дела", "как ты":
+				return pickFastReply("howareyou", fastRepliesHowAreYou), true
+			}
 		}
 	}
-	if reFastThanks.MatchString(trimmed) {
-		lower := strings.ToLower(trimmed)
+	if containsOne(lower, fastThanksHints) && reFastThanks.MatchString(trimmed) {
 		if strings.Contains(lower, "спасибо") || strings.Contains(lower, "благодарю") {
 			return pickFastReply("thanks", fastRepliesThanks), true
 		}
 		return pickFastReply("praise", fastRepliesPraise), true
 	}
-	if m := reFastGoodbye.FindStringSubmatch(trimmed); m != nil {
-		phrase := strings.Join(strings.Fields(strings.ToLower(m[1])), " ")
-		if strings.Contains(phrase, "ночи") || strings.Contains(phrase, "снов") {
-			return pickFastReply("goodnight", fastRepliesGoodnight), true
+	if containsOne(lower, fastGoodbyeHints) {
+		if m := reFastGoodbye.FindStringSubmatch(trimmed); m != nil {
+			phrase := strings.Join(strings.Fields(strings.ToLower(m[1])), " ")
+			if strings.Contains(phrase, "ночи") || strings.Contains(phrase, "снов") {
+				return pickFastReply("goodnight", fastRepliesGoodnight), true
+			}
+			return pickFastReply("bye", fastRepliesBye), true
 		}
-		return pickFastReply("bye", fastRepliesBye), true
 	}
-	if reFastCoin.MatchString(trimmed) {
+	if (strings.Contains(lower, "монетк") || strings.Contains(lower, "решк")) && reFastCoin.MatchString(trimmed) {
 		if rand.IntN(2) == 0 {
 			return "Выпал орёл.", true
 		}
 		return "Выпала решка.", true
 	}
-	if reFastDice.MatchString(trimmed) {
+	if strings.Contains(lower, "кубик") && reFastDice.MatchString(trimmed) {
 		roll := 1 + rand.IntN(6)
 		return fmt.Sprintf("Выпало %s.", cardinalRussian(roll, false)), true
 	}
-	if m := reFastRandRange.FindStringSubmatch(normalizeSpokenNumbers(trimmed)); m != nil {
-		lo, err1 := strconv.Atoi(m[1])
-		hi, err2 := strconv.Atoi(m[2])
-		if err1 == nil && err2 == nil {
-			if lo > hi {
-				lo, hi = hi, lo
-			}
-			if hi-lo <= 1_000_000_000 {
-				val := lo + rand.IntN(hi-lo+1)
-				return fmt.Sprintf("Выпало число %d.", val), true
+	var normalizedNumbers string
+	normalizedReady := false
+	getNormalized := func() string {
+		if !normalizedReady {
+			normalizedNumbers = normalizeSpokenNumbers(trimmed)
+			normalizedReady = true
+		}
+		return normalizedNumbers
+	}
+	if strings.Contains(lower, "число") {
+		if m := reFastRandRange.FindStringSubmatch(getNormalized()); m != nil {
+			lo, err1 := strconv.Atoi(m[1])
+			hi, err2 := strconv.Atoi(m[2])
+			if err1 == nil && err2 == nil {
+				if lo > hi {
+					lo, hi = hi, lo
+				}
+				if hi-lo <= 1_000_000_000 {
+					val := lo + rand.IntN(hi-lo+1)
+					return fmt.Sprintf("Выпало число %d.", val), true
+				}
 			}
 		}
 	}
-	if reFastStatus.MatchString(trimmed) {
+	if containsOne(lower, fastStatusHints) && reFastStatus.MatchString(trimmed) {
 		if statusFn == nil {
 			return "", false
 		}
@@ -230,20 +263,20 @@ func tryFastPathAt(text string, timezone string, now time.Time, statusFn func() 
 		}
 		return fmt.Sprintf("Мост работает %s, активная модель — %s.", formatUptimeRussian(uptime), model), true
 	}
-	if reFastTimeQuery.MatchString(trimmed) {
+	if (strings.Contains(lower, "врем") || strings.Contains(lower, "час")) && reFastTimeQuery.MatchString(trimmed) {
 		loc := loadLocationOrMoscow(timezone)
 		t := now.In(loc)
 		return formatTimeRussian(t), true
 	}
-	if reFastDateQuery.MatchString(trimmed) {
+	if containsOne(lower, fastDateHints) && reFastDateQuery.MatchString(trimmed) {
 		loc := loadLocationOrMoscow(timezone)
 		t := now.In(loc)
 		return formatDateRussian(t), true
 	}
-	if reFastYearQuery.MatchString(trimmed) {
+	if strings.Contains(lower, "год") && reFastYearQuery.MatchString(trimmed) {
 		loc := loadLocationOrMoscow(timezone)
 		t := now.In(loc)
-		if strings.Contains(strings.ToLower(trimmed), "нового года") {
+		if strings.Contains(lower, "нового года") {
 			nextNY := time.Date(t.Year()+1, time.January, 1, 0, 0, 0, 0, loc)
 			today := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
 			days := int(nextNY.Sub(today).Hours() / 24)
@@ -251,23 +284,32 @@ func tryFastPathAt(text string, timezone string, now time.Time, statusFn func() 
 		}
 		return fmt.Sprintf("Сейчас %d год.", t.Year()), true
 	}
-	if ans, ok := tryFastUnitConversion(trimmed); ok {
-		return ans, true
+	if strings.Contains(lower, " в ") {
+		if ans, ok := tryFastUnitConversion(getNormalized()); ok {
+			return ans, true
+		}
 	}
-	if ans, ok := tryFastMath(trimmed); ok {
-		return ans, true
+	if containsOne(lower, fastMathHints) {
+		if ans, ok := tryFastMath(trimmed); ok {
+			return ans, true
+		}
 	}
 	return "", false
 }
 
 func loadLocationOrMoscow(tz string) *time.Location {
-	if strings.TrimSpace(tz) == "" {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
 		tz = "Europe/Moscow"
+	}
+	if cached, ok := tzLocationCache.Load(tz); ok {
+		return cached.(*time.Location)
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		return time.FixedZone("MSK", 3*3600)
+		loc = time.FixedZone("MSK", 3*3600)
 	}
+	tzLocationCache.Store(tz, loc)
 	return loc
 }
 
@@ -396,6 +438,17 @@ var spokenNumberWords = map[string]string{
 }
 
 func normalizeSpokenNumbers(s string) string {
+	// Zero-alloc fast check: scan space-separated tokens before building output.
+	hasAny := false
+	for word := range strings.FieldsSeq(s) {
+		if _, ok := spokenNumberWords[strings.ToLower(word)]; ok {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return s
+	}
 	fields := strings.Fields(s)
 	out := make([]string, 0, len(fields))
 	for i := 0; i < len(fields); i++ {
@@ -540,7 +593,7 @@ func formatConverted(val float64, one, few, many string) string {
 }
 
 func tryFastUnitConversion(text string) (string, bool) {
-	m := reFastUnitConv.FindStringSubmatch(normalizeSpokenNumbers(text))
+	m := reFastUnitConv.FindStringSubmatch(text)
 	if m == nil {
 		return "", false
 	}

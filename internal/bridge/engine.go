@@ -127,9 +127,14 @@ func (e *Engine) PreviewRoute(ctx context.Context, text string) RouteDecision {
 		if d.Route == "llm" && e.Music != nil && e.Music.CanStartMusic(text) {
 			d.Route = "music"
 		}
-		if d.Route == "llm" && !ShouldUsePerRequestTTSMarkup(text) {
-			if _, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
-				return RouteDecision{Route: "fastpath", Source: "fastpath"}
+		if d.Route == "llm" {
+			needMarkup := ShouldUsePerRequestTTSMarkup(text)
+			d.ttsMarkupKnown = true
+			d.ttsMarkupNeeded = needMarkup
+			if !needMarkup {
+				if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+					return RouteDecision{Route: "fastpath", Source: "fastpath", fastPathAnswer: ans, hasFastPath: true, ttsMarkupKnown: true}
+				}
 			}
 		}
 		return d
@@ -146,10 +151,14 @@ func (e *Engine) PreviewRoute(ctx context.Context, text string) RouteDecision {
 		if route == "home" && e.Home == nil {
 			return RouteDecision{Route: "yandex", Source: "home_disabled"}
 		}
-		if route == "llm" && !ShouldUsePerRequestTTSMarkup(text) {
-			if _, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
-				return RouteDecision{Route: "fastpath", Source: "fastpath"}
+		if route == "llm" {
+			needMarkup := ShouldUsePerRequestTTSMarkup(text)
+			if !needMarkup {
+				if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+					return RouteDecision{Route: "fastpath", Source: "fastpath", fastPathAnswer: ans, hasFastPath: true, ttsMarkupKnown: true}
+				}
 			}
+			return RouteDecision{Route: route, Source: "default", ttsMarkupKnown: true, ttsMarkupNeeded: needMarkup}
 		}
 		return RouteDecision{Route: route, Source: "default"}
 	}
@@ -300,22 +309,36 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		result.Answer = answer
 		return result, err
 	case "fastpath":
+		if decision.hasFastPath {
+			return Resolution{Route: "llm", Answer: decision.fastPathAnswer}, nil
+		}
 		if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
 			return Resolution{Route: "llm", Answer: ans}, nil
 		}
-		return e.Fallback(ctx, text)
+		return e.fallbackWithState(ctx, text, snapshot, ticket, decision.ttsMarkupKnown, decision.ttsMarkupNeeded)
 	case "llm":
-		if !ShouldUsePerRequestTTSMarkup(text) {
+		needMarkup := decision.ttsMarkupNeeded
+		if !decision.ttsMarkupKnown {
+			needMarkup = ShouldUsePerRequestTTSMarkup(text)
+		}
+		// If PreviewRoute already ran TryFastPath and returned "llm" (not "fastpath"),
+		// skip running TryFastPath a second time.
+		if !needMarkup && !decision.ttsMarkupKnown {
 			if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
 				return Resolution{Route: "llm", Answer: ans}, nil
 			}
 		}
-		return e.Fallback(ctx, text)
+		return e.fallbackWithState(ctx, text, snapshot, ticket, true, needMarkup)
 	default:
 		return Resolution{Route: "yandex"}, nil
 	}
 }
 func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) {
+	ctx, snapshot, ticket := e.dialogue().Start(ctx)
+	return e.fallbackWithState(ctx, text, snapshot, ticket, false, false)
+}
+
+func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot dialogue.Snapshot, ticket dialogue.Ticket, markupKnown, markupNeeded bool) (Resolution, error) {
 	if strings.Contains(strings.ToLower(text), "сайт") || webaddress.MusicRequest(text) {
 		text = webaddress.Normalize(text)
 	}
@@ -327,7 +350,6 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	if e.Assistant != nil {
 		answerer = e.Assistant
 	}
-	ctx, snapshot, ticket := e.dialogue().Start(ctx)
 	if !e.dialogue().Current(ctx, ticket) {
 		return r, context.Canceled
 	}
@@ -335,18 +357,27 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	if strings.TrimSpace(system) == "" {
 		system = defaultSystemPrompt
 	}
-	useMarkup := e.TTSMarkup || ((e.PerRequestTTSMarkup || e.Tuning != nil) && ShouldUsePerRequestTTSMarkup(text))
+	useMarkup := e.TTSMarkup
+	if !useMarkup && (e.PerRequestTTSMarkup || e.Tuning != nil) {
+		if markupKnown {
+			useMarkup = markupNeeded
+		} else {
+			useMarkup = ShouldUsePerRequestTTSMarkup(text)
+		}
+	}
 	if useMarkup {
 		system += ttsMarkupPrompt
 	}
 	if strings.TrimSpace(e.Timezone) != "" {
 		system += "\n" + formatPromptDateLine(e.Timezone, time.Now())
 	}
-	messages := []llm.Message{{Role: "system", Content: system}}
+	messages := make([]llm.Message, 0, 2+len(snapshot.Messages))
+	messages = append(messages, llm.Message{Role: "system", Content: system})
 	// Trust dialogue_context TTL (already bounded to 120s / 3 turns / 2000 chars)
 	// so multi-turn follow-ups after a 20-30s voice reply never hit surprise amnesia.
 	attachHistory := len(snapshot.Messages) > 0
-	standalone := !attachHistory || (!dialogue.IsFollowup(text) && !hasRussianAnaphora(text))
+	isFollowupOrAnaphora := attachHistory && (dialogue.IsFollowup(text) || hasRussianAnaphora(text))
+	standalone := !isFollowupOrAnaphora
 	cacheEligible := e.AnswerCache != nil && e.Assistant == nil && !useMarkup && standalone
 	if cacheEligible {
 		if cached, ok := e.AnswerCache.Get(text); ok {
@@ -371,9 +402,12 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	if e.Tuning != nil {
 		smartWS = e.Tuning.SmartWebSearch.Load()
 	}
+	webKnown := false
+	webNeeded := false
 	if smartWS {
-		webNeeded := needsWebSearch(text)
-		if !webNeeded && attachHistory && (dialogue.IsFollowup(text) || hasRussianAnaphora(text)) {
+		webKnown = true
+		webNeeded = needsWebSearch(text)
+		if !webNeeded && isFollowupOrAnaphora {
 			for i := len(snapshot.Messages) - 1; i >= 0; i-- {
 				if snapshot.Messages[i].Role == "user" {
 					webNeeded = needsWebSearch(snapshot.Messages[i].Content)
@@ -404,7 +438,7 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	r.setModelAnswer(answer, useMarkup)
 	r.private = private
 	if cacheEligible && !private && strings.TrimSpace(r.Answer) != "" {
-		e.AnswerCache.Put(text, r.Answer)
+		e.AnswerCache.putWithWebHint(text, r.Answer, webKnown, webNeeded)
 	}
 	if isSpeculativeRun(ctx) {
 		// Defer committing until EndOfUtt confirms a speculative hit so aborted

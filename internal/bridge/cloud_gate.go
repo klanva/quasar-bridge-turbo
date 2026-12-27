@@ -24,10 +24,12 @@ type cloudFrame struct {
 
 // holdCloud runs under serverMu. Only output from an identified request or its
 // TTS stream is held; recognition, acknowledgments and unrelated frames pass.
-func (n *Native) holdCloud(f wire.Frame, kind websocket.MessageType, data []byte) (bool, error) {
+func (n *Native) holdCloud(f wire.Frame, kind websocket.MessageType, data []byte) (bool, *nativeRequest, bool, bool, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	var p *nativeRequest
+	var isTTS bool
+	var resolved bool
 	var closeStream uint32
 	closing := false
 	if f.Server == nil {
@@ -41,19 +43,19 @@ func (n *Native) holdCloud(f wire.Frame, kind websocket.MessageType, data []byte
 			closing = true
 		}
 	} else if event := f.Server.GetEvent(); event != nil {
-		var isTTS bool
 		p, isTTS = n.findLocked(event.GetHeader())
+		resolved = true
 		if f.Kind() == "TtsSpeak" {
 			// A new speaker owns a reused stream, including local synthesis.
 			delete(n.cloudStreams, uint32(event.GetHeader().GetStreamId()))
 		}
 		if isTTS {
-			return false, nil
+			return false, p, isTTS, resolved, nil
 		}
 		switch f.Kind() {
 		case "AliceResponse", "DeferredAliceResponse", "TtsSpeak":
 		default:
-			return false, nil
+			return false, p, isTTS, resolved, nil
 		}
 		if p != nil && p.outputPending && !p.canceled {
 			var directives []*directive.TDirective
@@ -70,7 +72,7 @@ func (n *Native) holdCloud(f wire.Frame, kind websocket.MessageType, data []byte
 				p.cancel()
 				n.takeCloudLocked(p, true)
 				n.cancel()
-				return true, errors.New("early cloud response contains executor directives")
+				return true, nil, false, false, errors.New("early cloud response contains executor directives")
 			}
 			if f.Kind() == "TtsSpeak" {
 				n.cloudStreams[uint32(event.GetHeader().GetStreamId())] = p
@@ -81,20 +83,20 @@ func (n *Native) holdCloud(f wire.Frame, kind websocket.MessageType, data []byte
 		if closing {
 			delete(n.cloudStreams, closeStream)
 		}
-		return false, nil
+		return false, p, isTTS, resolved, nil
 	}
 	if p.canceled || p.ctx.Err() != nil {
 		if event := f.Server.GetEvent(); event.GetTtsSpeak() != nil {
 			n.blocked[uint32(event.GetHeader().GetStreamId())] = p
 		}
-		return true, nil
+		return true, nil, false, false, nil
 	}
 	if len(p.cloudFrames) >= maxCloudFrames || len(data) > maxCloudRequestBytes-p.cloudBytes || len(data) > maxCloudSessionBytes-n.cloudBytes {
 		p.canceled = true
 		p.cancel()
 		n.takeCloudLocked(p, true)
 		n.cancel()
-		return true, errors.New("pending cloud response exceeds buffer limit")
+		return true, nil, false, false, errors.New("pending cloud response exceeds buffer limit")
 	}
 	p.cloudFrames = append(p.cloudFrames, cloudFrame{kind: kind, data: bytes.Clone(data)})
 	p.cloudBytes += len(data)
@@ -102,7 +104,7 @@ func (n *Native) holdCloud(f wire.Frame, kind websocket.MessageType, data []byte
 	if closing {
 		delete(n.cloudStreams, closeStream)
 	}
-	return true, nil
+	return true, nil, false, false, nil
 }
 
 func (n *Native) hasCloudStreamLocked(p *nativeRequest) bool {
@@ -130,7 +132,7 @@ func (n *Native) replayCloud(ctx context.Context, p *nativeRequest, frames []clo
 			}
 			n.mu.Unlock()
 		}
-		if err := n.server(ctx, frame.kind, frame.data); err != nil {
+		if err := n.serverFrame(ctx, frame.kind, frame.data, decoded); err != nil {
 			return err
 		}
 	}
