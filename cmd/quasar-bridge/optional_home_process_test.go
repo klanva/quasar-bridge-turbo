@@ -25,7 +25,7 @@ func TestHybridWithoutHomeProcess(t *testing.T) {
 			if action == "route" {
 				os.Args = append(os.Args, "выключи свет")
 			} else if action == "query" {
-				os.Args = append(os.Args, "спроси нейросеть: привет")
+				os.Args = append(os.Args, "спроси нейросеть: объясни принцип работы")
 			}
 		}
 		main()
@@ -33,6 +33,10 @@ func TestHybridWithoutHomeProcess(t *testing.T) {
 	}
 	var calls atomic.Int64
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		calls.Add(1)
 		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" {
 			t.Errorf("unexpected API request: %s %s", r.Method, r.URL.Path)

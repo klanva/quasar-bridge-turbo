@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ func TestSaveObservePreservesConfigurationAndBackup(t *testing.T) {
 		t.Fatalf("original backup not preserved: %s, %v", backup, err)
 	}
 	info, err := os.Stat(path + ".recovery-backup")
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 		t.Fatalf("backup permissions: %v, %v", info, err)
 	}
 	if err := restore(); err != nil {
@@ -139,9 +140,11 @@ func TestSaveObserveOverridesRuntimeModeAndPreservesSecrets(t *testing.T) {
 			if err != nil || string(backup) != originalEnv {
 				t.Fatalf("environment backup: %s, %v", backup, err)
 			}
-			command := exec.CommandContext(t.Context(), "sh", "-c", `. "$1"; printf '%s|%s' "$QUASAR_MODE" "$SECRET"`, "recovery-env-test", envPath)
-			if output, err := command.Output(); err != nil || string(output) != "observe|dummy-secret" {
-				t.Fatalf("saved runtime environment did not enable observe: %s, %v", output, err)
+			if runtime.GOOS != "windows" {
+				command := exec.CommandContext(t.Context(), "sh", "-c", `. "$1"; printf '%s|%s' "$QUASAR_MODE" "$SECRET"`, "recovery-env-test", envPath)
+				if output, err := command.Output(); err != nil || string(output) != "observe|dummy-secret" {
+					t.Fatalf("saved runtime environment did not enable observe: %s, %v", output, err)
+				}
 			}
 			if err := restore(); err != nil {
 				t.Fatal(err)
@@ -211,6 +214,9 @@ func TestSaveObserveDoesNotOverwriteConcurrentConfigurationOnRestore(t *testing.
 }
 
 func TestRollbackWaitsForDeliveryAndRebootsOnlyOnSuccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("service rollback helper requires POSIX sh and ExtraFiles; verified on Linux/ARM64")
+	}
 	for _, succeed := range []bool{true, false} {
 		t.Run(map[bool]string{true: "success", false: "failure"}[succeed], func(t *testing.T) {
 			state := t.TempDir()

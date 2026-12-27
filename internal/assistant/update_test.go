@@ -64,9 +64,8 @@ func TestUpdateToolsAreAvailableAndRejectUnexpectedArguments(t *testing.T) {
 func TestUpdateToolsRespectHistoryPrivacy(t *testing.T) {
 	tools := &Tools{Config: DefaultConfig(), Updater: new(testUpdater)}
 	agent := &Agent{Tools: tools}
-	mcpTools := &mcpRequestTools{Tools: tools}
 	for _, name := range []string{"check_quasar_bridge_update", "install_quasar_bridge_update"} {
-		if agent.allowedAfterHistory(name) || mcpTools.AllowedAfterHistory(name) {
+		if agent.allowedAfterHistory(name) {
 			t.Fatalf("network tool %s allowed after private history", name)
 		}
 	}

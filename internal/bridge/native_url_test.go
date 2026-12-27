@@ -48,11 +48,12 @@ func TestNativeSpeechOmitsURLsAndKeepsAnswer(t *testing.T) {
 				t.Fatal(err)
 			}
 			n, up, down := soundSession(t, engine)
+			journalDir := t.TempDir()
 			writer := new(journal.Writer)
 			t.Cleanup(func() { _ = writer.Close() })
 			journalConfig := journal.DefaultConfig()
 			journalConfig.Enabled = true
-			journalConfig.Path = filepath.Join(t.TempDir(), "conversation.jsonl")
+			journalConfig.Path = filepath.Join(journalDir, "conversation.jsonl")
 			if err := writer.Configure(journalConfig); err != nil {
 				t.Fatal(err)
 			}

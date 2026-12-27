@@ -35,8 +35,9 @@ var (
 	reEmptyParens     = regexp.MustCompile(`\(\s*\)`)
 	reUnitRub         = regexp.MustCompile(`(\d+)\s*₽`)
 	reUnitDegC        = regexp.MustCompile(`(\d+)\s*°\s*[CС]\b`)
-	reUnitMah         = regexp.MustCompile(`(?i)(\d+)\s*мАч(?:\b|$|[\s.,!?;:)])`)
-	reUnitHz          = regexp.MustCompile(`(?i)(\d+)\s*Гц(?:\b|$|[\s.,!?;:)])`)
+	reUnitMah            = regexp.MustCompile(`(?i)(\d+)\s*мАч(?:\b|$|[\s.,!?;:)])`)
+	reUnitHz             = regexp.MustCompile(`(?i)(\d+)\s*Гц(?:\b|$|[\s.,!?;:)])`)
+	reTextOnlyLinkNotice = regexp.MustCompile(`(?i)ссылка\s+доступна\s+в\s+текстовом\s+ответе[.!]?`)
 )
 
 // speechText leaves the displayed answer and dialogue history to the caller.
@@ -100,6 +101,9 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 	s = reHorizontalRule.ReplaceAllString(s, "")
 	s = reBullet.ReplaceAllString(s, "")
 
+	if strings.Contains(strings.ToLower(s), "ссылка") {
+		s = reTextOnlyLinkNotice.ReplaceAllString(s, " ")
+	}
 	if strings.ContainsAny(s, "[【") {
 		s = reCitationBracket.ReplaceAllString(s, " ")
 	}

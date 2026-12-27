@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -11,6 +12,9 @@ import (
 )
 
 func TestRestartWaitsForAnswerContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("service restart helper requires POSIX sh and ExtraFiles; verified on Linux/ARM64")
+	}
 	state := t.TempDir()
 	if err := os.Mkdir(filepath.Join(state, "app"), 0700); err != nil {
 		t.Fatal(err)

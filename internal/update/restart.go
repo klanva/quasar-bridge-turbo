@@ -91,20 +91,6 @@ func (u *Updater) scheduleServiceAction(ctx context.Context, action string) (Res
 	return RestartResult{Status: "scheduled", Message: message, Done: done}, nil
 }
 
-// Publish a new private log without truncating an existing link or device.
-func openOperationLog(state, name string) (*os.File, error) {
-	f, err := os.CreateTemp(state, ".operation-*.log")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Rename(f.Name(), filepath.Join(state, name)); err != nil {
-		f.Close()
-		os.Remove(f.Name())
-		return nil, err
-	}
-	return f, nil
-}
-
 func launchServiceAction(ctx context.Context, state, lock, action string) (<-chan struct{}, error) {
 	if action != "restart" && action != "rollback" {
 		return nil, errors.New("invalid service action")
