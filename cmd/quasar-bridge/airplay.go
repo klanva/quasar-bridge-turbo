@@ -1,3 +1,5 @@
+//go:build !noairplay
+
 package main
 
 import (

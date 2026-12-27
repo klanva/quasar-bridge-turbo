@@ -28,6 +28,7 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/home"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
+	"github.com/skrashevich/quasar-bridge/internal/netproxy"
 	"github.com/skrashevich/quasar-bridge/internal/update"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
 	"github.com/skrashevich/quasar-bridge/internal/yandex"
@@ -62,7 +63,7 @@ func main() {
 		fmt.Println("Speaker endpoint updated; restart the voice service to apply")
 		return
 	}
-	diagnosticLogs := newDiagnosticLog(1 << 20)
+	diagnosticLogs := newDiagnosticLog(128 << 10)
 	logger := slog.New(slog.NewJSONHandler(io.MultiWriter(os.Stderr, diagnosticLogs), nil))
 	slog.SetDefault(logger)
 	slog.Info("quasar-bridge starting", "version", update.Version)
@@ -157,7 +158,7 @@ func main() {
 	}
 	var clientCount, serverCount atomic.Int64
 	subscriptions := new(bridge.SubscriptionMonitor)
-	proxy := &bridge.Proxy{Subscriptions: subscriptions, Upstream: cfg.Upstream, Observer: func(direction string, kind websocket.MessageType, data []byte) {
+	proxy := &bridge.Proxy{Subscriptions: subscriptions, Upstream: cfg.Upstream, FrameObserver: func(direction string, kind websocket.MessageType, data []byte, frame wire.Frame) {
 		d := wire.ClientToServer
 		var count int64
 		if direction == "server" {
@@ -166,9 +167,11 @@ func main() {
 		} else {
 			count = clientCount.Add(1)
 		}
-		frame := wire.Decode(data, d)
 		name := frame.Kind()
-		if (name != "opaque" && name != "AsrResult") || count <= 8 || count%100 == 0 {
+		if name == "TtsTimings" || name == "MatchedUser" || name == "LogSpotter" || name == "LogAck" {
+			return
+		}
+		if (name != "opaque" && name != "AsrResult") || count <= 4 {
 			attrs := []any{"direction", direction, "transport_type", int(kind), "event", name, "bytes", len(data), "count", count}
 			if len(frame.Prefix) == 4 {
 				attrs = append(attrs, "prefix_tag", string(frame.Prefix))
@@ -206,8 +209,26 @@ func main() {
 		}
 	}}
 	logs := new(journal.Writer)
+	startedAt := time.Now()
+	tuning := &bridge.RuntimeTuning{}
+	tuning.StreamingTTS.Store((cfg.LLMAPI == "chatgpt" || cfg.LLMAPI == "responses") && !cfg.LLMTTSMarkup && !cfg.AssistantTools.Enabled)
+	tuning.SmartWebSearch.Store(false)
+	tuning.SpeculativeASR.Store(true)
+	tuning.SkipListenOnMusic.Store(true)
+	tuning.AutoWhisper.Store(true)
+	metrics := bridge.NewMetricsStore(20)
 	lc := newLLMClient(cfg, os.Getenv("QUASAR_LLM_API_KEY"))
-	engine := &bridge.Engine{LLM: lc, SystemPrompt: cfg.LLMSystemPrompt, Dialogue: dialogue.New(cfg.DialogueContext), StripPrefixes: cfg.LLMStripPrefixes, TTSMarkup: cfg.LLMTTSMarkup}
+	engine := &bridge.Engine{
+		LLM:                 lc,
+		SystemPrompt:        cfg.LLMSystemPrompt,
+		Dialogue:            dialogue.New(cfg.DialogueContext),
+		StripPrefixes:       cfg.LLMStripPrefixes,
+		TTSMarkup:           cfg.LLMTTSMarkup,
+		PerRequestTTSMarkup: !cfg.LLMTTSMarkup,
+		SmartWebSearch:      false,
+		Tuning:              tuning,
+		Timezone:            cfg.AssistantTools.Timezone,
+	}
 	// Recovery is a direct command path, independent of assistant tool settings
 	// and of the availability of either the classifier or the dialogue model.
 	engine.Recovery = func(ctx context.Context, action string) (string, error) {
@@ -220,6 +241,9 @@ func main() {
 		return "Аварийный откат запланирован после этого ответа. После успешного восстановления подключения к Яндексу колонка перезагрузится.", nil
 	}
 	configuration := &configurationControl{path: *path, active: cfg, engine: engine, logs: logs}
+	engine.FastPathStatus = func() (string, time.Duration) {
+		return configuration.activeModel(), time.Since(startedAt)
+	}
 	if cfg.LLMAPI == "chatgpt" {
 		lc.SubscriptionModel = configuration.activeModel
 	}
@@ -370,16 +394,37 @@ func main() {
 			}()
 		}
 
+		prewarmBase := strings.TrimRight(cfg.LLMBaseURL, "/")
+		if prewarmBase == "" && cfg.LLMAPI == "chatgpt" {
+			prewarmBase = "https://api.openai.com/v1"
+		}
+		var prewarmURL string
+		if prewarmBase != "" {
+			prewarmURL = prewarmBase + "/models"
+		}
+
 		proxy.NewSession = func(ctx context.Context, up, down bridge.Sender) bridge.Session {
 			n := bridge.NewNative(ctx, up, down, engine)
 			n.GateText = false
 			n.ShouldListen = cfg.ListenAfterReply
+			n.StreamingTTS = tuning.StreamingTTS.Load()
+			n.SkipListenOnMusic = tuning.SkipListenOnMusic.Load()
+			n.Tuning = tuning
+			n.Metrics = metrics
+			if prewarmURL != "" {
+				n.OnVoiceWake = func() {
+					netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 45*time.Second)
+				}
+			}
 			if cfg.LocalProgress.Enabled {
 				n.ProgressAfter = time.Duration(cfg.LocalProgress.AfterMS) * time.Millisecond
 				n.ProgressInterval = time.Duration(cfg.LocalProgress.IntervalMS) * time.Millisecond
 			}
 
 			return n
+		}
+		if prewarmURL != "" {
+			netproxy.StartPrewarmer(ctx, lc.HTTP, prewarmURL)
 		}
 	}
 	mux := http.NewServeMux()
@@ -394,7 +439,6 @@ func main() {
 			}
 		}
 	}
-	startedAt := time.Now()
 	var panel *diagnosticsListener
 	status := func() map[string]any {
 		state := engine.RoutingStatus()
@@ -412,9 +456,18 @@ func main() {
 		result["version"], result["llm_model"], result["llm_api"] = update.Version, configuration.activeModel(), cfg.LLMAPI
 		result["uptime_seconds"] = int64(time.Since(startedAt).Seconds())
 		result["diagnostics"] = map[string]any{"network_access": configuration.diagnosticsNetworkAccess(), "port": cfg.Diagnostics.Port, "address": panel.Address()}
+		result["tunnel"] = netproxy.GlobalTunnelHealth()
+		result["metrics"] = metrics.Snapshot()
+		result["tuning"] = map[string]bool{
+			"streaming_tts":        tuning.StreamingTTS.Load(),
+			"smart_web_search":     tuning.SmartWebSearch.Load(),
+			"speculative_asr":      tuning.SpeculativeASR.Load(),
+			"skip_listen_on_music": tuning.SkipListenOnMusic.Load(),
+			"auto_whisper":         tuning.AutoWhisper.Load(),
+		}
 		return result
 	}
-	panelControl := diagnosticControl{ChatGPT: &panelChatGPT{store: chatgpt.Store{Path: cfg.LLMChatGPTAuthFile}}, Configuration: configuration, Engine: engine, Logs: logs, MusicQueue: musicQueue, Status: panelStatus, AirPlay: airPlay, Network: configuration.diagnosticsNetworkAccess, QueryBusy: new(atomic.Bool), YandexQuery: yandexQuery, Dialogs: newQueryDialogs(time.Duration(cfg.DialogueContext.TTLSeconds) * time.Second)}
+	panelControl := diagnosticControl{ChatGPT: &panelChatGPT{store: chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: lc.HTTP}}, Configuration: configuration, Engine: engine, Tuning: tuning, Metrics: metrics, Logs: logs, MusicQueue: musicQueue, Status: panelStatus, AirPlay: airPlay, Network: configuration.diagnosticsNetworkAccess, QueryBusy: new(atomic.Bool), YandexQuery: yandexQuery, Dialogs: newQueryDialogs(time.Duration(cfg.DialogueContext.TTLSeconds) * time.Second)}
 	registerPanel := func(m *http.ServeMux) {
 		registerDiagnostics(m, diagnosticLogs, func() map[string]any { return airPlayHealth(airPlay) }, configuration.diagnosticsNetworkAccess)
 		registerDiagnosticsAPI(m, panelControl)
