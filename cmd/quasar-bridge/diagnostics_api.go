@@ -21,6 +21,7 @@ import (
 
 	"github.com/skrashevich/quasar-bridge/internal/assistant"
 	"github.com/skrashevich/quasar-bridge/internal/bridge"
+	"github.com/skrashevich/quasar-bridge/internal/device"
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 )
@@ -62,7 +63,8 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 		state["capabilities"] = map[string]bool{
 			"query": control.Engine != nil, "decide": control.Engine != nil, "config": control.Configuration != nil,
 			"history": control.Logs != nil && control.Logs.Config().Path != "", "airplay": control.AirPlay != nil,
-			"tuning": control.Tuning != nil,
+			"tuning": control.Tuning != nil, "say": true, "volume": true,
+			"led": device.RingAvailable(),
 		}
 		writeDiagnosticJSON(w, http.StatusOK, state)
 	})
@@ -377,6 +379,82 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 			return
 		}
 		writeDiagnosticJSON(w, http.StatusOK, map[string]any{"message": message, "airplay": airPlayHealth(control.AirPlay)})
+	})
+	sayHandler := func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text      string `json:"text"`
+			Interrupt bool   `json:"interrupt"`
+		}
+		if !readDiagnosticJSON(w, r, &req) || !validDiagnosticText(w, req.Text) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if err := device.Vocalize(ctx, "", req.Text, req.Interrupt); err != nil {
+			writeDiagnosticError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeDiagnosticJSON(w, http.StatusOK, map[string]any{"status": "ok", "spoken": req.Text})
+	}
+	register("POST /diagnostics/api/say", sayHandler)
+	register("POST /api/say", sayHandler)
+	register("GET /diagnostics/api/volume", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		pct, muted, err := device.ReadVolume(ctx, "")
+		if err != nil {
+			writeDiagnosticError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeDiagnosticJSON(w, http.StatusOK, map[string]any{"percent": pct, "muted": muted})
+	})
+	register("POST /diagnostics/api/volume", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Percent int `json:"percent"`
+		}
+		if !readDiagnosticJSON(w, r, &req) {
+			return
+		}
+		if req.Percent < 0 || req.Percent > 100 {
+			writeDiagnosticError(w, http.StatusBadRequest, "percent must be between 0 and 100")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := device.SetVolumeSilent(ctx, "", req.Percent); err != nil {
+			writeDiagnosticError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeDiagnosticJSON(w, http.StatusOK, map[string]any{"status": "ok", "percent": req.Percent})
+	})
+	register("POST /diagnostics/api/led", func(w http.ResponseWriter, r *http.Request) {
+		if !device.RingAvailable() {
+			writeDiagnosticError(w, http.StatusServiceUnavailable, "Mini 2 RGB ring unavailable")
+			return
+		}
+		var req struct {
+			Action string `json:"action"`
+			R      uint8  `json:"r"`
+			G      uint8  `json:"g"`
+			B      uint8  `json:"b"`
+			MS     int    `json:"ms"`
+			Scale  uint8  `json:"scale"`
+		}
+		if !readDiagnosticJSON(w, r, &req) {
+			return
+		}
+		switch req.Action {
+		case "scale":
+			if err := device.SetRingScale(req.Scale); err != nil {
+				writeDiagnosticError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeDiagnosticJSON(w, http.StatusOK, map[string]any{"status": "ok", "scale": req.Scale})
+		default:
+			dur := time.Duration(req.MS) * time.Millisecond
+			go func() { _ = device.FlashRing(req.R, req.G, req.B, dur) }()
+			writeDiagnosticJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+		}
 	})
 }
 

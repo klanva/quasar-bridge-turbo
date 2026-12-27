@@ -19,6 +19,8 @@ import (
 	asr "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/asr_result"
 	recognition "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/asr_result/common"
 	header "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/common/event_header"
+	stream "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/stream_control"
+	tts "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/tts_speak"
 	client "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/client"
 	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
 )
@@ -705,6 +707,101 @@ func TestOggChecksumLUTMatchesBinary(t *testing.T) {
 	first := page[:end]
 	if got, want := oggChecksum(first), binary.LittleEndian.Uint32(first[22:26]); got != want {
 		t.Fatalf("oggChecksum=%08x, want %08x", got, want)
+	}
+}
+
+func TestEarlyStreamLookaheadSplicesZeroGap(t *testing.T) {
+	up := make(chan wire.Frame, 32)
+	down := make(chan wire.Frame, 64)
+	n := NewNative(t.Context(), func(_ context.Context, _ websocket.MessageType, data []byte) error {
+		up <- wire.Decode(data, wire.ClientToServer)
+		return nil
+	}, func(_ context.Context, _ websocket.MessageType, data []byte) error {
+		down <- decodeServerFrame(websocket.MessageBinary, data)
+		return nil
+	}, nil)
+	defer n.Close()
+
+	pctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := &nativeRequest{
+		id:      "lookahead-req",
+		request: &request.TAliceRequestProto{Header: &request.TAliceRequestProto_THeader{RequestId: new("app-lookahead")}},
+		ctx:     pctx,
+		cancel:  cancel,
+	}
+	n.mu.Lock()
+	n.requests[p.id] = p
+	n.listenTurn = p
+	n.mu.Unlock()
+
+	// Start sentence 1.
+	n.enqueueStreamSpeech(p, "Первое предложение.")
+	var firstID string
+	for {
+		f := <-up
+		if f.Kind() == "TtsGenerate" {
+			firstID = f.Client.GetEvent().GetHeader().GetMessageId()
+			break
+		}
+	}
+
+	// Open sentence 1 TtsSpeak (stream 77) and feed its audio WITHOUT closing it yet.
+	speak1 := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "s1", RefMessageId: firstID, StreamId: new(int64(77))},
+		Event:  &server.TServerMessage_TEvent_TtsSpeak{TtsSpeak: &tts.TTtsSpeak{Format: "audio/opus"}},
+	}}}
+	if err := n.Server(t.Context(), websocket.MessageBinary, aa(speak1)); err != nil {
+		t.Fatal(err)
+	}
+	audio1 := append(binary.BigEndian.AppendUint32(nil, 77), speechFixture(77)...)
+	if err := n.Server(t.Context(), websocket.MessageBinary, audio1); err != nil {
+		t.Fatal(err)
+	}
+
+	// While sentence 1 is STILL open, enqueue sentence 2 -> must launch parallel lookahead TtsGenerate immediately!
+	n.enqueueStreamSpeech(p, "Второе предложение.")
+	var secondID string
+	select {
+	case f := <-up:
+		if f.Kind() != "TtsGenerate" || f.Client.GetEvent().GetTtsGenerate().GetText() != "Второе предложение." {
+			t.Fatalf("expected lookahead TtsGenerate for sentence 2, got %s %q", f.Kind(), f.Client.GetEvent().GetTtsGenerate().GetText())
+		}
+		secondID = f.Client.GetEvent().GetHeader().GetMessageId()
+	case <-time.After(2 * time.Second):
+		t.Fatal("lookahead TtsGenerate for sentence 2 was not dispatched while sentence 1 was in flight")
+	}
+
+	// Sentence 2 arrives completely while sentence 1 is still open (buffered in memory).
+	feedSpeech(t, n, secondID, 78, false)
+	if err := n.finishEarlyStream(p, "Первое предложение. Второе предложение.", "Первое предложение. Второе предложение.", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now close sentence 1 -> lookahead sentence 2 must splice and close the single downstream stream 77 cleanly!
+	close1 := &server.TServerMessage{Message: &server.TServerMessage_StreamControl{StreamControl: &stream.TStreamControl{
+		MessageId: firstID, StreamId: 77, Action: &stream.TStreamControl_Close{Close: &stream.TStreamControl_TActionClose{}},
+	}}}
+	if err := n.Server(t.Context(), websocket.MessageBinary, aa(close1)); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawClose bool
+	var audioFrames int
+	for len(down) > 0 {
+		f := <-down
+		if f.Server == nil && len(f.Raw) > 4 && binary.BigEndian.Uint32(f.Raw[:4]) == 77 {
+			audioFrames++
+		}
+		if f.Server != nil && f.Server.GetStreamControl() != nil && f.Server.GetStreamControl().GetClose() != nil {
+			if f.Server.GetStreamControl().GetStreamId() != 77 {
+				t.Fatalf("closed unexpected stream %d, want 77", f.Server.GetStreamControl().GetStreamId())
+			}
+			sawClose = true
+		}
+	}
+	if !sawClose || audioFrames < 2 {
+		t.Fatalf("expected spliced audio (>=2 frames) and clean close on stream 77, got audioFrames=%d sawClose=%v", audioFrames, sawClose)
 	}
 }
 

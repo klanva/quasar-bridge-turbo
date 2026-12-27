@@ -160,6 +160,12 @@ type nativeRequest struct {
 	ttsInFlight                     bool
 	llmFinished                     bool
 	ttsQueue                        []string
+	nextTTSID                       string
+	nextTTSStream                   uint32
+	nextTTSBuf                      [][]byte
+	nextTTSBytes                    int
+	nextTTSReady                    bool
+	nextTTSClosed                   bool
 	specAttempts                    int
 	spec                            *speculativeRun
 	specTimerCancel                 context.CancelFunc
@@ -519,6 +525,18 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 			n.mu.Lock()
 			p := n.streams[streamID]
 			drop := n.blocked[streamID] != nil || (p != nil && p.canceled)
+			if p != nil && p.earlyStream && p.nextTTSID != "" && streamID == p.nextTTSStream && !drop {
+				const maxLookaheadBytes = 512 * 1024
+				payload := data[4:]
+				if len(payload) > 0 && p.nextTTSBytes+len(payload) <= maxLookaheadBytes {
+					cp := make([]byte, len(payload))
+					copy(cp, payload)
+					p.nextTTSBuf = append(p.nextTTSBuf, cp)
+					p.nextTTSBytes += len(cp)
+				}
+				n.mu.Unlock()
+				return nil
+			}
 			if p != nil && (p.streaming || p.markedTTS) && !drop {
 				out, err := p.audio.feed(data[4:])
 				audioStream := p.audioStream
@@ -563,6 +581,23 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 		if sc.GetClose() != nil {
 			delete(n.streams, uint32(sc.GetStreamId()))
 		}
+		if p != nil && p.nextTTSID != "" && ((sc.GetMessageId() != "" && sc.GetMessageId() == p.nextTTSID) || (p.nextTTSStream != 0 && uint32(sc.GetStreamId()) == p.nextTTSStream)) {
+			if sc.GetClose() != nil {
+				delete(n.tts, p.nextTTSID)
+				if sc.GetClose().GetReason() != stream.TStreamControl_TActionClose_OK {
+					p.nextTTSBuf = nil
+					p.nextTTSBytes = 0
+					p.nextTTSID = ""
+					p.nextTTSStream = 0
+					p.nextTTSReady = false
+					p.nextTTSClosed = false
+				} else {
+					p.nextTTSClosed = true
+				}
+			}
+			n.mu.Unlock()
+			return nil
+		}
 		original := n.requests[sc.GetMessageId()]
 		if p != nil {
 			if p.canceled {
@@ -600,8 +635,69 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 					if msgID := sc.GetMessageId(); msgID != "" && msgID != p.progressTTS {
 						delete(n.tts, msgID)
 					}
-					if len(p.ttsQueue) > 0 || !p.llmFinished {
+					var spliced []byte
+					if p.nextTTSID != "" {
 						tail := p.audio.flushPending(0, 0)
+						spliced = append(spliced, tail...)
+						p.audio.next()
+						p.audio.source.discardAudio = false
+						for _, raw := range p.nextTTSBuf {
+							out, feedErr := p.audio.feed(raw)
+							if feedErr != nil {
+								p.cancel()
+								n.abortListenLocked(p)
+								n.mu.Unlock()
+								return feedErr
+							}
+							spliced = append(spliced, out...)
+						}
+						promotedID := p.nextTTSID
+						wasClosed := p.nextTTSClosed
+						p.nextTTSID = ""
+						p.nextTTSStream = 0
+						p.nextTTSBuf = nil
+						p.nextTTSBytes = 0
+						p.nextTTSReady = false
+						p.nextTTSClosed = false
+						if !wasClosed {
+							// Lookahead sentence is still streaming live from Yandex; promote to active.
+							p.ttsID = promotedID
+							p.ttsInFlight = true
+							audioStream := p.audioStream
+							var launchNextID, launchNextText string
+							whisper := p.inputWhisper
+							if len(p.ttsQueue) > 0 {
+								launchNextText = strings.Join(p.ttsQueue, " ")
+								p.ttsQueue = nil
+								launchNextID = newID()
+								p.nextTTSID = launchNextID
+								n.tts[launchNextID] = p
+							}
+							n.mu.Unlock()
+							if len(spliced) > 0 {
+								if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), spliced...)); err != nil {
+									return err
+								}
+							}
+							if launchNextID != "" {
+								n.wg.Go(func() {
+									if err := n.sendTtsGenerate(p.ctx, launchNextID, launchNextText, whisper); err != nil {
+										p.clearNextTTS(n, launchNextID)
+									}
+								})
+							}
+							return nil
+						}
+						// Lookahead sentence already completed; finalize its Ogg segment and fall through.
+						if err := p.audio.endSource(); err != nil {
+							p.cancel()
+							n.abortListenLocked(p)
+							n.mu.Unlock()
+							return err
+						}
+					}
+					if len(p.ttsQueue) > 0 || !p.llmFinished {
+						tail := append(spliced, p.audio.flushPending(0, 0)...)
 						audioStream := p.audioStream
 						if len(p.ttsQueue) > 0 {
 							// Coalesce all queued sentences into one Yandex TTS call to eliminate
@@ -642,6 +738,41 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 						return nil
 					}
 					p.ttsInFlight = false
+					if len(spliced) > 0 {
+						end := append(spliced, p.audio.finish()...)
+						if len(end) == len(spliced) {
+							end = append(end, p.audio.finishSilence()...)
+						}
+						audioStream := p.audioStream
+						sc.StreamId = int64(audioStream)
+						sc.MessageId = p.id
+						out, err := f.Marshal()
+						if err != nil {
+							n.abortListenLocked(p)
+							n.mu.Unlock()
+							return err
+						}
+						n.mu.Unlock()
+						if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), end...)); err != nil {
+							n.mu.Lock()
+							p.cancel()
+							n.abortListenLocked(p)
+							n.mu.Unlock()
+							return err
+						}
+						err = n.down(ctx, k, out)
+						n.mu.Lock()
+						if err != nil {
+							n.abortListenLocked(p)
+						} else if sc.GetClose().GetReason() == stream.TStreamControl_TActionClose_OK {
+							if n.listenTurn == p {
+								n.disarmListenLocked()
+							}
+							reply.Delivered(p.ctx)
+						}
+						n.mu.Unlock()
+						return err
+					}
 				}
 				end := p.audio.finish()
 				if len(end) == 0 {
@@ -740,6 +871,20 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 		if e.GetEventException() != nil {
 			h := e.GetHeader()
 			ref := h.GetSubRequestRef()
+			if p.nextTTSID != "" && (p.nextTTSID == h.GetRefMessageId() || p.nextTTSID == ref.GetMessageId() || p.nextTTSID == ref.GetRequestId()) {
+				delete(n.tts, p.nextTTSID)
+				if p.nextTTSStream != 0 {
+					delete(n.streams, p.nextTTSStream)
+				}
+				p.nextTTSID = ""
+				p.nextTTSStream = 0
+				p.nextTTSBuf = nil
+				p.nextTTSBytes = 0
+				p.nextTTSReady = false
+				p.nextTTSClosed = false
+				n.mu.Unlock()
+				return nil
+			}
 			current := p.ttsID == h.GetRefMessageId() || p.ttsID == ref.GetMessageId() || p.ttsID == ref.GetRequestId()
 			// The progress synthesis can already be finished while its ID is still current.
 			if !current || (p.ttsID == p.progressTTS && p.audioWaiting) {
@@ -750,6 +895,24 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 			p.cancel()
 			n.abortListenLocked(p)
 			n.takeCloudLocked(p, true)
+		}
+		if e.GetTtsSpeak() != nil {
+			h := e.GetHeader()
+			ref := h.GetSubRequestRef()
+			if p.earlyStream && p.nextTTSID != "" && (p.nextTTSID == h.GetRefMessageId() || p.nextTTSID == ref.GetMessageId() || p.nextTTSID == ref.GetRequestId()) {
+				if e.GetTtsSpeak().GetFormat() != "audio/opus" {
+					delete(n.tts, p.nextTTSID)
+					p.nextTTSID = ""
+					p.nextTTSReady = false
+					n.mu.Unlock()
+					return nil
+				}
+				p.nextTTSStream = uint32(h.GetStreamId())
+				p.nextTTSReady = true
+				n.streams[p.nextTTSStream] = p
+				n.mu.Unlock()
+				return nil
+			}
 		}
 		e.Header.RefMessageId = p.id
 		if ref := e.Header.SubRequestRef; ref != nil {
@@ -779,6 +942,22 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 				}
 				p.audioStream = uint32(e.Header.GetStreamId())
 				p.audioStarted = true
+				var prefetchID, prefetchText string
+				whisper := p.inputWhisper
+				if p.earlyStream && p.nextTTSID == "" && len(p.ttsQueue) > 0 {
+					prefetchText = strings.Join(p.ttsQueue, " ")
+					p.ttsQueue = nil
+					prefetchID = newID()
+					p.nextTTSID = prefetchID
+					n.tts[prefetchID] = p
+				}
+				if prefetchID != "" {
+					n.wg.Go(func() {
+						if err := n.sendTtsGenerate(p.ctx, prefetchID, prefetchText, whisper); err != nil {
+							p.clearNextTTS(n, prefetchID)
+						}
+					})
+				}
 			} else if p.firstTTSAt.IsZero() {
 				p.firstTTSAt = time.Now()
 			}

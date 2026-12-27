@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	firstSentenceMinRunes    = 10
-	nextSentenceMinRunes     = 28
-	firstClauseFallbackRunes = 56
+	firstSentenceMinRunes    = 8
+	nextSentenceMinRunes     = 24
+	firstClauseFallbackRunes = 42
+	earlyKeepaliveInterval   = 4 * time.Second
 )
 
 // Word-boundary regexes for live web-search intent. Using explicit boundaries
@@ -295,8 +296,52 @@ func waitWhisperReady(p *nativeRequest) {
 	select {
 	case <-p.whisperDone:
 	case <-p.ctx.Done():
-	case <-time.After(150 * time.Millisecond):
+	case <-time.After(60 * time.Millisecond):
 	}
+}
+
+func (p *nativeRequest) clearNextTTS(n *Native, id string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p.nextTTSID != id {
+		return
+	}
+	delete(n.tts, id)
+	if p.nextTTSStream != 0 {
+		delete(n.streams, p.nextTTSStream)
+	}
+	p.nextTTSID = ""
+	p.nextTTSStream = 0
+	p.nextTTSBuf = nil
+	p.nextTTSBytes = 0
+	p.nextTTSReady = false
+	p.nextTTSClosed = false
+}
+
+// keepaliveEarlyStream sends periodic empty DeferredAliceResponse heartbeats
+// while an early-streamed LLM turn is still generating so maind never hits
+// its per-turn timeout on long multi-paragraph answers.
+func (n *Native) keepaliveEarlyStream(p *nativeRequest) {
+	n.wg.Go(func() {
+		ticker := time.NewTicker(earlyKeepaliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-ticker.C:
+				n.mu.Lock()
+				done := p.canceled || p.llmFinished || !p.earlyStream
+				n.mu.Unlock()
+				if done {
+					return
+				}
+				if err := n.deferredPart(p, "", "", false); err != nil {
+					return
+				}
+			}
+		}
+	})
 }
 
 // enqueueStreamSpeech dispatches or queues a completed LLM sentence for immediate TTS playback.
@@ -326,15 +371,6 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 		n.mu.Unlock()
 
 		n.wg.Go(func() {
-			waitWhisperReady(p)
-			n.mu.Lock()
-			canceled := p.canceled || p.ctx.Err() != nil
-			whisper := p.inputWhisper
-			n.mu.Unlock()
-			if canceled {
-				close(ready)
-				return
-			}
 			if gated {
 				if n.sendCancel(p.ctx, p.id) != nil {
 					close(ready)
@@ -360,6 +396,15 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 				return
 			}
 			close(ready)
+			n.keepaliveEarlyStream(p)
+			waitWhisperReady(p)
+			n.mu.Lock()
+			canceled := p.canceled || p.ctx.Err() != nil
+			whisper := p.inputWhisper
+			n.mu.Unlock()
+			if canceled {
+				return
+			}
 			slog.Info("native_stream_tts_started", "request", requestTag(p.id), "chunk_bytes", len(chunk))
 			if err := n.sendTtsGenerate(p.ctx, ttsID, chunk, whisper); err != nil {
 				n.abortOpenStream(p)
@@ -405,6 +450,19 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 		return
 	}
 	if p.ttsInFlight {
+		if p.audioStarted && p.nextTTSID == "" && len(p.ttsQueue) == 0 {
+			nextID := newID()
+			p.nextTTSID = nextID
+			n.tts[nextID] = p
+			whisper := p.inputWhisper
+			n.mu.Unlock()
+			n.wg.Go(func() {
+				if err := n.sendTtsGenerate(p.ctx, nextID, chunk, whisper); err != nil {
+					p.clearNextTTS(n, nextID)
+				}
+			})
+			return
+		}
 		p.ttsQueue = append(p.ttsQueue, chunk)
 		n.mu.Unlock()
 		return
@@ -448,6 +506,20 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 	p.llmFinished = true
 	if tail != "" {
 		if p.ttsInFlight {
+			if p.audioStarted && p.nextTTSID == "" && len(p.ttsQueue) == 0 {
+				nextID := newID()
+				p.nextTTSID = nextID
+				n.tts[nextID] = p
+				whisper := p.inputWhisper
+				n.mu.Unlock()
+				n.serverMu.Unlock()
+				n.wg.Go(func() {
+					if err := n.sendTtsGenerate(p.ctx, nextID, tail, whisper); err != nil {
+						p.clearNextTTS(n, nextID)
+					}
+				})
+				return nil
+			}
 			p.ttsQueue = append(p.ttsQueue, tail)
 			n.mu.Unlock()
 			n.serverMu.Unlock()
