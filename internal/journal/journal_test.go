@@ -118,3 +118,29 @@ func TestReducingRetentionRemovesOldBackups(t *testing.T) {
 		}
 	}
 }
+
+func TestAsyncRecordAndCloseDrains(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "async.jsonl")
+	w := new(Writer)
+	c := DefaultConfig()
+	c.Enabled = true
+	c.Path = path
+	if err := w.Configure(c); err != nil {
+		t.Fatal(err)
+	}
+	w.EnableAsync()
+	for i := range 25 {
+		w.Record(Event{Event: "request", Text: fmt.Sprintf("msg-%d", i)})
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 25 {
+		t.Fatalf("expected 25 drained lines, got %d", len(lines))
+	}
+}

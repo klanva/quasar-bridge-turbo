@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -10,17 +11,254 @@ import (
 var speechSourceLabel = regexp.MustCompile(`(?i)^(?:(?:https?://|www\.)\S+|(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,63}(?::[0-9]+)?(?:[/#?]\S*)?)$`)
 var speechAudio = regexp.MustCompile(`(?i)<speaker\s+[^<>]*\baudio\s*=\s*(?:"[^"]+"|'[^']+')`)
 
+var (
+	reFencedCode      = regexp.MustCompile("(?s)```[a-zA-Z0-9_+-]*[ \\t]*\\r?\\n?(.*?)```")
+	reInlineCode      = regexp.MustCompile("`([^`\\r\\n]+)`")
+	reBoldDouble      = regexp.MustCompile(`\*\*([^*\r\n]+?)\*\*|__([^_\r\n]+?)__`)
+	reStrike          = regexp.MustCompile(`~~([^~\r\n]+?)~~`)
+	reItalicStar      = regexp.MustCompile(`(^|[\s(\[«"'])\*([^*\s][^*\r\n]*?)\*([\s.,!?;:)\]»"']|$)`)
+	reHeading         = regexp.MustCompile(`(?m)^[ \t]*#{1,6}[ \t]+`)
+	reBlockquote      = regexp.MustCompile(`(?m)^[ \t]*>[ \t]+`)
+	reBullet          = regexp.MustCompile(`(?m)^[ \t]*(?:[-*•▪▫–—])[ \t]+`)
+	reHorizontalRule  = regexp.MustCompile(`(?m)^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$`)
+	reCitationBracket = regexp.MustCompile(`【[^】]*】|\[\d{1,3}\]`)
+	reBareDomainParen = regexp.MustCompile(`(?i)\(\s*(?:[\p{L}\p{N}-]+\.)+(?:ru|com|org|net|io|su|rf|рф|gov|edu|info|by|kz|ua|uk|de|fr|jp|cn|ai|dev|app|me|tv|news)\s*\)`)
+	reMathMul         = regexp.MustCompile(`(\d)\s*×\s*(\d)`)
+	reMathDiv         = regexp.MustCompile(`(\d)\s*÷\s*(\d)`)
+	reAbbrItd         = regexp.MustCompile(`(?i)(^|[\s,(«"'])и\s+т\.\s*д\.`)
+	reAbbrTd          = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*д\.`)
+	reAbbrItp         = regexp.MustCompile(`(?i)(^|[\s,(«"'])и\s+т\.\s*п\.`)
+	reAbbrTp          = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*п\.`)
+	reAbbrTe          = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*е\.`)
+	reAbbrKmh         = regexp.MustCompile(`(?i)(^|[\s\d])км/ч(?:\b|$|[\s.,!?;:)])`)
+	reAbbrMs          = regexp.MustCompile(`(?i)(^|[\s\d])м/с(?:\b|$|[\s.,!?;:)])`)
+	reEmptyParens     = regexp.MustCompile(`\(\s*\)`)
+	reUnitRub         = regexp.MustCompile(`(\d+)\s*₽`)
+	reUnitDegC        = regexp.MustCompile(`(\d+)\s*°\s*[CС]\b`)
+	reUnitMah         = regexp.MustCompile(`(?i)(\d+)\s*мАч(?:\b|$|[\s.,!?;:)])`)
+	reUnitHz          = regexp.MustCompile(`(?i)(\d+)\s*Гц(?:\b|$|[\s.,!?;:)])`)
+)
+
 // speechText leaves the displayed answer and dialogue history to the caller.
 func speechText(text string) string {
 	stripped, changed := speechLinks(text, 0)
-	if !changed {
+	sanitized, mdChanged := sanitizeRussianSpeech(stripped)
+	if !changed && !mdChanged {
 		return text
 	}
-	stripped = speechSpacing(stripped)
+	stripped = speechSpacing(sanitized)
 	if !speechReadable(stripped) {
-		return strings.Join(ttsMarkup.FindAllString(stripped, -1), "") + "Ссылка доступна в текстовом ответе."
+		if changed {
+			return strings.Join(ttsMarkup.FindAllString(stripped, -1), "")
+		}
+		return stripped
 	}
 	return stripped
+}
+
+// sanitizeRussianSpeech strips Markdown, citations, emoji, and math symbols,
+// and expands common Russian abbreviations while keeping TTS markup opaque.
+func sanitizeRussianSpeech(text string) (string, bool) {
+	if text == "" {
+		return text, false
+	}
+	// Preserve <speaker ...>, sil <[500]>, and <[phonemes]> verbatim.
+	var tags []string
+	protected := ttsMarkup.ReplaceAllStringFunc(text, func(m string) string {
+		// Stress marks like "+о" should not be hidden as placeholders.
+		if strings.HasPrefix(m, "+") {
+			return m
+		}
+		idx := len(tags)
+		tags = append(tags, m)
+		return "\x00T" + string(rune('A'+idx%26)) + string(rune('0'+idx/26)) + "\x00"
+	})
+
+	s := protected
+	if strings.Contains(s, "```") {
+		s = reFencedCode.ReplaceAllString(s, " $1 ")
+	}
+	if strings.ContainsRune(s, '`') {
+		s = reInlineCode.ReplaceAllString(s, "$1")
+		s = strings.ReplaceAll(s, "`", "")
+	}
+	if strings.Contains(s, "**") || strings.Contains(s, "__") {
+		s = reBoldDouble.ReplaceAllString(s, "$1$2")
+	}
+	if strings.Contains(s, "~~") {
+		s = reStrike.ReplaceAllString(s, "$1")
+	}
+	if strings.ContainsRune(s, '*') {
+		s = reItalicStar.ReplaceAllString(s, "$1$2$3")
+	}
+	if strings.ContainsRune(s, '#') {
+		s = reHeading.ReplaceAllString(s, "")
+	}
+	if strings.ContainsRune(s, '>') {
+		s = reBlockquote.ReplaceAllString(s, "")
+	}
+	s = reHorizontalRule.ReplaceAllString(s, "")
+	s = reBullet.ReplaceAllString(s, "")
+
+	if strings.ContainsAny(s, "[【") {
+		s = reCitationBracket.ReplaceAllString(s, " ")
+	}
+	if strings.ContainsRune(s, '(') {
+		s = reBareDomainParen.ReplaceAllString(s, " ")
+		s = reEmptyParens.ReplaceAllString(s, " ")
+	}
+	if strings.ContainsAny(s, "₽°") || strings.Contains(strings.ToLower(s), "мач") || strings.Contains(strings.ToLower(s), "гц") {
+		s = reUnitRub.ReplaceAllStringFunc(s, func(m string) string {
+			return replacePluralUnit(m, reUnitRub, "рубль", "рубля", "рублей")
+		})
+		s = reUnitDegC.ReplaceAllStringFunc(s, func(m string) string {
+			return replacePluralUnit(m, reUnitDegC, "градус", "градуса", "градусов")
+		})
+		s = reUnitMah.ReplaceAllStringFunc(s, func(m string) string {
+			return replaceUnitPreserve(m, "мач", "миллиампер часов")
+		})
+		s = reUnitHz.ReplaceAllStringFunc(s, func(m string) string {
+			return replaceUnitPreserve(m, "гц", "герц")
+		})
+	}
+
+	if strings.ContainsAny(s, "→←↔⇒≈≠≤≥×÷•") {
+		s = reMathMul.ReplaceAllString(s, "$1 умножить на $2")
+		s = reMathDiv.ReplaceAllString(s, "$1 разделить на $2")
+		s = strings.NewReplacer(
+			"→", " — ",
+			"⇒", " — ",
+			"←", " ",
+			"↔", " ",
+			"≈", "примерно ",
+			"≠", " не равно ",
+			"≤", " не больше ",
+			"≥", " не меньше ",
+			"•", " ",
+		).Replace(s)
+	}
+
+	if cleaned, removed := stripSpeechEmoji(s); removed {
+		s = cleaned
+	}
+
+	if strings.ContainsAny(s, "./") {
+		s = replaceDotAbbrev(s, reAbbrItd, "и так далее")
+		s = replaceDotAbbrev(s, reAbbrTd, "так далее")
+		s = replaceDotAbbrev(s, reAbbrItp, "и тому подобное")
+		s = replaceDotAbbrev(s, reAbbrTp, "тому подобное")
+		s = reAbbrTe.ReplaceAllString(s, "${1}то есть")
+		s = reAbbrKmh.ReplaceAllStringFunc(s, func(m string) string {
+			return replaceUnitPreserve(m, "км/ч", "километров в час")
+		})
+		s = reAbbrMs.ReplaceAllStringFunc(s, func(m string) string {
+			return replaceUnitPreserve(m, "м/с", "метров в секунду")
+		})
+	}
+
+	if s == protected {
+		return text, false
+	}
+	for i, tag := range tags {
+		placeholder := "\x00T" + string(rune('A'+i%26)) + string(rune('0'+i/26)) + "\x00"
+		s = strings.ReplaceAll(s, placeholder, tag)
+	}
+	return s, s != text
+}
+
+func replaceDotAbbrev(s string, re *regexp.Regexp, replacement string) string {
+	locs := re.FindAllStringSubmatchIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s) + len(locs)*16)
+	last := 0
+	for _, loc := range locs {
+		out.WriteString(s[last:loc[0]])
+		if loc[2] >= 0 && loc[3] > loc[2] {
+			out.WriteString(s[loc[2]:loc[3]])
+		}
+		out.WriteString(replacement)
+		// Preserve sentence-ending period when followed by end-of-string or a new capitalized sentence.
+		rest := strings.TrimLeftFunc(s[loc[1]:], unicode.IsSpace)
+		if rest == "" {
+			out.WriteByte('.')
+		} else if r, _ := utf8.DecodeRuneInString(rest); unicode.IsUpper(r) {
+			out.WriteByte('.')
+		}
+		last = loc[1]
+	}
+	out.WriteString(s[last:])
+	return out.String()
+}
+
+func replacePluralUnit(match string, re *regexp.Regexp, one, few, many string) string {
+	sub := re.FindStringSubmatch(match)
+	if len(sub) < 2 {
+		return match
+	}
+	n, err := strconv.Atoi(sub[1])
+	if err != nil {
+		return sub[1] + " " + many
+	}
+	return sub[1] + " " + pluralRussian(n, one, few, many)
+}
+
+func replaceUnitPreserve(match, unit, spoken string) string {
+	lower := strings.ToLower(match)
+	idx := strings.Index(lower, unit)
+	if idx < 0 {
+		return match
+	}
+	prefix := match[:idx]
+	suffix := match[idx+len(unit):]
+	if prefix != "" {
+		last, _ := utf8.DecodeLastRuneInString(prefix)
+		if unicode.IsDigit(last) {
+			prefix += " "
+		}
+	}
+	return prefix + spoken + suffix
+}
+
+func stripSpeechEmoji(s string) (string, bool) {
+	found := false
+	for _, r := range s {
+		if isSpeechEmojiRune(r) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return s, false
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for _, r := range s {
+		if isSpeechEmojiRune(r) {
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.String(), true
+}
+
+func isSpeechEmojiRune(r rune) bool {
+	switch {
+	case r == '\uFE0F' || r == '\uFE0E' || r == '\u200D' || r == '\u20E3':
+		return true
+	case r >= 0x1F300 && r <= 0x1FAFF:
+		return true
+	case r >= 0x2600 && r <= 0x27BF:
+		return true
+	case r >= 0x2300 && r <= 0x23FF:
+		return true
+	case r >= 0x1F1E6 && r <= 0x1F1FF:
+		return true
+	default:
+		return false
+	}
 }
 
 func speechLinks(text string, depth int) (string, bool) {

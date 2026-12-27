@@ -44,13 +44,99 @@ type Engine struct {
 	Home          HomeHandler
 	Playback      PlaybackController
 	Music         MusicStarter
-	Dialogue      *dialogue.Store
-	TTSMarkup     bool
+	Dialogue            *dialogue.Store
+	TTSMarkup           bool
+	PerRequestTTSMarkup bool
+	SmartWebSearch      bool
+	Tuning              *RuntimeTuning
+	FastPathStatus      func() (string, time.Duration)
+	Timezone            string
 	// StripPrefixes are model addresses removed only from outbound requests.
 	// An empty list disables stripping.
 	StripPrefixes []string
 	dialogueOnce  sync.Once
 	routing       atomic.Pointer[RoutingPolicy]
+}
+
+type speculativeRunKey struct{}
+
+func withSpeculativeRun(ctx context.Context) context.Context {
+	return context.WithValue(ctx, speculativeRunKey{}, true)
+}
+
+func isSpeculativeRun(ctx context.Context) bool {
+	v, _ := ctx.Value(speculativeRunKey{}).(bool)
+	return v
+}
+
+// AllowsSpeculative reports whether speculative ASR -> LLM pre-launch is safe.
+func (e *Engine) AllowsSpeculative() bool {
+	return e.Assistant == nil
+}
+
+// CommitSpeculative persists a confirmed speculative hit into dialogue history.
+func (e *Engine) CommitSpeculative(ctx context.Context, text string, res Resolution) {
+	if res.Route != "llm" || strings.TrimSpace(res.Answer) == "" {
+		return
+	}
+	ctx, _, ticket := e.dialogue().Start(ctx)
+	if !e.dialogue().Current(ctx, ticket) {
+		return
+	}
+	_ = e.dialogue().Commit(ctx, ticket, text, res.Answer, res.private)
+}
+
+// PreviewRoute performs a pure read-only route decision without touching
+// dialogue state or invoking the classifier LLM.
+func (e *Engine) PreviewRoute(ctx context.Context, text string) RouteDecision {
+	p := e.policy()
+	if configvoice.RecoveryAction(text) != "" {
+		return RouteDecision{Route: "recovery", Source: "bridge_recovery"}
+	}
+	if _, ok := configvoice.DiagnosticsCommand(text); ok {
+		return RouteDecision{Route: "diagnostics", Source: "bridge_diagnostics"}
+	}
+	if e.AirPlay != nil && airPlayCommand(text) != "" {
+		return RouteDecision{Route: "airplay", Source: "airplay"}
+	}
+	if isRetryCommand(text) {
+		return RouteDecision{Route: "llm", Source: "dialogue_retry"}
+	}
+	if dialogue.IsReset(text) {
+		return RouteDecision{Route: "llm", Source: "dialogue_reset"}
+	}
+	if e.Playback != nil && playback.Command(text) != "" && e.Playback.Active(ctx) {
+		return RouteDecision{Route: "playback", Source: "playback"}
+	}
+	wakewordTag, _ := ctx.Value(wakewordTagKey{}).(string)
+	if d, ok := p.match(text, wakewordTag); ok {
+		if d.Route == "home" && e.Home == nil {
+			d.Route = "yandex"
+			d.Source = "home_disabled"
+		}
+		if d.Route == "llm" && e.Music != nil && e.Music.CanStartMusic(text) {
+			d.Route = "music"
+		}
+		if d.Route == "llm" && !ShouldUsePerRequestTTSMarkup(text) {
+			if _, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+				return RouteDecision{Route: "fastpath", Source: "fastpath"}
+			}
+		}
+		return d
+	}
+	if !p.classifierEnabled {
+		route := p.defaultRoute
+		if route == "home" && e.Home == nil {
+			return RouteDecision{Route: "yandex", Source: "home_disabled"}
+		}
+		if route == "llm" && !ShouldUsePerRequestTTSMarkup(text) {
+			if _, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+				return RouteDecision{Route: "fastpath", Source: "fastpath"}
+			}
+		}
+		return RouteDecision{Route: route, Source: "default"}
+	}
+	return RouteDecision{Route: "classify", Source: "default"}
 }
 
 func (e *Engine) dialogue() *dialogue.Store {
@@ -196,7 +282,17 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		}
 		result.Answer = answer
 		return result, err
+	case "fastpath":
+		if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+			return Resolution{Route: "llm", Answer: ans}, nil
+		}
+		return e.Fallback(ctx, text)
 	case "llm":
+		if !ShouldUsePerRequestTTSMarkup(text) {
+			if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+				return Resolution{Route: "llm", Answer: ans}, nil
+			}
+		}
 		return e.Fallback(ctx, text)
 	default:
 		return Resolution{Route: "yandex"}, nil
@@ -222,19 +318,50 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	if strings.TrimSpace(system) == "" {
 		system = defaultSystemPrompt
 	}
-	messages := []llm.Message{{Role: "system", Content: system + e.ttsInstructions()}}
-	messages = append(messages, snapshot.Messages...)
+	useMarkup := e.TTSMarkup || ((e.PerRequestTTSMarkup || e.Tuning != nil) && ShouldUsePerRequestTTSMarkup(text))
+	if useMarkup {
+		system += ttsMarkupPrompt
+	}
+	if strings.TrimSpace(e.Timezone) != "" {
+		system += "\n" + formatPromptDateLine(e.Timezone, time.Now())
+	}
+	messages := []llm.Message{{Role: "system", Content: system}}
+	// Trust dialogue_context TTL (already bounded to 120s / 3 turns / 2000 chars)
+	// so multi-turn follow-ups after a 20-30s voice reply never hit surprise amnesia.
+	attachHistory := len(snapshot.Messages) > 0
+	if attachHistory {
+		messages = append(messages, snapshot.Messages...)
+	}
 	messages = append(messages, llm.Message{Role: "user", Content: text})
 	messages = e.modelMessages(messages)
 	private := snapshot.PrivateHistory
+	llmCtx := ctx
+	smartWS := e.SmartWebSearch
+	if e.Tuning != nil {
+		smartWS = e.Tuning.SmartWebSearch.Load()
+	}
+	if smartWS {
+		webNeeded := needsWebSearch(text)
+		if !webNeeded && attachHistory && (dialogue.IsFollowup(text) || hasRussianAnaphora(text)) {
+			for i := len(snapshot.Messages) - 1; i >= 0; i-- {
+				if snapshot.Messages[i].Role == "user" {
+					webNeeded = needsWebSearch(snapshot.Messages[i].Content)
+					break
+				}
+			}
+		}
+		if !webNeeded {
+			llmCtx = llm.WithoutHostedTools(llmCtx)
+		}
+	}
 	var answer string
 	var err error
 	if contextual, ok := answerer.(interface {
 		CompleteDialogue(context.Context, []llm.Message, bool) (string, bool, error)
 	}); ok {
-		answer, private, err = contextual.CompleteDialogue(ctx, messages, private)
+		answer, private, err = contextual.CompleteDialogue(llmCtx, messages, private)
 	} else {
-		answer, err = answerer.Complete(ctx, messages, false)
+		answer, err = answerer.Complete(llmCtx, messages, false)
 	}
 	if !e.dialogue().Current(ctx, ticket) {
 		return r, context.Canceled
@@ -243,7 +370,13 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 		r.Answer = answer
 		return r, err
 	}
-	r.setModelAnswer(answer, e.TTSMarkup)
+	r.setModelAnswer(answer, useMarkup)
+	r.private = private
+	if isSpeculativeRun(ctx) {
+		// Defer committing until EndOfUtt confirms a speculative hit so aborted
+		// mid-sentence speculations can never pollute dialogue history.
+		return r, nil
+	}
 	if !e.dialogue().Commit(ctx, ticket, text, r.Answer, private) {
 		return Resolution{Route: r.Route}, context.Canceled
 	}

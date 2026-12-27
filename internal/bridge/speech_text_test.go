@@ -28,9 +28,9 @@ func TestSpeechText(t *testing.T) {
 		{"balanced URL parentheses", "Ответ (https://example.org/wiki/Foo_(bar)). Дальше.", "Ответ. Дальше."},
 		{"nested destination parentheses", "Смотри [статью](https://example.org/a(b(c))). Дальше.", "Смотри статью. Дальше."},
 		{"useful outer parentheses", "Ответ ([подробнее](https://example.org)).", "Ответ (подробнее)."},
-		{"URL only", "https://example.org/a", "Ссылка доступна в текстовом ответе."},
-		{"citation only", "([example.org](https://example.org)).", "Ссылка доступна в текстовом ответе."},
-		{"markup URL only", `<speaker voice="zahar"><speaker is_whisper="false">https://example.org`, `<speaker voice="zahar"><speaker is_whisper="false">Ссылка доступна в текстовом ответе.`},
+		{"URL only", "https://example.org/a", ""},
+		{"citation only", "([example.org](https://example.org)).", ""},
+		{"markup URL only", `<speaker voice="zahar"><speaker is_whisper="false">https://example.org`, `<speaker voice="zahar"><speaker is_whisper="false">`},
 		{"markup and links", `<speaker voice="zahar"  speed="1.2">Зам+ок sil <[500]> и транскрипция <[t r a n s k rr ii p c y j schwa]>. ([example.org](https://example.org))`, `<speaker voice="zahar"  speed="1.2">Зам+ок sil <[500]> и транскрипция <[t r a n s k rr ii p c y j schwa]>.`},
 		{"ordinary text unchanged", "  Зам+ок.\nНовый абзац C++ и 2+2.  ", "  Зам+ок.\nНовый абзац C++ и 2+2.  "},
 		{"empty unchanged", "", ""},
@@ -47,8 +47,8 @@ func TestSpeechText(t *testing.T) {
 
 func TestSpeechTextBoundedMalformedBrackets(t *testing.T) {
 	text := strings.Repeat("[", 100_000) + "https://example.org"
-	if got := speechText(text); got != "Ссылка доступна в текстовом ответе." {
-		t.Fatalf("malformed brackets leaked URL or produced empty speech: %q", got)
+	if got := speechText(text); got != "" {
+		t.Fatalf("malformed brackets leaked URL: %q", got)
 	}
 }
 
@@ -56,5 +56,24 @@ func TestSpeechTextDeepBracketsStillRemoveURLs(t *testing.T) {
 	text := "До " + strings.Repeat("(", 20_000) + "https://example.org" + strings.Repeat(")", 20_000) + " после."
 	if got := speechText(text); got != "До после." {
 		t.Fatalf("deep brackets lost text or leaked URL: %q", got)
+	}
+}
+
+func TestSpeechTextRussianSanitizer(t *testing.T) {
+	for _, tc := range []struct{ name, input, want string }{
+		{"bold and italic", "Это **важный** и *короткий* ответ.", "Это важный и короткий ответ."},
+		{"inline and fenced code", "Запусти `go test` или:\n```bash\necho hi\n```", "Запусти go test или: echo hi"},
+		{"headings quotes bullets", "### Итог\n> Цитата\n- Первый пункт\n• Второй пункт", "Итог Цитата Первый пункт Второй пункт"},
+		{"citations and domain parens", "Курс вырос [1]【2†src】 (rbc.ru).", "Курс вырос."},
+		{"emoji stripped", "Погода супер ☀️🔥👍!", "Погода супер!"},
+		{"math symbols", "2 × 3 ≈ 6, 5 ≠ 4, x ≤ 10, y ≥ 1, шаг 1 → шаг 2", "2 умножить на 3 примерно 6, 5 не равно 4, x не больше 10, y не меньше 1, шаг 1 — шаг 2"},
+		{"abbreviations expanded", "Яблоки, груши и т.д., т.е. фрукты и т.п. Скорость 60 км/ч или 10 м/с.", "Яблоки, груши и так далее, то есть фрукты и тому подобное. Скорость 60 километров в час или 10 метров в секунду."},
+		{"preserves speaker markup with markdown", `<speaker voice="zahar">**Привет** 🔥! sil <[500]>`, `<speaker voice="zahar">Привет! sil <[500]>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := speechText(tc.input); got != tc.want {
+				t.Fatalf("speechText(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
 	}
 }
