@@ -1,0 +1,17 @@
+name: Предложить улучшение
+description: Идея по ускорению, новым возможностям или поддержке моделей Станций
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу решает предложение
+      placeholder: "Например: хочется быстрее переключаться на..."
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемый вариант
+    validations:
+      required: true
