@@ -462,15 +462,20 @@ func (n *Native) abortOpenStream(p *nativeRequest) {
 	n.mu.Unlock()
 }
 
-// waitWhisperReady briefly waits for parallel acoustic whisper detection if active.
-func waitWhisperReady(p *nativeRequest) {
-	if p.whisperDone == nil {
+// waitWhisperReady waits for parallel acoustic whisper detection if active.
+// On real turns whisper finishes while the user speaks or while LLM thinks (0ms wait);
+// a 250ms ceiling prevents false misses under heavy CPU load or -race testing.
+func (n *Native) waitWhisperReady(p *nativeRequest) {
+	n.mu.Lock()
+	done := p.whisperDone
+	n.mu.Unlock()
+	if done == nil {
 		return
 	}
 	select {
-	case <-p.whisperDone:
+	case <-done:
 	case <-p.ctx.Done():
-	case <-time.After(25 * time.Millisecond):
+	case <-time.After(250 * time.Millisecond):
 	}
 }
 
@@ -571,7 +576,7 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 			}
 			close(ready)
 			n.keepaliveEarlyStream(p)
-			waitWhisperReady(p)
+			n.waitWhisperReady(p)
 			n.mu.Lock()
 			canceled := p.canceled || p.ctx.Err() != nil
 			whisper := p.inputWhisper

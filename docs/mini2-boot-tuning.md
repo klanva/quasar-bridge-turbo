@@ -78,6 +78,22 @@ fw_setenv bootdelay 0
 
 ---
 
+## Дополнительно для Мини 2: звук (Hi-Fi эквалайзер) и память (`+23 МБ` ОЗУ + ZRAM)
+
+### 10-полосный Hi-Fi эквалайзер (`F32LE`)
+В `/system/vendor/quasar/quasar.cfg` (ключ `VOLUME_EQUALIZER` в секции `mediad`) стандартную цепочку GStreamer можно заменить на 32-битный тракт с отсечкой инфразвука на `55 Гц` (убирает гул и хрип на высокой громкости), запасом по уровню `0.80`, 10-полосной АЧХ под компактный динамик Мини 2 и мягким компрессором:
+
+```text
+volume name=equalizer-preamp ! equalizer-nbands name=equalizer ! audioconvert ! audio/x-raw,format=F32LE ! audiocheblimit mode=high-pass cutoff=55 poles=4 ! volume volume=0.80 ! equalizer-10bands band0=-3.0 band1=1.6 band2=2.8 band3=-1.8 band4=-0.8 band5=0.5 band6=1.4 band7=1.8 band8=2.4 band9=2.0 ! audiodynamic mode=compressor characteristics=soft-knee threshold=0.80 ratio=0.50 ! audioconvert ! audio/x-raw,format=S16LE
+```
+
+### Зачистка системного балласта и `128 МБ` ZRAM
+- **Отключение `maind --telemetry` в `launch.json`:** освобождает **`+23 МБ` ОЗУ** (ощутимый запас при 238 МБ на плате) без влияния на голос, музыку и локальную диагностику.
+- **Сжатый своп в ОЗУ (`S02zram`):** `128 МБ` ZRAM на алгоритме `lzo` с `vm.swappiness=10` (под BusyBox используется `/sbin/swapon /dev/zram0` без флага `-p`).
+- **Чистка телеметрии в `quasar.cfg` (`62 КБ → 49 КБ`):** отключение 8-канального отладочного дампа `audiosender`, фоновых записей `teleme3d.persistentBatcher` в NAND, `fluent-bitd`, `monitord`, `traffic_monitor` и всех `Minidump`; добавление `"activation"` в `onlineSpotterValidationDisabledTypes`, увеличение `vinsRequestTimeout` до `60000` и включение градиентной подсветки кольца (`useGradientPattern: true`).
+
+---
+
 ## Полный откат
 
 Чтобы вернуть заводские системные файлы колонки за 10 секунд:

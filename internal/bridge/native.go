@@ -1460,6 +1460,19 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			existingDone := p.whisperDone
 			earlyReady := p.whisperEarlyDone
 			n.mu.Unlock()
+			if existingDone != nil {
+				select {
+				case <-existingDone:
+					n.mu.Lock()
+					earlyReady = p.whisperEarlyDone
+					n.mu.Unlock()
+				default:
+					// Early mic-capture whisper is already decoding in flight; reuse it
+					// rather than spawning a second concurrent Opus decode.
+					audioInput = nil
+					return
+				}
+			}
 			if existingDone != nil && (earlyReady || len(audioInput) <= earlyWhisperThresholdBytes) {
 				audioInput = nil
 				return
@@ -1878,7 +1891,7 @@ func hasActionDirectives(directives []*directive.TDirective) bool {
 	return false
 }
 func (n *Native) synthesize(p *nativeRequest, text string) error {
-	waitWhisperReady(p)
+	n.waitWhisperReady(p)
 	n.mu.Lock()
 	whisper := p.inputWhisper
 	n.mu.Unlock()

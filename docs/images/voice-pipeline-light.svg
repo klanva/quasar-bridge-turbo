@@ -45,7 +45,7 @@
 
   <!-- Header -->
   <rect x="16" y="14" width="4" height="24" rx="2" fill="#0F7F85"/>
-  <text x="30" y="31" class="font h1">Как голос летит без неловких пауз</text>
+  <text x="30" y="31" class="font h1">Последовательный сток против параллельного потока</text>
 
   <g transform="translate(582, 14)">
     <rect x="0" y="0" width="114" height="24" rx="12" fill="#FDF2F2" stroke="#E4B3B7" stroke-width="1"/>
@@ -55,26 +55,26 @@
   <g transform="translate(706, 14)">
     <rect x="0" y="0" width="198" height="24" rx="12" fill="#E6F5F5" stroke="#85C7C6" stroke-width="1"/>
     <circle cx="14" cy="12" r="4" fill="#0F858A"/>
-    <text x="25" y="16" class="font legend-turbo">Quasar Bridge Turbo 0.9.0</text>
+    <text x="25" y="16" class="font legend-turbo">Quasar Bridge Turbo 0.8.2</text>
   </g>
 
   <!-- Track 1: Stock -->
   <rect x="16" y="54" width="888" height="114" rx="14" fill="#F6F8FA" stroke="#D2DCE2" stroke-width="1.2"/>
   <rect x="32" y="68" width="54" height="20" rx="6" fill="#FCE8EA" stroke="#E2A4AA" stroke-width="1"/>
   <text x="59" y="82" text-anchor="middle" class="font badge-txt badge-stock">СТОК</text>
-  <text x="98" y="83" class="font track-title track-stock">Ждёт каждый шаг строго по очереди — ты стоишь перед молчащей колонкой</text>
+  <text x="98" y="83" class="font track-title track-stock">Каждый шаг ждёт завершения предыдущего до самого конца ответа</text>
 
   <!-- Stock Nodes -->
   <g transform="translate(32, 100)">
     <rect x="0" y="0" width="136" height="48" rx="10" fill="#FFFFFF" stroke="#C7D3DB" stroke-width="1"/>
-    <text x="68" y="21" text-anchor="middle" class="font node-txt">Ты договорил</text>
+    <text x="68" y="21" text-anchor="middle" class="font node-txt">Конец фразы</text>
     <text x="68" y="37" text-anchor="middle" class="font node-sub">ждёт конец паузы</text>
 
     <path d="M 142 24 L 158 24 M 153 19 L 159 24 L 153 29" fill="none" stroke="#8A9BA6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
 
     <rect x="164" y="0" width="286" height="48" rx="10" fill="url(#deadAirLight)" stroke="#D97880" stroke-width="1.2" stroke-dasharray="5 3"/>
-    <text x="307" y="21" text-anchor="middle" class="font dead-txt">Глухая тишина: модель + поиск</text>
-    <text x="307" y="37" text-anchor="middle" class="font dead-sub">2–4 с ожидания без единого звука</text>
+    <text x="307" y="21" text-anchor="middle" class="font dead-txt">Тишина: модель + веб-поиск</text>
+    <text x="307" y="37" text-anchor="middle" class="font dead-sub">ожидание без звукового отклика</text>
 
     <path d="M 456 24 L 472 24 M 467 19 L 473 24 L 467 29" fill="none" stroke="#8A9BA6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
 
@@ -115,7 +115,7 @@
     <path d="M 320 26 L 336 26 M 331 21 L 337 26 L 331 31" fill="none" stroke="#0F858A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 
     <rect x="342" y="0" width="182" height="52" rx="10" fill="url(#cuePillLight)" stroke="#138A8F" stroke-width="1.5"/>
-    <text x="433" y="22" text-anchor="middle" class="font cue-txt">Отклик за &lt;5 мс</text>
+    <text x="433" y="22" text-anchor="middle" class="font cue-txt">Отклик из ОЗУ</text>
     <text x="433" y="39" text-anchor="middle" class="font cue-sub">«Секунду.» при поиске</text>
 
     <path d="M 530 26 L 546 26 M 541 21 L 547 26 L 541 31" fill="none" stroke="#0F858A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>

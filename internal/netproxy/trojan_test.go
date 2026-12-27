@@ -60,7 +60,7 @@ func TestStartPrewarmerSingleWarmupAndHealth(t *testing.T) {
 
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		if hits.Load() > 0 {
+		if hits.Load() > 0 && GlobalTunnelHealth().OK {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
