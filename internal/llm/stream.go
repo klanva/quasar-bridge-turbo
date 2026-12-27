@@ -46,6 +46,12 @@ func textDoneFromContext(ctx context.Context) func() {
 	return fn
 }
 
+// TextDeltaForTest exposes the registered text-delta callback for cross-package tests.
+func TextDeltaForTest(ctx context.Context) func(string) { return textDeltaFromContext(ctx) }
+
+// TextDoneForTest exposes the registered text-done callback for cross-package tests.
+func TextDoneForTest(ctx context.Context) func() { return textDoneFromContext(ctx) }
+
 // readResponseStream releases output only after the terminal response. Some
 // providers omit its output array, so retain completed items, never deltas.
 func readResponseStream(body io.Reader) ([]byte, error) {

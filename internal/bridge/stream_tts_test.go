@@ -70,8 +70,130 @@ func TestSentenceSplitterFirstTokenImmediateAndWordFallback(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected 1 early word-boundary chunk, got %q", got)
 	}
-	if got[0] != "Чтобы ускорить загрузку колонки" {
+	if got[0] != "Чтобы ускорить загрузку" {
 		t.Fatalf("unexpected word-boundary chunk: %q", got[0])
+	}
+}
+
+func TestSpeculativeIdleTimerAndPreTTSZeroWaitDelivery(t *testing.T) {
+	up := make(chan wire.Frame, 32)
+	down := make(chan wire.Frame, 64)
+	var llmCalls atomic.Int32
+	engine := &Engine{LLM: completionFunc(func(ctx context.Context, _ []llm.Message, _ bool) (string, error) {
+		llmCalls.Add(1)
+		if onDelta := llm.TextDeltaForTest(ctx); onDelta != nil {
+			onDelta("Луна — спутник Земли.")
+		}
+		if onDone := llm.TextDoneForTest(ctx); onDone != nil {
+			onDone()
+		}
+		return "Луна — спутник Земли.", nil
+	})}
+	cfg := DefaultRoutingConfig()
+	cfg.Rules = nil
+	cfg.DefaultRoute = "llm"
+	if err := engine.SetRouting(cfg); err != nil {
+		t.Fatal(err)
+	}
+	n := NewNative(t.Context(), func(_ context.Context, _ websocket.MessageType, data []byte) error {
+		up <- wire.Decode(data, wire.ClientToServer)
+		return nil
+	}, func(_ context.Context, _ websocket.MessageType, data []byte) error {
+		down <- decodeServerFrame(websocket.MessageBinary, data)
+		return nil
+	}, engine)
+	defer n.Close()
+	n.StreamingTTS = true
+	n.SpeculativeASR = true
+	n.SpeculativeIdleDelay = 15 * time.Millisecond
+
+	// Send VoiceInput.
+	voiceIn := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "spec-pre-req"},
+		Event: &client.TClientMessage_TEvent_VoiceInput{VoiceInput: &request.TAliceRequestProto{
+			Header:  &request.TAliceRequestProto_THeader{RequestId: new("app-spec-pre")},
+			Request: &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Type: new(common.EEventType_voice_input)}},
+		}},
+	}}}
+	voiceBytes, err := (wire.Frame{Client: voiceIn, Prefix: []byte("AAPI")}).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Client(t.Context(), websocket.MessageBinary, voiceBytes); err != nil {
+		t.Fatal(err)
+	}
+	<-up // consume gated VoiceInput
+
+	// Send ONE non-final AsrResult (no AggregatedRecognition) -> 15ms idle timer must trigger LLM + Pre-TTS!
+	partial := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "asr-1", RefMessageId: "spec-pre-req"},
+		Event: &server.TServerMessage_TEvent_AsrResult{AsrResult: &asr.TAsrResult{
+			ResponseCode: new(recognition.EAsrResponseCode_OK),
+			EndOfUtt:     new(false),
+			Recognition:  []*recognition.TAsrRecognition{{Normalized: new("расскажи про луну")}},
+		}},
+	}}}
+	if err := n.Server(t.Context(), websocket.MessageBinary, aa(partial)); err != nil {
+		t.Fatal(err)
+	}
+	<-down // partial AsrResult forwarded
+
+	// Wait for speculative pre-TTS TtsGenerate BEFORE EndOfUtt!
+	var preTTSID string
+	select {
+	case f := <-up:
+		if f.Kind() != "TtsGenerate" || f.Client.GetEvent().GetTtsGenerate().GetText() != "Луна — спутник Земли." {
+			t.Fatalf("expected pre-TTS TtsGenerate, got %s %q", f.Kind(), f.Client.GetEvent().GetTtsGenerate().GetText())
+		}
+		preTTSID = f.Client.GetEvent().GetHeader().GetMessageId()
+	case <-time.After(2 * time.Second):
+		t.Fatal("speculative pre-TTS was not launched before EndOfUtt")
+	}
+
+	// Feed complete Yandex TTS response BEFORE EndOfUtt -> must buffer silently (0 downstream frames)!
+	feedSpeech(t, n, preTTSID, 91, false)
+	if len(down) != 0 {
+		t.Fatalf("speculative pre-TTS leaked %d frames downstream before EndOfUtt", len(down))
+	}
+
+	// Now send EndOfUtt matching the speculation!
+	finalASR := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "asr-2", RefMessageId: "spec-pre-req"},
+		Event: &server.TServerMessage_TEvent_AsrResult{AsrResult: &asr.TAsrResult{
+			ResponseCode: new(recognition.EAsrResponseCode_OK),
+			EndOfUtt:     new(true),
+			Recognition:  []*recognition.TAsrRecognition{{Normalized: new("Расскажи про Луну")}},
+		}},
+	}}}
+	if err := n.Server(t.Context(), websocket.MessageBinary, aa(finalASR)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Speaker must receive TtsSpeak + buffered audio + StreamControl(Close) with ZERO second TtsGenerate!
+	var sawSpeak, sawAudio, sawClose bool
+	deadline := time.After(2 * time.Second)
+	for !(sawSpeak && sawAudio && sawClose) {
+		select {
+		case f := <-down:
+			if f.Server == nil && len(f.Raw) > 4 && binary.BigEndian.Uint32(f.Raw[:4]) == 91 {
+				sawAudio = true
+			} else if f.Server != nil && f.Server.GetEvent().GetTtsSpeak() != nil {
+				sawSpeak = true
+			} else if f.Server != nil && f.Server.GetStreamControl().GetClose() != nil {
+				sawClose = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for promoted pre-TTS: speak=%v audio=%v close=%v", sawSpeak, sawAudio, sawClose)
+		}
+	}
+	if llmCalls.Load() != 1 {
+		t.Fatalf("expected 1 LLM call (spec hit), got %d", llmCalls.Load())
+	}
+	for len(up) > 0 {
+		f := <-up
+		if f.Kind() == "TtsGenerate" {
+			t.Fatalf("duplicate TtsGenerate sent after pre-TTS promotion: %q", f.Client.GetEvent().GetTtsGenerate().GetText())
+		}
 	}
 }
 

@@ -413,7 +413,7 @@ func main() {
 			n.Metrics = metrics
 			if prewarmURL != "" {
 				n.OnVoiceWake = func() {
-					netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 45*time.Second)
+					netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 15*time.Second)
 				}
 			}
 			if cfg.LocalProgress.Enabled {

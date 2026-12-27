@@ -123,7 +123,7 @@ func NewHTTPClient(cfg Config) *http.Client {
 	updateTunnelConfig(cfg)
 	dialer := &net.Dialer{
 		Timeout:       6 * time.Second,
-		KeepAlive:     20 * time.Second,
+		KeepAlive:     15 * time.Second,
 		FallbackDelay: -1, // Disable Happy Eyeballs IPv6 delay on IPv4-only speakers.
 	}
 	innerCache := tls.NewLRUClientSessionCache(32)
@@ -149,8 +149,8 @@ func NewHTTPClient(cfg Config) *http.Client {
 	if h2t, err := http2.ConfigureTransports(transport); err == nil {
 		// Native HTTP/2 PING frames keep the Trojan-TLS tunnel warm and detect
 		// silent NAT drops without sending periodic unauthenticated HTTP probes.
-		h2t.ReadIdleTimeout = 20 * time.Second
-		h2t.PingTimeout = 5 * time.Second
+		h2t.ReadIdleTimeout = 15 * time.Second
+		h2t.PingTimeout = 4 * time.Second
 	}
 	return &http.Client{Transport: activityRoundTripper{base: transport}}
 }

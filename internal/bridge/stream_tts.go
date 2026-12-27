@@ -24,9 +24,9 @@ import (
 
 const (
 	firstSentenceMinRunes  = 4
-	nextSentenceMinRunes   = 20
-	firstClauseMinRunes    = 12
-	firstWordFallbackRunes = 26
+	nextSentenceMinRunes   = 18
+	firstClauseMinRunes    = 11
+	firstWordFallbackRunes = 20
 	earlyKeepaliveInterval = 4 * time.Second
 )
 

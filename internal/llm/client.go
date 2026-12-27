@@ -298,11 +298,8 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 			break
 		}
 		if attempt == 0 && ctx.Err() == nil && isTransientTransportErr(err) {
-			select {
-			case <-time.After(120 * time.Millisecond):
-				continue
-			case <-ctx.Done():
-			}
+			// Stale keep-alive / idle H2 edge close: re-dial immediately with 0ms backoff.
+			continue
 		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("LLM transport: %w", ctx.Err())
