@@ -2,11 +2,11 @@ package main
 
 import (
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"net"
 	"os"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -55,7 +55,10 @@ func queryNTP(addr string, timeout time.Duration) (time.Time, error) {
 }
 
 func main() {
-	servers := os.Args[1:]
+	checkOnly := flag.Bool("check", false, "query NTP servers and print offset without modifying system clock")
+	flag.Parse()
+
+	servers := flag.Args()
 	if len(servers) == 0 {
 		servers = []string{
 			"92.255.126.144:123",
@@ -94,8 +97,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	tv := syscall.NsecToTimeval(r.t.UnixNano())
-	if err := syscall.Settimeofday(&tv); err != nil {
+	if *checkOnly {
+		offset := time.Until(r.t)
+		fmt.Printf("ntp %s -> %s (offset %s)\n", r.addr, r.t.UTC().Format(time.RFC3339Nano), offset.Round(time.Microsecond))
+		return
+	}
+
+	if err := setSystemClock(r.t); err != nil {
 		fmt.Fprintf(os.Stderr, "settimeofday failed: %v\n", err)
 		os.Exit(2)
 	}

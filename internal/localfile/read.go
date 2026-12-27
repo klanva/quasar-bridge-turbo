@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"syscall"
 )
 
 // Symlinks controls whether a configured path may end in a symlink.
@@ -18,11 +17,7 @@ const (
 
 // Open verifies the open descriptor, without blocking on a FIFO.
 func Open(path string, links Symlinks) (*os.File, os.FileInfo, error) {
-	flags := os.O_RDONLY | syscall.O_NONBLOCK
-	if links == NoFollow {
-		flags |= syscall.O_NOFOLLOW
-	}
-	f, err := os.OpenFile(path, flags, 0)
+	f, err := openLocalFile(path, links)
 	if err != nil {
 		return nil, nil, err
 	}
