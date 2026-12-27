@@ -15,14 +15,28 @@ import (
 	"github.com/skrashevich/quasarc/protocol"
 )
 
+const testMini2QuasarCfgFixture = `{"aliced":{"port":9875,"experiments":{"alice":true}},"iohub_clients":{"port":9910},"stereo_pair":{"port":9921,"role":"none"},"mediad":{"port":9877},"platformd":{"port":9876},"common":{"device_type":"yandexmini_2"}}`
+
 func loadLiveQuasarCfgBytes(tb testing.TB) []byte {
 	tb.Helper()
 	path := filepath.Join("..", "..", "dist", "quasar.cfg.live")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		tb.Fatalf("read %s: %v", path, err)
+	if data, err := os.ReadFile(path); err == nil {
+		return data
 	}
-	return data
+	return []byte(testMini2QuasarCfgFixture)
+}
+
+func writeFixtureQuasarCfg(tb testing.TB) string {
+	tb.Helper()
+	path := filepath.Join("..", "..", "dist", "quasar.cfg.live")
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	out := filepath.Join(tb.TempDir(), "quasar.cfg")
+	if err := os.WriteFile(out, []byte(testMini2QuasarCfgFixture), 0o600); err != nil {
+		tb.Fatalf("write fixture quasar.cfg: %v", err)
+	}
+	return out
 }
 
 func writePatchedQuasarCfg(tb testing.TB, replacements map[string]int) string {
@@ -156,7 +170,7 @@ func startMockAliceServer(tb testing.TB) (addr string, port int, stop func()) {
 }
 
 func BenchmarkResolveServiceAddr(b *testing.B) {
-	cfgPath := filepath.Join("..", "..", "dist", "quasar.cfg.live")
+	cfgPath := writeFixtureQuasarCfg(b)
 	b.Setenv("QUASAR_CFG", cfgPath)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -168,7 +182,7 @@ func BenchmarkResolveServiceAddr(b *testing.B) {
 }
 
 func BenchmarkColdParseQuasarCfg(b *testing.B) {
-	cfgPath := filepath.Join("..", "..", "dist", "quasar.cfg.live")
+	cfgPath := writeFixtureQuasarCfg(b)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {

@@ -251,3 +251,26 @@ func TestEnginePerRequestTTSMarkupAndFastPath(t *testing.T) {
 		t.Fatalf("per-request markup failed: res=%+v err=%v", res, err)
 	}
 }
+
+func TestTryFastPathUnitConversionAndMillimeters(t *testing.T) {
+	if got := normalizeUnit("миллиметр"); got != "mm" {
+		t.Fatalf("normalizeUnit(миллиметр) = %q, want mm", got)
+	}
+	if got := normalizeUnit("миллиметрах"); got != "mm" {
+		t.Fatalf("normalizeUnit(миллиметрах) = %q, want mm", got)
+	}
+	if got := normalizeUnit("миль"); got != "mi" {
+		t.Fatalf("normalizeUnit(миль) = %q, want mi", got)
+	}
+	for _, tc := range []struct{ q, want string }{
+		{"25 миллиметров в сантиметры", "Это примерно 2,5 сантиметра."},
+		{"10 сантиметров в миллиметры", "Это 100 миллиметров."},
+		{"5 миль в километры", "Это примерно 8,05 километра."},
+		{"1 дюйм в миллиметры", "Это примерно 25,4 миллиметра."},
+	} {
+		got, ok := tryFastPathAt(tc.q, "Europe/Moscow", time.Now(), nil)
+		if !ok || got != tc.want {
+			t.Errorf("%q => (%q, %v), want %q", tc.q, got, ok, tc.want)
+		}
+	}
+}

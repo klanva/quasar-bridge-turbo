@@ -138,7 +138,7 @@ func TestWireParityWithQuasarcProtocol(t *testing.T) {
 }
 
 func TestParseQuasarPortsLiveConfig(t *testing.T) {
-	cfgPath := filepath.Join("..", "..", "dist", "quasar.cfg.live")
+	cfgPath := writeFixtureQuasarCfg(t)
 	ports, err := loadQuasarPortsFromFile(cfgPath)
 	if err != nil {
 		t.Fatalf("loadQuasarPortsFromFile(%s): %v", cfgPath, err)

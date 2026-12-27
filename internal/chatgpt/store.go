@@ -25,7 +25,6 @@ const (
 	planScope          = "chatgpt.tokens.use.direct"
 	dynamicClient      = "dynamic_agent_client"
 	maxCredentialBytes = 1 << 20
-	tokenStatTTL       = 2 * time.Second
 )
 
 // Store keeps one account registration. Select another file to use a different
@@ -46,7 +45,6 @@ type tokenCacheEntry struct {
 	cachedModTime time.Time
 	cachedSize    int64
 	cachedValid   bool
-	lastVerified  time.Time
 	bgRefreshing  bool
 }
 
@@ -171,7 +169,6 @@ func (s *Store) invalidateCache() {
 	storeCacheMu.Lock()
 	if e := storeCaches[path]; e != nil {
 		e.cachedValid = false
-		e.lastVerified = time.Time{}
 	}
 	storeCacheMu.Unlock()
 }
@@ -184,14 +181,12 @@ func (s *Store) updateCache(path string, c credentials) {
 	if !ok {
 		return
 	}
-	now := time.Now()
 	storeCacheMu.Lock()
 	e := tokenCacheFor(path)
 	e.cached = c
 	e.cachedModTime = modTime
 	e.cachedSize = size
 	e.cachedValid = true
-	e.lastVerified = now
 	storeCacheMu.Unlock()
 }
 
@@ -206,24 +201,15 @@ func (s *Store) tryCachedToken(account *Status) (token string, ok bool, triggerR
 		storeCacheMu.RUnlock()
 		return "", false, false
 	}
-	verifiedFresh := time.Since(e.lastVerified) < tokenStatTTL
 	cachedModTime := e.cachedModTime
 	cachedSize := e.cachedSize
 	c := e.cached
 	bgRefreshing := e.bgRefreshing
 	storeCacheMu.RUnlock()
 
-	if !verifiedFresh {
-		modTime, size, statOK := statPrivate(path)
-		if !statOK || !cachedModTime.Equal(modTime) || cachedSize != size {
-			return "", false, false
-		}
-		now := time.Now()
-		storeCacheMu.Lock()
-		if cur := storeCaches[path]; cur != nil && cur.cachedValid && cur.cachedModTime.Equal(modTime) && cur.cachedSize == size {
-			cur.lastVerified = now
-		}
-		storeCacheMu.Unlock()
+	modTime, size, statOK := statPrivate(path)
+	if !statOK || !cachedModTime.Equal(modTime) || cachedSize != size {
+		return "", false, false
 	}
 	if !c.signedIn() {
 		return "", false, false

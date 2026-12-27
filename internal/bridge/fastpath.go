@@ -15,8 +15,11 @@ import (
 )
 
 var (
-	rePerRequestTTSMarkup = regexp.MustCompile("(?i)" + ttsMarkupRequestPattern)
-	reNativeWhisperOnly   = regexp.MustCompile("(?i)" + ttsNativeWhisperPattern)
+	ttsMarkupReqRegexOnce sync.Once
+	fastPathRegexOnce     sync.Once
+
+	rePerRequestTTSMarkup *regexp.Regexp
+	reNativeWhisperOnly   *regexp.Regexp
 	ttsMarkupExclusions   = []string{
 		"не голосом", "не шепотом", "не шёпотом", "не с эффектом", "не через мегафон",
 		"скажи как ", "скажи, как ", "скажите как ", "скажите, как ",
@@ -24,22 +27,22 @@ var (
 		"сказать как ", "сказать, как ", "рассказать как ", "рассказать, как ",
 	}
 
-	reFastTimeQuery = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:(?:скажи|подскажи|назови)[,\s]+(?:(?:точное|текущее|сейчас)\s+)?время|(?:(?:скажи|подскажи|назови)[,\s]+)?(?:который\s+(?:сейчас\s+)?час|сколько\s+(?:сейчас\s+)?врем(?:ени|я)|какое\s+(?:сейчас\s+)?время|текущее\s+время|время\s+сейчас))(?:\s+(?:в\s+(?:москве|санкт[-\s]петербурге|питере|спб)|по\s+москве|сейчас))?[,\s!?.\p{P}]*$`)
-	reFastDateQuery = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:скажи|подскажи|назови)?[,\s]*(?:какое\s+(?:сегодня\s+)?число|какая\s+(?:сегодня\s+)?дата|какой\s+(?:сегодня\s+)?день(?:\s+недели)?)[,\s!?.\p{P}]*$`)
-	reFastYearQuery = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:скажи|подскажи|назови)?[,\s]*(?:какой\s+(?:сейчас\s+|нынешний\s+|текущий\s+)?год|сколько\s+дней\s+(?:осталось\s+)?до\s+нового\s+года)[,\s!?.\p{P}]*$`)
-	reFastGreeting  = regexp.MustCompile(`(?i)^(?:алиса[,\s!?.\p{P}]+)?(привет|приветик|здравствуй|здравствуйте|доброе\s+утро|добрый\s+день|добрый\s+вечер|хай|йоу|здорово|ты\s+тут|ты\s+здесь|ты\s+слышишь|проверка\s+связи|тест\s+связи|как\s+дела|как\s+ты)[,\s!?.\p{P}]*$`)
-	reFastGoodbye   = regexp.MustCompile(`(?i)^(?:алиса[,\s!?.\p{P}]+)?(спокойной\s+ночи|доброй\s+ночи|сладких\s+снов|пока|до\s+свидания|до\s+встречи)[,\s!?.\p{P}]*$`)
-	reFastThanks    = regexp.MustCompile(`(?i)^(?:алиса[,\s!?.\p{P}]+)?(?:большое\s+спасибо|спасибо\s+большое|спасибо|благодарю|молодец|красава|отлично|супер|круто)[,\s!?.\p{P}]*$`)
-	reFastStatus    = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:статус\s+(?:бриджа|моста|quasar[\s-]*bridge|квазар[\s-]*(?:бриджа|моста))|какая\s+(?:сейчас\s+)?модель(?:\s+(?:сейчас|используется|стоит|активна))?|сколько\s+работает\s+(?:бридж|мост)|время\s+работы\s+(?:бриджа|моста))[,\s!?.\p{P}]*$`)
-	reFastCoin      = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:подбрось|брось|кинь)\s+монетк(?:у|ой)|^(?:алиса[,\s]+)?ор[её]л\s+или\s+решка[,\s!?.\p{P}]*$`)
-	reFastDice      = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:брось|кинь|подбрось)\s+(?:игральный\s+)?кубик[,\s!?.\p{P}]*$`)
-	reFastRandRange = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:назови|выбери|скажи|загадай)?[,\s]*(?:случайное\s+)?число\s+от\s+(-?\d+)\s+до\s+(-?\d+)[,\s!?.\p{P}]*$`)
-	reFastUnitConv  = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:переведи|конвертируй|сколько\s+будет)?[,\s]*(-?\d+(?:[.,]\d+)?)\s*(°?\s*[fc]|градус\p{L}*\s+(?:фаренгейт\p{L}*|цельси\p{L}*)|фаренгейт\p{L}*|цельси\p{L}*|мил(?:я|и|ь)|км|километр\p{L}*|фут(?:а|ы|ов)?|дюйм(?:а|ы|ов)?|см|сантиметр\p{L}*|фунт(?:а|ы|ов)?|унци(?:я|и|й)|кг|килограмм\p{L}*)\s+(?:в|это\s+сколько\s+в)\s+(°?\s*[fc]|градус\p{L}*\s+(?:фаренгейт\p{L}*|цельси\p{L}*)|фаренгейт\p{L}*|цельси\p{L}*|мил(?:я|и|ь|ях)|км|километр\p{L}*|фут(?:а|ы|ов|ах)?|дюйм(?:а|ы|ов|ах)?|см|сантиметр\p{L}*|метр(?:а|ы|ов|ах)?|м|фунт(?:а|ы|ов|ах)?|кг|килограмм\p{L}*|грамм(?:а|ы|ов|ах)?|г)[,\s!?.\p{P}]*$`)
+	reFastTimeQuery *regexp.Regexp
+	reFastDateQuery *regexp.Regexp
+	reFastYearQuery *regexp.Regexp
+	reFastGreeting  *regexp.Regexp
+	reFastGoodbye   *regexp.Regexp
+	reFastThanks    *regexp.Regexp
+	reFastStatus    *regexp.Regexp
+	reFastCoin      *regexp.Regexp
+	reFastDice      *regexp.Regexp
+	reFastRandRange *regexp.Regexp
+	reFastUnitConv  *regexp.Regexp
 
-	reFastMathPrefix = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:сколько\s+будет|посчитай(?:те)?|вычисли(?:те)?|чему\s+рав(?:ен|но|на)|найди)\s+`)
-	reFastSqrt       = regexp.MustCompile(`(?i)^(?:квадратный\s+)?корень\s+(?:из\s+)?(-?\d+(?:[.,]\d+)?)$`)
-	reFastPercent    = regexp.MustCompile(`(?i)^(-?\d+(?:[.,]\d+)?)\s*(?:%|процент(?:а|ов)?)\s+от\s+(-?\d+(?:[.,]\d+)?)$`)
-	reFastBinary     = regexp.MustCompile(`(?i)^(-?\d+(?:[.,]\d+)?)\s*(\+|-|−|\*|×|х|x|/|÷|плюс|минус|умножить\s+на|умнож(?:ь|ить)\s+на|на|разделить\s+на|поделить\s+на|делить\s+на)\s+(-?\d+(?:[.,]\d+)?)$`)
+	reFastMathPrefix *regexp.Regexp
+	reFastSqrt       *regexp.Regexp
+	reFastPercent    *regexp.Regexp
+	reFastBinary     *regexp.Regexp
 
 	ttsMarkupKeywords = []string{
 		"голос", "шёпот", "шепот", "эффект", "мегафон", "мяукань", "звук",
@@ -140,6 +143,48 @@ func pickFastReply(category string, variants []string) string {
 	return variants[idx]
 }
 
+func initTTSMarkupReqRegexes() {
+	ttsMarkupReqRegexOnce.Do(func() {
+		rePerRequestTTSMarkup = regexp.MustCompile("(?i)" + ttsMarkupRequestPattern)
+		reNativeWhisperOnly = regexp.MustCompile("(?i)" + ttsNativeWhisperPattern)
+	})
+}
+
+func initFastPathRegexes() {
+	fastPathRegexOnce.Do(func() {
+		reFastTimeQuery = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:(?:скажи|подскажи|назови)[,\s]+(?:(?:точное|текущее|сейчас)\s+)?время|(?:(?:скажи|подскажи|назови)[,\s]+)?(?:который\s+(?:сейчас\s+)?час|сколько\s+(?:сейчас\s+)?врем(?:ени|я)|какое\s+(?:сейчас\s+)?время|текущее\s+время|время\s+сейчас))(?:\s+(?:в\s+(?:москве|санкт[-\s]петербурге|питере|спб)|по\s+москве|сейчас))?[,\s!?.\p{P}]*$`)
+		reFastDateQuery = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:скажи|подскажи|назови)?[,\s]*(?:какое\s+(?:сегодня\s+)?число|какая\s+(?:сегодня\s+)?дата|какой\s+(?:сегодня\s+)?день(?:\s+недели)?)[,\s!?.\p{P}]*$`)
+		reFastYearQuery = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:скажи|подскажи|назови)?[,\s]*(?:какой\s+(?:сейчас\s+|нынешний\s+|текущий\s+)?год|сколько\s+дней\s+(?:осталось\s+)?до\s+нового\s+года)[,\s!?.\p{P}]*$`)
+		reFastGreeting = regexp.MustCompile(`(?i)^(?:алиса[,\s!?.\p{P}]+)?(привет|приветик|здравствуй|здравствуйте|доброе\s+утро|добрый\s+день|добрый\s+вечер|хай|йоу|здорово|ты\s+тут|ты\s+здесь|ты\s+слышишь|проверка\s+связи|тест\s+связи|как\s+дела|как\s+ты)[,\s!?.\p{P}]*$`)
+		reFastGoodbye = regexp.MustCompile(`(?i)^(?:алиса[,\s!?.\p{P}]+)?(спокойной\s+ночи|доброй\s+ночи|сладких\s+снов|пока|до\s+свидания|до\s+встречи)[,\s!?.\p{P}]*$`)
+		reFastThanks = regexp.MustCompile(`(?i)^(?:алиса[,\s!?.\p{P}]+)?(?:большое\s+спасибо|спасибо\s+большое|спасибо|благодарю|молодец|красава|отлично|супер|круто)[,\s!?.\p{P}]*$`)
+		reFastStatus = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:статус\s+(?:бриджа|моста|quasar[\s-]*bridge|квазар[\s-]*(?:бриджа|моста))|какая\s+(?:сейчас\s+)?модель(?:\s+(?:сейчас|используется|стоит|активна))?|сколько\s+работает\s+(?:бридж|мост)|время\s+работы\s+(?:бриджа|моста))[,\s!?.\p{P}]*$`)
+		reFastCoin = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:подбрось|брось|кинь)\s+монетк(?:у|ой)|^(?:алиса[,\s]+)?ор[её]л\s+или\s+решка[,\s!?.\p{P}]*$`)
+		reFastDice = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:брось|кинь|подбрось)\s+(?:игральный\s+)?кубик[,\s!?.\p{P}]*$`)
+		reFastRandRange = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:назови|выбери|скажи|загадай)?[,\s]*(?:случайное\s+)?число\s+от\s+(-?\d+)\s+до\s+(-?\d+)[,\s!?.\p{P}]*$`)
+		reFastUnitConv = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:переведи|конвертируй|сколько\s+будет)?[,\s]*(-?\d+(?:[.,]\d+)?)\s*(°?\s*[fc]|градус\p{L}*\s+(?:фаренгейт\p{L}*|цельси\p{L}*)|фаренгейт\p{L}*|цельси\p{L}*|мил(?:я|и|ь)|км|километр\p{L}*|фут(?:а|ы|ов)?|дюйм(?:а|ы|ов)?|мм|миллиметр\p{L}*|см|сантиметр\p{L}*|метр(?:а|ы|ов)?|м|фунт(?:а|ы|ов)?|унци(?:я|и|й)|кг|килограмм\p{L}*|грамм(?:а|ы|ов)?|г)\s+(?:в|это\s+сколько\s+в)\s+(°?\s*[fc]|градус\p{L}*\s+(?:фаренгейт\p{L}*|цельси\p{L}*)|фаренгейт\p{L}*|цельси\p{L}*|мил(?:я|и|ь|ях)|км|километр\p{L}*|фут(?:а|ы|ов|ах)?|дюйм(?:а|ы|ов|ах)?|мм|миллиметр\p{L}*|см|сантиметр\p{L}*|метр(?:а|ы|ов|ах)?|м|фунт(?:а|ы|ов|ах)?|унци(?:я|и|й|ях)|кг|килограмм\p{L}*|грамм(?:а|ы|ов|ах)?|г)[,\s!?.\p{P}]*$`)
+		reFastMathPrefix = regexp.MustCompile(`(?i)^(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:сколько\s+будет|посчитай(?:те)?|вычисли(?:те)?|чему\s+рав(?:ен|но|на)|найди)\s+`)
+		reFastSqrt = regexp.MustCompile(`(?i)^(?:квадратный\s+)?корень\s+(?:из\s+)?(-?\d+(?:[.,]\d+)?)$`)
+		reFastPercent = regexp.MustCompile(`(?i)^(-?\d+(?:[.,]\d+)?)\s*(?:%|процент(?:а|ов)?)\s+от\s+(-?\d+(?:[.,]\d+)?)$`)
+		reFastBinary = regexp.MustCompile(`(?i)^(-?\d+(?:[.,]\d+)?)\s*(\+|-|−|\*|×|х|x|/|÷|плюс|минус|умножить\s+на|умнож(?:ь|ить)\s+на|на|разделить\s+на|поделить\s+на|делить\s+на)\s+(-?\d+(?:[.,]\d+)?)$`)
+	})
+}
+
+// WarmHotPath compiles hot-path regexes concurrently in background goroutines
+// after the listener binds so cold start stays near-instant while the first
+// voice turn never pays regex compilation latency.
+func WarmHotPath() {
+	go initFastPathRegexes()
+	go initSpeechMarkdownRegexes()
+	go initSpeechAbbrevRegexes()
+	go initSpeechTechRegex()
+	go initSpeechUnitRegexes()
+	go func() {
+		initSpeechLinkRegexes()
+		_ = getTTSMarkup()
+	}()
+}
+
 // ShouldUsePerRequestTTSMarkup reports whether text explicitly requests a voice,
 // sound effect, or specific whisper delivery without being a plain Alice whisper
 // command or a how-to/negated question.
@@ -151,6 +196,7 @@ func ShouldUsePerRequestTTSMarkup(text string) bool {
 	if !containsOne(lower, ttsMarkupKeywords) {
 		return false
 	}
+	initTTSMarkupReqRegexes()
 	if reNativeWhisperOnly.MatchString(text) {
 		return false
 	}
@@ -184,6 +230,7 @@ func tryFastPathAt(text string, timezone string, now time.Time, statusFn func() 
 	}
 	lower := strings.ToLower(trimmed)
 	if containsOne(lower, fastGreetingHints) {
+		initFastPathRegexes()
 		if m := reFastGreeting.FindStringSubmatch(trimmed); m != nil {
 			phrase := strings.Join(strings.Fields(strings.ToLower(m[1])), " ")
 			switch phrase {
@@ -204,13 +251,17 @@ func tryFastPathAt(text string, timezone string, now time.Time, statusFn func() 
 			}
 		}
 	}
-	if containsOne(lower, fastThanksHints) && reFastThanks.MatchString(trimmed) {
-		if strings.Contains(lower, "спасибо") || strings.Contains(lower, "благодарю") {
-			return pickFastReply("thanks", fastRepliesThanks), true
+	if containsOne(lower, fastThanksHints) {
+		initFastPathRegexes()
+		if reFastThanks.MatchString(trimmed) {
+			if strings.Contains(lower, "спасибо") || strings.Contains(lower, "благодарю") {
+				return pickFastReply("thanks", fastRepliesThanks), true
+			}
+			return pickFastReply("praise", fastRepliesPraise), true
 		}
-		return pickFastReply("praise", fastRepliesPraise), true
 	}
 	if containsOne(lower, fastGoodbyeHints) {
+		initFastPathRegexes()
 		if m := reFastGoodbye.FindStringSubmatch(trimmed); m != nil {
 			phrase := strings.Join(strings.Fields(strings.ToLower(m[1])), " ")
 			if strings.Contains(phrase, "ночи") || strings.Contains(phrase, "снов") {
@@ -219,15 +270,21 @@ func tryFastPathAt(text string, timezone string, now time.Time, statusFn func() 
 			return pickFastReply("bye", fastRepliesBye), true
 		}
 	}
-	if (strings.Contains(lower, "монетк") || strings.Contains(lower, "решк")) && reFastCoin.MatchString(trimmed) {
-		if rand.IntN(2) == 0 {
-			return "Выпал орёл.", true
+	if strings.Contains(lower, "монетк") || strings.Contains(lower, "решк") {
+		initFastPathRegexes()
+		if reFastCoin.MatchString(trimmed) {
+			if rand.IntN(2) == 0 {
+				return "Выпал орёл.", true
+			}
+			return "Выпала решка.", true
 		}
-		return "Выпала решка.", true
 	}
-	if strings.Contains(lower, "кубик") && reFastDice.MatchString(trimmed) {
-		roll := 1 + rand.IntN(6)
-		return fmt.Sprintf("Выпало %s.", cardinalRussian(roll, false)), true
+	if strings.Contains(lower, "кубик") {
+		initFastPathRegexes()
+		if reFastDice.MatchString(trimmed) {
+			roll := 1 + rand.IntN(6)
+			return fmt.Sprintf("Выпало %s.", cardinalRussian(roll, false)), true
+		}
 	}
 	var normalizedNumbers string
 	normalizedReady := false
@@ -239,6 +296,7 @@ func tryFastPathAt(text string, timezone string, now time.Time, statusFn func() 
 		return normalizedNumbers
 	}
 	if strings.Contains(lower, "число") {
+		initFastPathRegexes()
 		if m := reFastRandRange.FindStringSubmatch(getNormalized()); m != nil {
 			lo, err1 := strconv.Atoi(m[1])
 			hi, err2 := strconv.Atoi(m[2])
@@ -253,36 +311,48 @@ func tryFastPathAt(text string, timezone string, now time.Time, statusFn func() 
 			}
 		}
 	}
-	if containsOne(lower, fastStatusHints) && reFastStatus.MatchString(trimmed) {
-		if statusFn == nil {
-			return "", false
+	if containsOne(lower, fastStatusHints) {
+		initFastPathRegexes()
+		if reFastStatus.MatchString(trimmed) {
+			if statusFn == nil {
+				return "", false
+			}
+			model, uptime := statusFn()
+			if strings.TrimSpace(model) == "" {
+				model = "не задана"
+			}
+			return fmt.Sprintf("Мост работает %s, активная модель — %s.", formatUptimeRussian(uptime), model), true
 		}
-		model, uptime := statusFn()
-		if strings.TrimSpace(model) == "" {
-			model = "не задана"
+	}
+	if strings.Contains(lower, "врем") || strings.Contains(lower, "час") {
+		initFastPathRegexes()
+		if reFastTimeQuery.MatchString(trimmed) {
+			loc := loadLocationOrMoscow(timezone)
+			t := now.In(loc)
+			return formatTimeRussian(t), true
 		}
-		return fmt.Sprintf("Мост работает %s, активная модель — %s.", formatUptimeRussian(uptime), model), true
 	}
-	if (strings.Contains(lower, "врем") || strings.Contains(lower, "час")) && reFastTimeQuery.MatchString(trimmed) {
-		loc := loadLocationOrMoscow(timezone)
-		t := now.In(loc)
-		return formatTimeRussian(t), true
-	}
-	if containsOne(lower, fastDateHints) && reFastDateQuery.MatchString(trimmed) {
-		loc := loadLocationOrMoscow(timezone)
-		t := now.In(loc)
-		return formatDateRussian(t), true
-	}
-	if strings.Contains(lower, "год") && reFastYearQuery.MatchString(trimmed) {
-		loc := loadLocationOrMoscow(timezone)
-		t := now.In(loc)
-		if strings.Contains(lower, "нового года") {
-			nextNY := time.Date(t.Year()+1, time.January, 1, 0, 0, 0, 0, loc)
-			today := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
-			days := int(nextNY.Sub(today).Hours() / 24)
-			return fmt.Sprintf("До Нового года %d %s.", days, pluralRussian(days, "день", "дня", "дней")), true
+	if containsOne(lower, fastDateHints) {
+		initFastPathRegexes()
+		if reFastDateQuery.MatchString(trimmed) {
+			loc := loadLocationOrMoscow(timezone)
+			t := now.In(loc)
+			return formatDateRussian(t), true
 		}
-		return fmt.Sprintf("Сейчас %d год.", t.Year()), true
+	}
+	if strings.Contains(lower, "год") {
+		initFastPathRegexes()
+		if reFastYearQuery.MatchString(trimmed) {
+			loc := loadLocationOrMoscow(timezone)
+			t := now.In(loc)
+			if strings.Contains(lower, "нового года") {
+				nextNY := time.Date(t.Year()+1, time.January, 1, 0, 0, 0, 0, loc)
+				today := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+				days := int(nextNY.Sub(today).Hours() / 24)
+				return fmt.Sprintf("До Нового года %d %s.", days, pluralRussian(days, "день", "дня", "дней")), true
+			}
+			return fmt.Sprintf("Сейчас %d год.", t.Year()), true
+		}
 	}
 	if strings.Contains(lower, " в ") {
 		if ans, ok := tryFastUnitConversion(getNormalized()); ok {
@@ -488,6 +558,7 @@ func normalizeSpokenNumbers(s string) string {
 }
 
 func tryFastMath(text string) (string, bool) {
+	initFastPathRegexes()
 	cleaned := strings.TrimSpace(text)
 	cleaned = strings.TrimRight(cleaned, " ?!.")
 	hadPrefix := false
@@ -554,7 +625,9 @@ func normalizeUnit(raw string) string {
 		return "f"
 	case u == "c" || strings.Contains(u, "цельси"):
 		return "c"
-	case strings.HasPrefix(u, "мил"):
+	case u == "мм" || strings.HasPrefix(u, "миллиметр"):
+		return "mm"
+	case u == "миля" || u == "мили" || u == "миль" || u == "милях":
 		return "mi"
 	case u == "км" || strings.HasPrefix(u, "километр"):
 		return "km"
@@ -593,6 +666,7 @@ func formatConverted(val float64, one, few, many string) string {
 }
 
 func tryFastUnitConversion(text string) (string, bool) {
+	initFastPathRegexes()
 	m := reFastUnitConv.FindStringSubmatch(text)
 	if m == nil {
 		return "", false
@@ -621,6 +695,18 @@ func tryFastUnitConversion(text string) (string, bool) {
 		return formatConverted(val*30.48, "сантиметр", "сантиметра", "сантиметров"), true
 	case "m->ft":
 		return formatConverted(val/0.3048, "фут", "фута", "футов"), true
+	case "mm->cm":
+		return formatConverted(val/10.0, "сантиметр", "сантиметра", "сантиметров"), true
+	case "cm->mm":
+		return formatConverted(val*10.0, "миллиметр", "миллиметра", "миллиметров"), true
+	case "mm->m":
+		return formatConverted(val/1000.0, "метр", "метра", "метров"), true
+	case "m->mm":
+		return formatConverted(val*1000.0, "миллиметр", "миллиметра", "миллиметров"), true
+	case "mm->in":
+		return formatConverted(val/25.4, "дюйм", "дюйма", "дюймов"), true
+	case "in->mm":
+		return formatConverted(val*25.4, "миллиметр", "миллиметра", "миллиметров"), true
 	case "in->cm":
 		return formatConverted(val*2.54, "сантиметр", "сантиметра", "сантиметров"), true
 	case "cm->in":
