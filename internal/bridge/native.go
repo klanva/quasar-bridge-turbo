@@ -1024,6 +1024,11 @@ func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data 
 							n.enqueueStreamSpeech(p, chunk)
 						}
 					})
+					fbCtx = llm.WithTextDone(fbCtx, func() {
+						if rem, _, _ := splitter.Flush(); rem != "" {
+							n.enqueueStreamSpeech(p, rem)
+						}
+					})
 				}
 				result, err := resolver.Fallback(fbCtx, query)
 				if p.ctx.Err() != nil {
@@ -1265,6 +1270,11 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 						}
 						for _, chunk := range splitter.Feed(delta) {
 							n.enqueueStreamSpeech(p, chunk)
+						}
+					})
+					resolveCtx = llm.WithTextDone(resolveCtx, func() {
+						if rem, _, _ := splitter.Flush(); rem != "" {
+							n.enqueueStreamSpeech(p, rem)
 						}
 					})
 				}
@@ -1617,8 +1627,9 @@ func normalizeSpecText(s string) string {
 }
 
 // handleSpeculativePartialLocked inspects non-final AsrResult frames under n.mu.
-// Launches speculative LLM ONLY when Yandex marks AggregatedRecognition.IsFinal=true,
-// avoiding wasted mid-sentence OpenAI calls and HTTP/2 stream contention on unstable partials.
+// Launches speculative LLM when Yandex marks AggregatedRecognition.IsFinal=true
+// OR when a complete multi-word partial repeats identically across 2 consecutive
+// ASR frames (saving 300-600ms of endpointing delay before EndOfUtt).
 func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.TAsrResult) {
 	if p.started || p.canceled || p.local || p.cloud {
 		return
@@ -1635,16 +1646,31 @@ func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.
 	if p.specAttempts >= 2 {
 		return
 	}
-	agg := asr.GetAggregatedRecognition()
-	if agg == nil || !agg.GetIsFinal() {
-		return
-	}
 	fields := strings.Fields(norm)
 	if len(fields) < 2 || utf8.RuneCountInString(norm) < 10 {
+		p.specCandidate = norm
+		p.specPartialN = 0
 		return
 	}
+	agg := asr.GetAggregatedRecognition()
+	aggFinal := agg != nil && agg.GetIsFinal()
+	if !aggFinal {
+		if len(fields) < 3 || utf8.RuneCountInString(norm) < 14 || incompleteSpecTailWords[fields[len(fields)-1]] {
+			p.specCandidate = norm
+			p.specPartialN = 0
+			return
+		}
+		if norm != p.specCandidate {
+			p.specCandidate = norm
+			p.specPartialN = 1
+			return
+		}
+		p.specPartialN++
+		if p.specPartialN < 2 {
+			return
+		}
+	}
 	p.specCandidate = norm
-	p.specPartialN = 1
 	n.wg.Go(func() { n.tryLaunchSpeculative(p, cand, norm) })
 }
 

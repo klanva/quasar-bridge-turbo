@@ -33,10 +33,33 @@ var (
 	reAbbrKmh         = regexp.MustCompile(`(?i)(^|[\s\d])км/ч(?:\b|$|[\s.,!?;:)])`)
 	reAbbrMs          = regexp.MustCompile(`(?i)(^|[\s\d])м/с(?:\b|$|[\s.,!?;:)])`)
 	reEmptyParens     = regexp.MustCompile(`\(\s*\)`)
-	reUnitRub         = regexp.MustCompile(`(\d+)\s*₽`)
-	reUnitDegC        = regexp.MustCompile(`(\d+)\s*°\s*[CС]\b`)
+	reUnitRub            = regexp.MustCompile(`(\d+)\s*₽`)
+	reUnitUsdPrefix      = regexp.MustCompile(`\$\s*(\d+)`)
+	reUnitUsdSuffix      = regexp.MustCompile(`(\d+)\s*\$`)
+	reUnitEurPrefix      = regexp.MustCompile(`€\s*(\d+)`)
+	reUnitEurSuffix      = regexp.MustCompile(`(\d+)\s*€`)
+	reUnitDegC           = regexp.MustCompile(`(\d+)\s*°(?:\s*[CС])?(?:\b|$|[\s.,!?;:)])`)
 	reUnitMah            = regexp.MustCompile(`(?i)(\d+)\s*мАч(?:\b|$|[\s.,!?;:)])`)
+	reUnitGhz            = regexp.MustCompile(`(?i)(\d+)\s*ГГц(?:\b|$|[\s.,!?;:)])`)
+	reUnitMhz            = regexp.MustCompile(`(?i)(\d+)\s*МГц(?:\b|$|[\s.,!?;:)])`)
+	reUnitKhz            = regexp.MustCompile(`(?i)(\d+)\s*кГц(?:\b|$|[\s.,!?;:)])`)
 	reUnitHz             = regexp.MustCompile(`(?i)(\d+)\s*Гц(?:\b|$|[\s.,!?;:)])`)
+	reUnitTb             = regexp.MustCompile(`(\d+)\s*(?:ТБ|Тб)(?:\b|$|[\s.,!?;:)])`)
+	reUnitGb             = regexp.MustCompile(`(\d+)\s*(?:ГБ|Гб)(?:\b|$|[\s.,!?;:)])`)
+	reUnitMb             = regexp.MustCompile(`(\d+)\s*(?:МБ|Мб)(?:\b|$|[\s.,!?;:)])`)
+	reUnitKb             = regexp.MustCompile(`(\d+)\s*(?:КБ|Кб)(?:\b|$|[\s.,!?;:)])`)
+	reUnitGbps           = regexp.MustCompile(`(?i)(\d+)\s*Гбит/с(?:\b|$|[\s.,!?;:)])`)
+	reUnitMbps           = regexp.MustCompile(`(?i)(\d+)\s*Мбит/с(?:\b|$|[\s.,!?;:)])`)
+	reUnitKwh            = regexp.MustCompile(`(?i)(\d+)\s*кВт[·*]ч(?:\b|$|[\s.,!?;:)])`)
+	reUnitKw             = regexp.MustCompile(`(?i)(\d+)\s*кВт(?:\b|$|[\s.,!?;:)])`)
+	reUnitW              = regexp.MustCompile(`(\d+)\s*Вт(?:\b|$|[\s.,!?;:)])`)
+	reUnitDb             = regexp.MustCompile(`(?i)(\d+)\s*дБ(?:\b|$|[\s.,!?;:)])`)
+	reUnitFps            = regexp.MustCompile(`(?i)(\d+)\s*fps(?:\b|$|[\s.,!?;:)])`)
+	reAbbrTk             = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*к\.`)
+	reAbbrTo             = regexp.MustCompile(`(?i)(^|[\s,(«"'])т\.\s*о\.`)
+	reAbbrDoNe           = regexp.MustCompile(`(?i)(^|[\s,(«"'\d])до\s+н\.\s*э\.`)
+	reAbbrNe             = regexp.MustCompile(`(?i)(^|[\s,(«"'\d])н\.\s*э\.`)
+	reTechPronounce      = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}_])(Wi-?Fi|Bluetooth|AirPlay|ChatGPT|OpenAI|GitHub|USB-C|USB|HDMI|VPN|API|YouTube|Telegram|Spotify|iPhone|iPad|MacBook|macOS|iOS|Android|Windows|Linux|Google|Apple|Python)($|[^\p{L}\p{N}_])`)
 	reTextOnlyLinkNotice = regexp.MustCompile(`(?i)ссылка\s+доступна\s+в\s+текстовом\s+ответе[.!]?`)
 )
 
@@ -111,19 +134,76 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 		s = reBareDomainParen.ReplaceAllString(s, " ")
 		s = reEmptyParens.ReplaceAllString(s, " ")
 	}
-	if strings.ContainsAny(s, "₽°") || strings.Contains(strings.ToLower(s), "мач") || strings.Contains(strings.ToLower(s), "гц") {
-		s = reUnitRub.ReplaceAllStringFunc(s, func(m string) string {
-			return replacePluralUnit(m, reUnitRub, "рубль", "рубля", "рублей")
-		})
-		s = reUnitDegC.ReplaceAllStringFunc(s, func(m string) string {
-			return replacePluralUnit(m, reUnitDegC, "градус", "градуса", "градусов")
-		})
-		s = reUnitMah.ReplaceAllStringFunc(s, func(m string) string {
-			return replaceUnitPreserve(m, "мач", "миллиампер часов")
-		})
-		s = reUnitHz.ReplaceAllStringFunc(s, func(m string) string {
-			return replaceUnitPreserve(m, "гц", "герц")
-		})
+	if strings.ContainsAny(s, "₽°$€") || strings.ContainsAny(s, "ГМТКВгмтквдfF") {
+		if strings.ContainsRune(s, '₽') {
+			s = reUnitRub.ReplaceAllStringFunc(s, func(m string) string {
+				return replacePluralUnit(m, reUnitRub, "рубль", "рубля", "рублей")
+			})
+		}
+		if strings.ContainsRune(s, '$') {
+			s = reUnitUsdPrefix.ReplaceAllStringFunc(s, func(m string) string {
+				return replacePluralUnit(m, reUnitUsdPrefix, "доллар", "доллара", "долларов")
+			})
+			s = reUnitUsdSuffix.ReplaceAllStringFunc(s, func(m string) string {
+				return replacePluralUnit(m, reUnitUsdSuffix, "доллар", "доллара", "долларов")
+			})
+		}
+		if strings.ContainsRune(s, '€') {
+			s = reUnitEurPrefix.ReplaceAllString(s, "$1 евро")
+			s = reUnitEurSuffix.ReplaceAllString(s, "$1 евро")
+		}
+		if strings.ContainsRune(s, '°') {
+			s = reUnitDegC.ReplaceAllStringFunc(s, func(m string) string {
+				return replacePluralUnitPreserveSuffix(m, reUnitDegC, "градус", "градуса", "градусов")
+			})
+		}
+		lower := strings.ToLower(s)
+		if strings.Contains(lower, "мач") {
+			s = reUnitMah.ReplaceAllStringFunc(s, func(m string) string {
+				return replaceUnitPreserve(m, "мач", "миллиампер часов")
+			})
+		}
+		if strings.Contains(lower, "гц") {
+			s = reUnitGhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "ггц", "гигагерц") })
+			s = reUnitMhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мгц", "мегагерц") })
+			s = reUnitKhz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "кгц", "килогерц") })
+			s = reUnitHz.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гц", "герц") })
+		}
+		if strings.Contains(lower, "бит/с") {
+			s = reUnitGbps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гбит/с", "гигабит в секунду") })
+			s = reUnitMbps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мбит/с", "мегабит в секунду") })
+		}
+		if strings.Contains(s, "ТБ") || strings.Contains(s, "Тб") {
+			s = reUnitTb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "тб", "терабайт") })
+		}
+		if strings.Contains(s, "ГБ") || strings.Contains(s, "Гб") {
+			s = reUnitGb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "гб", "гигабайт") })
+		}
+		if strings.Contains(s, "МБ") || strings.Contains(s, "Мб") {
+			s = reUnitMb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "мб", "мегабайт") })
+		}
+		if strings.Contains(s, "КБ") || strings.Contains(s, "Кб") {
+			s = reUnitKb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "кб", "килобайт") })
+		}
+		if strings.Contains(lower, "вт") {
+			s = reUnitKwh.ReplaceAllStringFunc(s, func(m string) string {
+				if strings.ContainsRune(m, '·') {
+					return replaceUnitPreserve(m, "квт·ч", "киловатт-часов")
+				}
+				return replaceUnitPreserve(m, "квт*ч", "киловатт-часов")
+			})
+			s = reUnitKw.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "квт", "киловатт") })
+			s = reUnitW.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "вт", "ватт") })
+		}
+		if strings.Contains(lower, "дб") {
+			s = reUnitDb.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "дб", "децибел") })
+		}
+		if strings.Contains(lower, "fps") {
+			s = reUnitFps.ReplaceAllStringFunc(s, func(m string) string { return replaceUnitPreserve(m, "fps", "кадров в секунду") })
+		}
+	}
+	if hasASCIIAlpha(s) {
+		s = replaceTechPronunciation(s)
 	}
 
 	if strings.ContainsAny(s, "→←↔⇒≈≠≤≥×÷•") {
@@ -152,6 +232,10 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 		s = replaceDotAbbrev(s, reAbbrItp, "и тому подобное")
 		s = replaceDotAbbrev(s, reAbbrTp, "тому подобное")
 		s = reAbbrTe.ReplaceAllString(s, "${1}то есть")
+		s = reAbbrTk.ReplaceAllString(s, "${1}так как")
+		s = reAbbrTo.ReplaceAllString(s, "${1}таким образом")
+		s = replaceDotAbbrev(s, reAbbrDoNe, "до нашей эры")
+		s = replaceDotAbbrev(s, reAbbrNe, "нашей эры")
 		s = reAbbrKmh.ReplaceAllStringFunc(s, func(m string) string {
 			return replaceUnitPreserve(m, "км/ч", "километров в час")
 		})
@@ -207,6 +291,82 @@ func replacePluralUnit(match string, re *regexp.Regexp, one, few, many string) s
 		return sub[1] + " " + many
 	}
 	return sub[1] + " " + pluralRussian(n, one, few, many)
+}
+
+func replacePluralUnitPreserveSuffix(match string, re *regexp.Regexp, one, few, many string) string {
+	sub := re.FindStringSubmatch(match)
+	if len(sub) < 2 {
+		return match
+	}
+	suffix := ""
+	if r, size := utf8.DecodeLastRuneInString(match); size > 0 && (unicode.IsSpace(r) || strings.ContainsRune(".,!?;:)", r)) {
+		suffix = match[len(match)-size:]
+	}
+	n, err := strconv.Atoi(sub[1])
+	if err != nil {
+		return sub[1] + " " + many + suffix
+	}
+	return sub[1] + " " + pluralRussian(n, one, few, many) + suffix
+}
+
+var techPronunciationMap = map[string]string{
+	"wi-fi":     "Вай-Фай",
+	"wifi":      "Вай-Фай",
+	"bluetooth": "Блютуз",
+	"airplay":   "ЭйрПлей",
+	"chatgpt":   "Чат Джи-Пи-Ти",
+	"openai":    "Опен Эй-Ай",
+	"github":    "Гитхаб",
+	"usb-c":     "Ю-Эс-Би Си",
+	"usb":       "Ю-Эс-Би",
+	"hdmi":      "Эйч-Ди-Эм-Ай",
+	"vpn":       "Ви-Пи-Эн",
+	"api":       "Эй-Пи-Ай",
+	"youtube":   "Ютуб",
+	"telegram":  "Телеграм",
+	"spotify":   "Спотифай",
+	"iphone":    "Айфон",
+	"ipad":      "Айпад",
+	"macbook":   "Макбук",
+	"macos":     "мак-о-эс",
+	"ios":       "ай-о-эс",
+	"android":   "Андроид",
+	"windows":   "Виндовс",
+	"linux":     "Линукс",
+	"google":    "Гугл",
+	"apple":     "Эппл",
+	"python":    "Пайтон",
+}
+
+func hasASCIIAlpha(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			return true
+		}
+	}
+	return false
+}
+
+func replaceTechPronunciation(s string) string {
+	// Loop up to 2 passes so adjacent matches separated by one space both transform.
+	for range 2 {
+		next := reTechPronounce.ReplaceAllStringFunc(s, func(m string) string {
+			sub := reTechPronounce.FindStringSubmatch(m)
+			if len(sub) < 4 {
+				return m
+			}
+			if spoken, ok := techPronunciationMap[strings.ToLower(sub[2])]; ok {
+				return sub[1] + spoken + sub[3]
+			}
+			return m
+		})
+		if next == s {
+			break
+		}
+		s = next
+	}
+	return s
 }
 
 func replaceUnitPreserve(match, unit, spoken string) string {

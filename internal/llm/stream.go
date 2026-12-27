@@ -16,6 +16,7 @@ import (
 const maxStreamBytes = 2 << 20
 
 type textDeltaKey struct{}
+type textDoneKey struct{}
 
 // WithTextDelta registers an optional streaming callback invoked as output_text
 // deltas arrive over SSE. Used by sentence-streaming TTS to start speech early.
@@ -31,13 +32,31 @@ func textDeltaFromContext(ctx context.Context) func(string) {
 	return fn
 }
 
+// WithTextDone registers an optional callback invoked on response.output_text.done
+// so streaming TTS can flush the final sentence without waiting for response.completed.
+func WithTextDone(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, textDoneKey{}, fn)
+}
+
+func textDoneFromContext(ctx context.Context) func() {
+	fn, _ := ctx.Value(textDoneKey{}).(func())
+	return fn
+}
+
 // readResponseStream releases output only after the terminal response. Some
 // providers omit its output array, so retain completed items, never deltas.
 func readResponseStream(body io.Reader) ([]byte, error) {
-	return readResponseStreamWithDelta(body, nil)
+	return readResponseStreamWithCallbacks(body, nil, nil)
 }
 
 func readResponseStreamWithDelta(body io.Reader, onDelta func(string)) ([]byte, error) {
+	return readResponseStreamWithCallbacks(body, onDelta, nil)
+}
+
+func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDone func()) ([]byte, error) {
 	limited := &io.LimitedReader{R: body, N: maxStreamBytes + 1}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxStreamBytes+1)
@@ -70,6 +89,12 @@ func readResponseStreamWithDelta(body io.Reader, onDelta func(string)) ([]byte, 
 			data.Reset()
 			if onDelta != nil && event.Delta != "" {
 				onDelta(event.Delta)
+			}
+			return nil, nil
+		case "response.output_text.done":
+			data.Reset()
+			if onDone != nil {
+				onDone()
 			}
 			return nil, nil
 		case "response.output_item.done":

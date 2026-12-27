@@ -68,6 +68,7 @@ func TestSpeechTextRussianSanitizer(t *testing.T) {
 		{"emoji stripped", "Погода супер ☀️🔥👍!", "Погода супер!"},
 		{"math symbols", "2 × 3 ≈ 6, 5 ≠ 4, x ≤ 10, y ≥ 1, шаг 1 → шаг 2", "2 умножить на 3 примерно 6, 5 не равно 4, x не больше 10, y не меньше 1, шаг 1 — шаг 2"},
 		{"abbreviations expanded", "Яблоки, груши и т.д., т.е. фрукты и т.п. Скорость 60 км/ч или 10 м/с.", "Яблоки, груши и так далее, то есть фрукты и тому подобное. Скорость 60 километров в час или 10 метров в секунду."},
+		{"units currencies and tech brands", "Цена $100 или 50 €, 16 ГБ и 100 Мбит/с по Wi-Fi на iPhone с AirPlay при 60 fps и 20°.", "Цена 100 долларов или 50 евро, 16 гигабайт и 100 мегабит в секунду по Вай-Фай на Айфон с ЭйрПлей при 60 кадров в секунду и 20 градусов."},
 		{"preserves speaker markup with markdown", `<speaker voice="zahar">**Привет** 🔥! sil <[500]>`, `<speaker voice="zahar">Привет! sil <[500]>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

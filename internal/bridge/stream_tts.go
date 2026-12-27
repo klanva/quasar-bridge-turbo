@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	firstSentenceMinRunes    = 8
-	nextSentenceMinRunes     = 24
-	firstClauseFallbackRunes = 42
-	earlyKeepaliveInterval   = 4 * time.Second
+	firstSentenceMinRunes  = 4
+	nextSentenceMinRunes   = 20
+	firstClauseMinRunes    = 12
+	firstWordFallbackRunes = 26
+	earlyKeepaliveInterval = 4 * time.Second
 )
 
 // Word-boundary regexes for live web-search intent. Using explicit boundaries
@@ -186,9 +187,22 @@ func (s *sentenceSplitter) Flush() (remaining string, emittedCount int, aborted 
 	return rem, s.emitted, s.aborted
 }
 
-func findSentenceCut(s string, minRunes int, allowClauseFallback bool) int {
+// danglingClauseWords are short prepositions/conjunctions where a mid-sentence
+// word-boundary split would break natural Russian prosody.
+var danglingClauseWords = map[string]bool{
+	"в": true, "во": true, "на": true, "с": true, "со": true, "к": true, "ко": true,
+	"о": true, "об": true, "обо": true, "у": true, "и": true, "а": true, "но": true,
+	"не": true, "ни": true, "по": true, "из": true, "за": true, "от": true, "до": true,
+	"для": true, "при": true, "под": true, "над": true, "без": true, "про": true,
+	"или": true, "что": true, "как": true, "это": true, "чтобы": true, "чтоб": true,
+	"если": true, "когда": true, "где": true, "ли": true, "же": true, "бы": true,
+	"через": true, "между": true, "перед": true, "после": true, "около": true,
+}
+
+func findSentenceCut(s string, minRunes int, isFirst bool) int {
 	runes := 0
 	clauseCut := -1
+	wordCut := -1
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		next := i + size
@@ -197,8 +211,7 @@ func findSentenceCut(s string, minRunes int, allowClauseFallback bool) int {
 			if r == '\n' {
 				return next
 			}
-			if r == '.' || r == '!' || r == '?' || r == '…' {
-				// Consume trailing closing quotes/brackets or repeated punctuation.
+			if r == '!' || r == '?' || r == '…' {
 				end := next
 				for end < len(s) {
 					nr, nsize := utf8.DecodeRuneInString(s[end:])
@@ -208,31 +221,78 @@ func findSentenceCut(s string, minRunes int, allowClauseFallback bool) int {
 					}
 					break
 				}
-				// Must be followed by whitespace so we don't split domains/decimals mid-token.
+				// Exclamation/question/ellipsis are unambiguous sentence endings even at end-of-buffer.
+				if end == len(s) {
+					return end
+				}
+				after, _ := utf8.DecodeRuneInString(s[end:])
+				if unicode.IsSpace(after) {
+					return end
+				}
+			}
+			if r == '.' {
+				end := next
+				for end < len(s) {
+					nr, nsize := utf8.DecodeRuneInString(s[end:])
+					if nr == '.' || nr == '!' || nr == '?' || nr == '…' || nr == '"' || nr == '»' || nr == ')' {
+						end += nsize
+						continue
+					}
+					break
+				}
+				// Period requires following whitespace so domains/decimals/abbreviations don't split mid-token.
 				if end < len(s) {
 					after, _ := utf8.DecodeRuneInString(s[end:])
-					if unicode.IsSpace(after) && !(r == '.' && isDotFalseBoundary(s, i)) {
+					if unicode.IsSpace(after) && !isDotFalseBoundary(s, i) {
 						return end
 					}
 				}
 			}
-			if allowClauseFallback && runes >= firstClauseFallbackRunes && clauseCut < 0 {
-				if r == ',' || r == ';' || r == ':' || r == '—' {
-					if next < len(s) {
-						after, _ := utf8.DecodeRuneInString(s[next:])
-						if unicode.IsSpace(after) {
-							clauseCut = next
-						}
+		}
+		if isFirst && runes >= firstClauseMinRunes && clauseCut < 0 {
+			if r == ',' || r == ';' || r == ':' || r == '—' {
+				if next < len(s) {
+					after, _ := utf8.DecodeRuneInString(s[next:])
+					if unicode.IsSpace(after) {
+						clauseCut = next
 					}
 				}
 			}
 		}
+		if isFirst && runes >= firstWordFallbackRunes && wordCut < 0 && unicode.IsSpace(r) {
+			if !endsWithDanglingWord(s[:i]) {
+				wordCut = i
+			}
+		}
 		i = next
 	}
-	if allowClauseFallback && clauseCut > 0 && runes >= firstClauseFallbackRunes+6 {
+	if isFirst && clauseCut > 0 {
 		return clauseCut
 	}
+	if isFirst && wordCut > 0 {
+		return wordCut
+	}
 	return -1
+}
+
+func endsWithDanglingWord(prefix string) bool {
+	trimmed := strings.TrimRightFunc(prefix, unicode.IsSpace)
+	if trimmed == "" {
+		return true
+	}
+	start := len(trimmed)
+	for start > 0 {
+		r, size := utf8.DecodeLastRuneInString(trimmed[:start])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' {
+			break
+		}
+		start -= size
+	}
+	word := strings.ToLower(trimmed[start:])
+	if word == "" || utf8.RuneCountInString(word) <= 1 {
+		return true
+	}
+	return danglingClauseWords[word]
 }
 
 func isDotFalseBoundary(s string, dotIdx int) bool {
@@ -296,7 +356,7 @@ func waitWhisperReady(p *nativeRequest) {
 	select {
 	case <-p.whisperDone:
 	case <-p.ctx.Done():
-	case <-time.After(60 * time.Millisecond):
+	case <-time.After(25 * time.Millisecond):
 	}
 }
 

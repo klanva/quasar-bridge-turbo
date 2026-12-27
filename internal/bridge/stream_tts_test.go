@@ -41,11 +41,12 @@ func TestSentenceSplitterRussian(t *testing.T) {
 	if aborted {
 		t.Fatal("unexpected abort")
 	}
-	if emitted != 3 {
-		t.Fatalf("emitted = %d, want 3 (got=%q)", emitted, got)
+	if emitted != 4 {
+		t.Fatalf("emitted = %d, want 4 (got=%q)", emitted, got)
 	}
 	want := []string{
-		"Сегодня 27 декабря, в РФ отмечают День спасателя.",
+		"Сегодня 27 декабря,",
+		"в РФ отмечают День спасателя.",
 		"Этот праздник учредили в 1995 г. указом президента.",
 		"А ещё это отличное время для отдыха!",
 	}
@@ -54,6 +55,23 @@ func TestSentenceSplitterRussian(t *testing.T) {
 	}
 	if rem != "Финал." {
 		t.Fatalf("rem = %q, want %q", rem, "Финал.")
+	}
+}
+
+func TestSentenceSplitterFirstTokenImmediateAndWordFallback(t *testing.T) {
+	var s1 sentenceSplitter
+	if got := s1.Feed("Привет!"); !slices.Equal(got, []string{"Привет!"}) {
+		t.Fatalf("expected immediate ! emit without trailing space, got %q", got)
+	}
+
+	var s2 sentenceSplitter
+	longNoPunct := "Чтобы ускорить загрузку колонки нужно отключить лишние фоновые сервисы"
+	got := s2.Feed(longNoPunct)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 early word-boundary chunk, got %q", got)
+	}
+	if got[0] != "Чтобы ускорить загрузку колонки" {
+		t.Fatalf("unexpected word-boundary chunk: %q", got[0])
 	}
 }
 
