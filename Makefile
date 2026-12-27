@@ -1,4 +1,4 @@
-VERSION ?= 0.8.2-turbo
+VERSION ?= 0.9.0
 LDFLAGS := -s -w -X github.com/skrashevich/quasar-bridge/internal/update.Version=$(VERSION)
 SLIM_TAGS := noairplay,nomcp
 DIST := dist
