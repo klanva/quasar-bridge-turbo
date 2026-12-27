@@ -121,6 +121,11 @@ func ConfigFromEnv() Config {
 // all connections are tunneled natively over Trojan-TLS with zero external proxy hops.
 func NewHTTPClient(cfg Config) *http.Client {
 	updateTunnelConfig(cfg)
+	// Honor an explicitly installed http.DefaultClient.Transport (e.g. process-level
+	// test harnesses) when Trojan tunneling is not configured.
+	if cfg.Addr == "" && http.DefaultClient.Transport != nil {
+		return &http.Client{Transport: activityRoundTripper{base: http.DefaultClient.Transport}}
+	}
 	dialer := &net.Dialer{
 		Timeout:       6 * time.Second,
 		KeepAlive:     15 * time.Second,

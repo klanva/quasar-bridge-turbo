@@ -1,7 +1,4 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-  <img alt="Quasar Bridge Turbo" src="docs/images/logo-light.svg" width="540">
-</picture>
+# Quasar Bridge Turbo
 
 [![Release](https://img.shields.io/github/v/release/klanva/quasar-bridge-turbo?display_name=tag&color=0D9488)](https://github.com/klanva/quasar-bridge-turbo/releases)
 [![Checks](https://img.shields.io/github/actions/workflow/status/klanva/quasar-bridge-turbo/ci.yml?label=checks)](https://github.com/klanva/quasar-bridge-turbo/actions/workflows/ci.yml)
@@ -40,13 +37,6 @@
 | **Холодный старт Мини 2 *(с настройкой ОС)*** | `66.3 с` *(или `29.7 с` без сбоя часов)* | **`6.93 с`** *(«Алиса» готова уже на **`6.45 с`**)* |
 | **Память Мини 2 *(с зачисткой балласта)*** | Телеметрия `maind` + своп отключён | **`+23 МБ` свободной ОЗУ** + `128 МБ` ZRAM (`LZO`) |
 | **Разбор потокового ответа (60 токенов)** | `71.4 мкс` · `56.8 КБ` · `1137` аллокаций | **`43.5 мкс` · `10.0 КБ` · `214` аллокаций** *(замер Go-бенчмарка)* |
-
-<br>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/voice-pipeline-dark.svg">
-  <img alt="Сравнение конвейера: последовательный сток против параллельного потока Quasar Bridge Turbo 0.8.2" src="docs/images/voice-pipeline-light.svg">
-</picture>
 
 ---
 
