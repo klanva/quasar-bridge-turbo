@@ -410,7 +410,7 @@ func main() {
 			prewarmBase = "https://api.openai.com/v1"
 		}
 		var prewarmURL string
-		if prewarmBase != "" {
+		if strings.HasPrefix(prewarmBase, "https://") {
 			prewarmURL = prewarmBase + "/models"
 		}
 		var chatGPTStore *chatgpt.Store

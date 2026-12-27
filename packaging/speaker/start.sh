@@ -14,7 +14,7 @@ export GOMAXPROCS="${GOMAXPROCS:-4}"
 export GOMEMLIMIT="${GOMEMLIMIT:-48MiB}"
 export GOGC="${GOGC:-400}"
 cd "$state"
-if [ "$(id -u)" = "0" ] && command -v nice >/dev/null 2>&1 && nice -n -5 true 2>/dev/null; then
- exec nice -n -5 "$package/bin/quasar-bridge" -config "$state/config.json" "$@"
+if [ "$(id -u)" = "0" ] && command -v renice >/dev/null 2>&1; then
+ renice -5 "$$" >/dev/null 2>&1 || true
 fi
 exec "$package/bin/quasar-bridge" -config "$state/config.json" "$@"
