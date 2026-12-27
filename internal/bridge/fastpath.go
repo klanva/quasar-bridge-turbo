@@ -391,7 +391,8 @@ var spokenNumberWords = map[string]string{
 	"шестнадцать": "16", "семнадцать": "17", "восемнадцать": "18", "девятнадцать": "19",
 	"двадцать": "20", "тридцать": "30", "сорок": "40", "пятьдесят": "50", "шестьдесят": "60",
 	"семьдесят": "70", "восемьдесят": "80", "девяносто": "90", "сто": "100", "двести": "200",
-	"триста": "300", "четыреста": "400", "пятьсот": "500", "тысяча": "1000", "тысячи": "1000",
+	"триста": "300", "четыреста": "400", "пятьсот": "500", "шестьсот": "600", "семьсот": "700",
+	"восемьсот": "800", "девятьсот": "900", "тысяча": "1000", "тысячи": "1000", "тысяч": "1000",
 }
 
 func normalizeSpokenNumbers(s string) string {
@@ -401,24 +402,29 @@ func normalizeSpokenNumbers(s string) string {
 		w := strings.ToLower(fields[i])
 		if val, ok := spokenNumberWords[w]; ok {
 			n, _ := strconv.Atoi(val)
-			// Combine simple two-word numbers like "двадцать пять" or "сто двадцать".
-			if i+1 < len(fields) {
-				if nextVal, ok2 := spokenNumberWords[strings.ToLower(fields[i+1])]; ok2 {
-					n2, _ := strconv.Atoi(nextVal)
-					if (n >= 20 && n < 100 && n%10 == 0 && n2 > 0 && n2 < 10) || (n >= 100 && n2 > 0 && n2 < 100) {
-						n += n2
-						i++
-						if i+1 < len(fields) && n%10 == 0 && n%100 >= 20 {
-							if nextVal3, ok3 := spokenNumberWords[strings.ToLower(fields[i+1])]; ok3 {
-								n3, _ := strconv.Atoi(nextVal3)
-								if n3 > 0 && n3 < 10 {
-									n += n3
-									i++
-								}
-							}
-						}
-					}
+			// Handle "две тысячи ..." / "три тысячи ...".
+			if n >= 2 && n <= 9 && i+1 < len(fields) {
+				nextW := strings.ToLower(fields[i+1])
+				if nextW == "тысячи" || nextW == "тысяч" {
+					n *= 1000
+					i++
 				}
+			}
+			// Combine multi-word numbers like "двадцать пять", "сто двадцать", "две тысячи двадцать шесть".
+			for i+1 < len(fields) {
+				nextVal, ok2 := spokenNumberWords[strings.ToLower(fields[i+1])]
+				if !ok2 {
+					break
+				}
+				n2, _ := strconv.Atoi(nextVal)
+				if (n >= 1000 && n%1000 == 0 && n2 > 0 && n2 < 1000) ||
+					(n >= 100 && n%100 == 0 && n2 > 0 && n2 < 100) ||
+					(n >= 20 && n%10 == 0 && n%100 >= 20 && n2 > 0 && n2 < 10) {
+					n += n2
+					i++
+					continue
+				}
+				break
 			}
 			out = append(out, strconv.Itoa(n))
 			continue

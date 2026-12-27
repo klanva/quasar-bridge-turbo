@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/http2"
 )
 
 type Message struct {
@@ -214,11 +216,23 @@ func isTransientTransportErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, io.EOF) ||
+	if errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EPIPE)
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	if _, ok := errors.AsType[http2.GoAwayError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[http2.StreamError](err); ok {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "http2: client conn is closed") ||
+		strings.Contains(msg, "http2: client conn not usable") ||
+		strings.Contains(msg, "http2: server closed idle connection")
 }
 
 func (c *Client) post(ctx context.Context, path string, request any) ([]byte, error) {
@@ -249,6 +263,7 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 	if err != nil {
 		return nil, errors.New("cannot encode LLM request")
 	}
+	streamingSSE := c.API == "chatgpt" || (c.API == "responses" && path == "/responses" && textDeltaFromContext(ctx) != nil)
 	var resp *http.Response
 	for attempt := range 2 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(body))
@@ -263,8 +278,11 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 		if hc == nil {
 			hc = http.DefaultClient
 		}
-		if c.API == "chatgpt" {
+		if streamingSSE {
 			req.Header.Set("Accept", "text/event-stream")
+			req.Header.Set("Accept-Encoding", "identity")
+		}
+		if c.API == "chatgpt" {
 			// An OAuth credential is valid only for this endpoint. A redirect must not
 			// forward it or turn an inference request into a different operation.
 			clone := *hc
@@ -313,8 +331,13 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 		}
 		return nil, llmHTTPError(resp)
 	}
-	if c.API == "chatgpt" {
-		data, err := readResponseStreamWithCallbacks(resp.Body, textDeltaFromContext(ctx), textDoneFromContext(ctx))
+	if streamingSSE {
+		data, err := readResponseStreamWithHooks(resp.Body, streamHooks{
+			onDelta:          textDeltaFromContext(ctx),
+			onDone:           textDoneFromContext(ctx),
+			onWebSearchStart: webSearchStartFromContext(ctx),
+			onTelemetry:      responseTelemetryFromContext(ctx),
+		})
 		if err != nil && ctx.Err() != nil {
 			return nil, fmt.Errorf("LLM transport: %w", ctx.Err())
 		}

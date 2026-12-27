@@ -403,10 +403,19 @@ func main() {
 		if prewarmBase != "" {
 			prewarmURL = prewarmBase + "/models"
 		}
+		var chatGPTStore *chatgpt.Store
+		if cfg.LLMAPI == "chatgpt" {
+			chatGPTStore = &chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: lc.HTTP}
+		}
 
-		if prewarmURL != "" {
+		if prewarmURL != "" || chatGPTStore != nil {
 			proxy.OnConnect = func(c context.Context) {
-				netproxy.WarmOnWake(c, lc.HTTP, prewarmURL, 10*time.Second)
+				if prewarmURL != "" {
+					netproxy.WarmOnWake(c, lc.HTTP, prewarmURL, 10*time.Second)
+				}
+				if chatGPTStore != nil {
+					chatGPTStore.WarmToken(c)
+				}
 			}
 		}
 		proxy.NewSession = func(ctx context.Context, up, down bridge.Sender) bridge.Session {
@@ -417,9 +426,14 @@ func main() {
 			n.SkipListenOnMusic = tuning.SkipListenOnMusic.Load()
 			n.Tuning = tuning
 			n.Metrics = metrics
-			if prewarmURL != "" {
+			if prewarmURL != "" || chatGPTStore != nil {
 				n.OnVoiceWake = func() {
-					netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 10*time.Second)
+					if prewarmURL != "" {
+						netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 10*time.Second)
+					}
+					if chatGPTStore != nil {
+						chatGPTStore.WarmToken(ctx)
+					}
 				}
 			}
 			if cfg.LocalProgress.Enabled {

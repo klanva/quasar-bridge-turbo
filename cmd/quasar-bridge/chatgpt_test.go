@@ -119,14 +119,24 @@ func TestChatGPTWebSearchLocationOptionalEnv(t *testing.T) {
 	t.Setenv("QUASAR_WEB_SEARCH_CITY", "")
 	t.Setenv("QUASAR_WEB_SEARCH_TZ", "")
 	cfg := config{LLMAPI: "chatgpt", LLMModel: "account-model"}
-	cfg.AssistantTools.Timezone = "Europe/Berlin"
+	cfg.AssistantTools.Timezone = "UTC"
 	if got := newLLMClient(cfg, "").WebSearchLocation; got != nil {
-		t.Fatalf("expected nil WebSearchLocation when env vars unset, got %+v", got)
+		t.Fatalf("expected nil WebSearchLocation when env vars unset and tz is UTC, got %+v", got)
+	}
+	cfg.AssistantTools.Timezone = ""
+	if got := newLLMClient(cfg, "").WebSearchLocation; got != nil {
+		t.Fatalf("expected nil WebSearchLocation when env vars and tz are empty, got %+v", got)
+	}
+
+	cfg.AssistantTools.Timezone = "Europe/Berlin"
+	got := newLLMClient(cfg, "").WebSearchLocation
+	if got["type"] != "approximate" || got["timezone"] != "Europe/Berlin" || got["country"] != "" || got["city"] != "" {
+		t.Fatalf("expected timezone-only approximate WebSearchLocation fallback, got %+v", got)
 	}
 
 	t.Setenv("QUASAR_WEB_SEARCH_COUNTRY", "DE")
 	t.Setenv("QUASAR_WEB_SEARCH_CITY", "Berlin")
-	got := newLLMClient(cfg, "").WebSearchLocation
+	got = newLLMClient(cfg, "").WebSearchLocation
 	if got["type"] != "approximate" || got["country"] != "DE" || got["city"] != "Berlin" || got["timezone"] != "Europe/Berlin" {
 		t.Fatalf("unexpected WebSearchLocation with fallback tz: %+v", got)
 	}

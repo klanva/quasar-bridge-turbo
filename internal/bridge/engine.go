@@ -17,7 +17,7 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/webaddress"
 )
 
-const defaultSystemPrompt = "Ты голосовой помощник пользователя. Отвечай по-русски, кратко и по существу, обычно до трёх предложений. Ответ будет прочитан вслух: без Markdown и служебных рассуждений. Выполняй внешние действия только доступными инструментами по явному запросу пользователя. Не заявляй о выполнении действий без успешного результата инструмента; если инструмента нет, прямо скажи об этом. Для Home Assistant есть отдельный обработчик умного дома."
+const defaultSystemPrompt = "Ты голосовой помощник пользователя. Отвечай по-русски, кратко и по существу, обычно до трёх предложений. Ответ будет прочитан вслух: без Markdown и служебных рассуждений. Если нужен веб-поиск, делай не более одного короткого поискового запроса и сразу отвечай по результатам без повторных поисков. Выполняй внешние действия только доступными инструментами по явному запросу пользователя. Не заявляй о выполнении действий без успешного результата инструмента; если инструмента нет, прямо скажи об этом. Для Home Assistant есть отдельный обработчик умного дома."
 
 type Completer interface {
 	Complete(context.Context, []llm.Message, bool) (string, error)
@@ -133,6 +133,13 @@ func (e *Engine) PreviewRoute(ctx context.Context, text string) RouteDecision {
 			}
 		}
 		return d
+	}
+	if snap := e.dialogue().View(ctx); len(snap.Messages) > 0 && dialogue.IsFollowup(text) && snap.Route != "" {
+		route := snap.Route
+		if route == "home" && e.Home == nil {
+			return RouteDecision{Route: "yandex", Source: "home_disabled"}
+		}
+		return RouteDecision{Route: route, Source: "dialogue"}
 	}
 	if !p.classifierEnabled {
 		route := p.defaultRoute
@@ -339,7 +346,8 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	// Trust dialogue_context TTL (already bounded to 120s / 3 turns / 2000 chars)
 	// so multi-turn follow-ups after a 20-30s voice reply never hit surprise amnesia.
 	attachHistory := len(snapshot.Messages) > 0
-	cacheEligible := e.AnswerCache != nil && e.Assistant == nil && !useMarkup && !attachHistory
+	standalone := !attachHistory || (!dialogue.IsFollowup(text) && !hasRussianAnaphora(text))
+	cacheEligible := e.AnswerCache != nil && e.Assistant == nil && !useMarkup && standalone
 	if cacheEligible {
 		if cached, ok := e.AnswerCache.Get(text); ok {
 			r.setModelAnswer(cached, false)

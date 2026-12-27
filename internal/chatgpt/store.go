@@ -263,6 +263,47 @@ func (s *Store) Token(ctx context.Context) (string, error) {
 	return s.TokenForAccount(ctx, nil)
 }
 
+// WarmToken triggers a non-blocking background token load/refresh when the
+// cached credential is missing, expired, or within 10 minutes of expiry.
+// Calling it on wake/connect hides OAuth round-trips behind user speech.
+func (s *Store) WarmToken(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	path, err := s.filename()
+	if err != nil || path == "" {
+		return
+	}
+	if _, ok, triggerRefresh := s.tryCachedToken(nil); ok && !triggerRefresh {
+		return
+	} else if !ok {
+		storeCacheMu.Lock()
+		e := tokenCacheFor(path)
+		if e.bgRefreshing {
+			storeCacheMu.Unlock()
+			return
+		}
+		e.bgRefreshing = true
+		storeCacheMu.Unlock()
+	}
+	go func() {
+		defer func() {
+			storeCacheMu.Lock()
+			if e := storeCaches[path]; e != nil {
+				e.bgRefreshing = false
+			}
+			storeCacheMu.Unlock()
+		}()
+		parent := ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		bgCtx, cancel := context.WithTimeout(parent, 15*time.Second)
+		defer cancel()
+		_, _ = s.refreshLocked(bgCtx, nil, 10*time.Minute)
+	}()
+}
+
 // TokenForAccount also checks that credentials still belong to the requested
 // account before using or refreshing them. A nil account accepts the current one.
 func (s *Store) TokenForAccount(ctx context.Context, account *Status) (string, error) {

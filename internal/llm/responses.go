@@ -58,11 +58,12 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	if budget < 0 {
 		return Message{}, errors.New("invalid LLM output token budget")
 	}
+	streamResponses := subscription || textDeltaFromContext(ctx) != nil
 	request := map[string]any{
-		"model": c.Model, "input": input, "stream": false,
+		"model": c.Model, "input": input, "stream": streamResponses,
 		"store": false, "max_output_tokens": budget,
 	}
-	if c.ReasoningEffort != "none" {
+	if c.ReasoningEffort != "none" && len(tools) > 0 {
 		request["include"] = []string{"reasoning.encrypted_content"}
 	}
 	if c.ReasoningEffort != "" {

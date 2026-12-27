@@ -133,7 +133,7 @@ func NewHTTPClient(cfg Config) *http.Client {
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   6,
-		IdleConnTimeout:       120 * time.Second,
+		IdleConnTimeout:       10 * time.Minute,
 		TLSHandshakeTimeout:   8 * time.Second,
 		ExpectContinueTimeout: 0,
 		TLSClientConfig: &tls.Config{
@@ -149,8 +149,8 @@ func NewHTTPClient(cfg Config) *http.Client {
 	if h2t, err := http2.ConfigureTransports(transport); err == nil {
 		// Native HTTP/2 PING frames keep the Trojan-TLS tunnel warm and detect
 		// silent NAT drops without sending periodic unauthenticated HTTP probes.
-		h2t.ReadIdleTimeout = 15 * time.Second
-		h2t.PingTimeout = 4 * time.Second
+		h2t.ReadIdleTimeout = 20 * time.Second
+		h2t.PingTimeout = 1500 * time.Millisecond
 	}
 	return &http.Client{Transport: activityRoundTripper{base: transport}}
 }
@@ -162,7 +162,7 @@ func DefaultHTTPClient() *http.Client {
 
 // StartPrewarmer performs a single startup warmup to establish the HTTP/2
 // connection and populate GlobalTunnelHealth; subsequent liveness is maintained
-// by HTTP/2 PING frames (ReadIdleTimeout=25s) with zero periodic HTTP spam.
+// by HTTP/2 PING frames (ReadIdleTimeout=20s) with zero periodic HTTP spam.
 func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) {
 	if client == nil || targetURL == "" {
 		return
@@ -224,23 +224,31 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 	}
 	go func() {
 		defer wakeWarmActive.Store(false)
-		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
-		if err != nil {
+		for attempt := range 2 {
+			reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
+			if err != nil {
+				cancel()
+				return
+			}
+			start := time.Now()
+			resp, err := client.Do(req)
+			rtt := time.Since(start)
+			if err != nil {
+				cancel()
+				recordTunnelProbe("", 0, rtt, err)
+				if attempt == 0 && ctx.Err() == nil {
+					continue
+				}
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+			lastActivityNS.Store(time.Now().UnixNano())
+			recordTunnelProbe(resp.Proto, resp.StatusCode, rtt, nil)
 			return
 		}
-		start := time.Now()
-		resp, err := client.Do(req)
-		rtt := time.Since(start)
-		if err != nil {
-			recordTunnelProbe("", 0, rtt, err)
-			return
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		lastActivityNS.Store(time.Now().UnixNano())
-		recordTunnelProbe(resp.Proto, resp.StatusCode, rtt, nil)
 	}()
 }
 

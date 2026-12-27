@@ -10,12 +10,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 )
 
 const maxStreamBytes = 2 << 20
 
+// ResponseTelemetry captures per-turn token, prompt-cache, and hosted web_search
+// telemetry extracted from OpenAI Responses SSE frames.
+type ResponseTelemetry struct {
+	InputTokens    int
+	CachedTokens   int
+	WebSearchCalls int
+	WebSearchMS    int64
+}
+
 type textDeltaKey struct{}
 type textDoneKey struct{}
+type webSearchStartKey struct{}
+type responseTelemetryKey struct{}
 
 // WithTextDelta registers an optional streaming callback invoked as output_text
 // deltas arrive over SSE. Used by sentence-streaming TTS to start speech early.
@@ -45,11 +57,47 @@ func textDoneFromContext(ctx context.Context) func() {
 	return fn
 }
 
+// WithWebSearchStart registers an optional callback invoked once when OpenAI
+// begins executing a hosted web_search call during SSE streaming.
+func WithWebSearchStart(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, webSearchStartKey{}, fn)
+}
+
+func webSearchStartFromContext(ctx context.Context) func() {
+	fn, _ := ctx.Value(webSearchStartKey{}).(func())
+	return fn
+}
+
+// WithResponseTelemetry registers an optional callback invoked on response.completed
+// with token usage, prompt-cache hits, and hosted web_search telemetry.
+func WithResponseTelemetry(ctx context.Context, fn func(ResponseTelemetry)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, responseTelemetryKey{}, fn)
+}
+
+func responseTelemetryFromContext(ctx context.Context) func(ResponseTelemetry) {
+	fn, _ := ctx.Value(responseTelemetryKey{}).(func(ResponseTelemetry))
+	return fn
+}
+
 // TextDeltaForTest exposes the registered text-delta callback for cross-package tests.
 func TextDeltaForTest(ctx context.Context) func(string) { return textDeltaFromContext(ctx) }
 
 // TextDoneForTest exposes the registered text-done callback for cross-package tests.
 func TextDoneForTest(ctx context.Context) func() { return textDoneFromContext(ctx) }
+
+// WebSearchStartForTest exposes the registered web-search-start callback for cross-package tests.
+func WebSearchStartForTest(ctx context.Context) func() { return webSearchStartFromContext(ctx) }
+
+// ResponseTelemetryForTest exposes the registered telemetry callback for cross-package tests.
+func ResponseTelemetryForTest(ctx context.Context) func(ResponseTelemetry) {
+	return responseTelemetryFromContext(ctx)
+}
 
 // EmitStreamedText delivers a precomputed or cached answer directly into the
 // context's streaming callbacks (used to trigger speculative Pre-TTS before EndOfUtt).
@@ -146,7 +194,18 @@ func isHeavySSEEvent(payload []byte) bool {
 	return false
 }
 
+type streamHooks struct {
+	onDelta          func(string)
+	onDone           func()
+	onWebSearchStart func()
+	onTelemetry      func(ResponseTelemetry)
+}
+
 func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDone func()) ([]byte, error) {
+	return readResponseStreamWithHooks(body, streamHooks{onDelta: onDelta, onDone: onDone})
+}
+
+func readResponseStreamWithHooks(body io.Reader, hooks streamHooks) ([]byte, error) {
 	limited := &io.LimitedReader{R: body, N: maxStreamBytes + 1}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxStreamBytes+1)
@@ -155,6 +214,36 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 	sseDec := jsontext.NewDecoder(&sseReader)
 	items := make(map[int]jsontext.Value)
 	first := true
+	var (
+		wsNotified    bool
+		wsFirstStart  time.Time
+		wsActiveStart time.Time
+		wsElapsed     time.Duration
+		wsCalls       int
+		wsItemCalls   int
+	)
+	recordWebSearchStart := func() {
+		now := time.Now()
+		if wsFirstStart.IsZero() {
+			wsFirstStart = now
+		}
+		if wsActiveStart.IsZero() {
+			wsActiveStart = now
+		}
+		if !wsNotified {
+			wsNotified = true
+			if hooks.onWebSearchStart != nil {
+				hooks.onWebSearchStart()
+			}
+		}
+	}
+	recordWebSearchCompleted := func() {
+		wsCalls++
+		if !wsActiveStart.IsZero() {
+			wsElapsed += time.Since(wsActiveStart)
+			wsActiveStart = time.Time{}
+		}
+	}
 	consume := func() ([]byte, error) {
 		if data.Len() == 0 {
 			return nil, nil
@@ -165,7 +254,7 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 			return nil, errors.New("LLM response stream not completed")
 		}
 		// Zero-reflection fast path for the 95%+ high-frequency SSE events
-		// (deltas, output_text.done, and intermediate progress frames).
+		// (deltas, output_text.done, web_search lifecycle, and progress frames).
 		if bytes.Contains(payload, sseDeltaNeedle) {
 			evType, delta, ok := extractSSEDeltaFast(sseDec, &sseReader, payload)
 			if !ok {
@@ -174,8 +263,8 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 			}
 			if evType == "response.output_text.delta" {
 				data.Reset()
-				if onDelta != nil && delta != "" {
-					onDelta(delta)
+				if hooks.onDelta != nil && delta != "" {
+					hooks.onDelta(delta)
 				}
 				return nil, nil
 			}
@@ -187,8 +276,8 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 			}
 			if evType == "response.output_text.done" {
 				data.Reset()
-				if onDone != nil {
-					onDone()
+				if hooks.onDone != nil {
+					hooks.onDone()
 				}
 				return nil, nil
 			}
@@ -199,6 +288,14 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 				return nil, errors.New("invalid LLM response stream")
 			}
 			switch evType {
+			case "response.web_search_call.in_progress", "response.web_search_call.searching":
+				data.Reset()
+				recordWebSearchStart()
+				return nil, nil
+			case "response.web_search_call.completed":
+				data.Reset()
+				recordWebSearchCompleted()
+				return nil, nil
 			case "response.output_text.delta", "response.output_text.done", "response.output_item.done", "response.completed", "response.failed", "error", "response.incomplete":
 				// Fall through to full handler below.
 			default:
@@ -221,15 +318,23 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 		switch event.Type {
 		case "response.output_text.delta":
 			data.Reset()
-			if onDelta != nil && event.Delta != "" {
-				onDelta(event.Delta)
+			if hooks.onDelta != nil && event.Delta != "" {
+				hooks.onDelta(event.Delta)
 			}
 			return nil, nil
 		case "response.output_text.done":
 			data.Reset()
-			if onDone != nil {
-				onDone()
+			if hooks.onDone != nil {
+				hooks.onDone()
 			}
+			return nil, nil
+		case "response.web_search_call.in_progress", "response.web_search_call.searching":
+			data.Reset()
+			recordWebSearchStart()
+			return nil, nil
+		case "response.web_search_call.completed":
+			data.Reset()
+			recordWebSearchCompleted()
 			return nil, nil
 		case "response.output_item.done":
 			itemCopy := bytes.Clone(event.Item)
@@ -243,6 +348,9 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 			if _, duplicate := items[*event.OutputIndex]; duplicate {
 				return nil, errors.New("invalid LLM response stream")
 			}
+			if item.Type == "web_search_call" {
+				wsItemCalls++
+			}
 			items[*event.OutputIndex] = itemCopy
 			return nil, nil
 		case "response.completed":
@@ -250,6 +358,50 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 			data.Reset()
 			if len(respCopy) == 0 || string(respCopy) == "null" {
 				return nil, errors.New("invalid LLM response stream")
+			}
+			emitTelemetry := func(finalResp []byte) {
+				if hooks.onTelemetry == nil {
+					return
+				}
+				var meta struct {
+					Usage struct {
+						InputTokens        int `json:"input_tokens"`
+						InputTokensDetails struct {
+							CachedTokens int `json:"cached_tokens"`
+						} `json:"input_tokens_details"`
+					} `json:"usage"`
+					Output []struct {
+						Type string `json:"type"`
+					} `json:"output"`
+				}
+				_ = json.Unmarshal(finalResp, &meta)
+				calls := wsCalls
+				if calls == 0 {
+					if wsItemCalls > 0 {
+						calls = wsItemCalls
+					} else {
+						for _, out := range meta.Output {
+							if out.Type == "web_search_call" {
+								calls++
+							}
+						}
+					}
+					if calls == 0 && !wsFirstStart.IsZero() {
+						calls = 1
+					}
+				}
+				elapsed := wsElapsed
+				if !wsActiveStart.IsZero() {
+					elapsed += time.Since(wsActiveStart)
+				} else if elapsed == 0 && !wsFirstStart.IsZero() {
+					elapsed = time.Since(wsFirstStart)
+				}
+				hooks.onTelemetry(ResponseTelemetry{
+					InputTokens:    meta.Usage.InputTokens,
+					CachedTokens:   meta.Usage.InputTokensDetails.CachedTokens,
+					WebSearchCalls: calls,
+					WebSearchMS:    elapsed.Milliseconds(),
+				})
 			}
 			if len(items) > 0 {
 				var response map[string]jsontext.Value
@@ -274,9 +426,15 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 					if err != nil {
 						return nil, errors.New("invalid LLM response stream")
 					}
-					return json.Marshal(response)
+					merged, err := json.Marshal(response)
+					if err != nil {
+						return nil, errors.New("invalid LLM response stream")
+					}
+					emitTelemetry(merged)
+					return merged, nil
 				}
 			}
+			emitTelemetry(respCopy)
 			return respCopy, nil
 		case "response.failed", "error":
 			coded := chatGPTErrorCode(payload)

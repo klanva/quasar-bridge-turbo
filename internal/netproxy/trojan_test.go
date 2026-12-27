@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,5 +103,39 @@ func TestWarmOnWakeSkipsWhenFreshAndWarmsWhenIdle(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected 1 wake warmup when idle, got %d", hits.Load())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWarmOnWakeRetriesOnceOnTransportError(t *testing.T) {
+	var attempts atomic.Int32
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if attempts.Add(1) == 1 {
+			return nil, errors.New("stale connection")
+		}
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Proto:      "HTTP/2.0",
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})}
+	lastActivityNS.Store(time.Now().Add(-5 * time.Minute).UnixNano())
+	WarmOnWake(t.Context(), hc, "https://api.openai.com/v1/models", 10*time.Second)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if attempts.Load() >= 2 && !wakeWarmActive.Load() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 warmup attempts (initial + 1 retry), got %d", attempts.Load())
+	}
+	if h := GlobalTunnelHealth(); !h.OK || h.Status != http.StatusUnauthorized {
+		t.Fatalf("unexpected tunnel health after retry: %+v", h)
 	}
 }

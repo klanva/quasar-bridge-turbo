@@ -42,6 +42,12 @@ func webSearchLocationFromEnv(fallbackTZ string) map[string]string {
 	country := strings.TrimSpace(os.Getenv("QUASAR_WEB_SEARCH_COUNTRY"))
 	city := strings.TrimSpace(os.Getenv("QUASAR_WEB_SEARCH_CITY"))
 	tz := strings.TrimSpace(os.Getenv("QUASAR_WEB_SEARCH_TZ"))
+	if tz == "" {
+		fb := strings.TrimSpace(fallbackTZ)
+		if fb != "" && !strings.EqualFold(fb, "UTC") {
+			tz = fb
+		}
+	}
 	if country == "" && city == "" && tz == "" {
 		return nil
 	}
@@ -51,9 +57,6 @@ func webSearchLocationFromEnv(fallbackTZ string) map[string]string {
 	}
 	if city != "" {
 		loc["city"] = city
-	}
-	if tz == "" {
-		tz = strings.TrimSpace(fallbackTZ)
 	}
 	if tz != "" {
 		loc["timezone"] = tz

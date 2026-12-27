@@ -25,9 +25,10 @@ import (
 const (
 	firstSentenceMinRunes  = 4
 	nextSentenceMinRunes   = 18
-	firstClauseMinRunes    = 11
-	firstWordFallbackRunes = 20
+	firstClauseMinRunes    = 10
+	firstWordFallbackRunes = 15
 	earlyKeepaliveInterval = 4 * time.Second
+	defaultTTSWatchdog     = 2500 * time.Millisecond
 )
 
 // Word-boundary regexes for live web-search intent. Using explicit boundaries
@@ -203,10 +204,35 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 	runes := 0
 	clauseCut := -1
 	wordCut := -1
+	parenDepth := 0
+	bracketDepth := 0
+	boldCount := 0
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		next := i + size
 		runes++
+		switch r {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '*':
+			if next < len(s) && s[next] == '*' {
+				boldCount++
+				i = next + 1
+				runes++
+				continue
+			}
+		}
+		balanced := parenDepth == 0 && bracketDepth == 0 && boldCount%2 == 0
 		if runes >= minRunes {
 			if r == '\n' {
 				return next
@@ -240,27 +266,32 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 					}
 					break
 				}
-				// Period requires following whitespace so domains/decimals/abbreviations don't split mid-token.
 				if end < len(s) {
 					after, _ := utf8.DecodeRuneInString(s[end:])
 					if unicode.IsSpace(after) && !isDotFalseBoundary(s, i) {
 						return end
 					}
+				} else if isFirst && balanced && clauseCut < 0 && isSafeCyrillicSentenceDot(s, i) {
+					// A >=3-letter Cyrillic word followed by '.' cannot be a domain, decimal, or initial.
+					return end
 				}
 			}
 		}
-		if isFirst && runes >= firstClauseMinRunes && clauseCut < 0 {
+		if isFirst && balanced && runes >= firstClauseMinRunes && clauseCut < 0 {
 			if r == ',' || r == ';' || r == ':' || r == '—' {
 				if next < len(s) {
 					after, _ := utf8.DecodeRuneInString(s[next:])
 					if unicode.IsSpace(after) {
 						clauseCut = next
 					}
+				} else if !isPrecededByDigit(s, i) {
+					// Emit clause punctuation immediately at end-of-buffer unless after a digit (e.g. "3,14", "12:30").
+					clauseCut = next
 				}
 			}
 		}
-		if isFirst && runes >= firstWordFallbackRunes && wordCut < 0 && unicode.IsSpace(r) {
-			if !endsWithDanglingWord(s[:i]) {
+		if isFirst && balanced && runes >= firstWordFallbackRunes && wordCut < 0 && unicode.IsSpace(r) {
+			if !endsWithDanglingWord(s[:i]) && !endsWithBareNumber(s[:i]) {
 				wordCut = i
 			}
 		}
@@ -273,6 +304,43 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 		return wordCut
 	}
 	return -1
+}
+
+func isPrecededByDigit(s string, idx int) bool {
+	if idx <= 0 {
+		return false
+	}
+	prev, _ := utf8.DecodeLastRuneInString(s[:idx])
+	return unicode.IsDigit(prev)
+}
+
+func endsWithBareNumber(prefix string) bool {
+	trimmed := strings.TrimRightFunc(prefix, unicode.IsSpace)
+	if trimmed == "" {
+		return false
+	}
+	last, _ := utf8.DecodeLastRuneInString(trimmed)
+	return unicode.IsDigit(last)
+}
+
+func isSafeCyrillicSentenceDot(s string, dotIdx int) bool {
+	if isDotFalseBoundary(s, dotIdx) {
+		return false
+	}
+	start := dotIdx
+	cyrRunes := 0
+	for start > 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:start])
+		if !unicode.IsLetter(r) {
+			break
+		}
+		if !unicode.In(r, unicode.Cyrillic) {
+			return false
+		}
+		cyrRunes++
+		start -= size
+	}
+	return cyrRunes >= 3
 }
 
 func endsWithDanglingWord(prefix string) bool {
@@ -336,6 +404,52 @@ func (n *Native) sendTtsGenerate(ctx context.Context, ttsID, text string, whispe
 		return err
 	}
 	return n.up(ctx, websocket.MessageBinary, b)
+}
+
+func (n *Native) ttsWatchdog() time.Duration {
+	if n.ttsWatchdogTimeout > 0 {
+		return n.ttsWatchdogTimeout
+	}
+	return defaultTTSWatchdog
+}
+
+// armTTSWatchdog monitors an active TtsGenerate for TtsSpeak arrival; if Yandex
+// UniProxy stalls silently beyond the watchdog timeout, cancels the stale ID
+// and retries once with a fresh ttsID so the speaker never hangs silently.
+func (n *Native) armTTSWatchdog(p *nativeRequest, ttsID, text string, whisper bool) {
+	timeout := n.ttsWatchdog()
+	if timeout <= 0 || ttsID == "" || strings.TrimSpace(text) == "" {
+		return
+	}
+	n.wg.Go(func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		n.mu.Lock()
+		if p.canceled || p.ctx.Err() != nil || p.ttsID != ttsID || p.ttsSpeakID == ttsID || p.ttsRetriedID == ttsID {
+			n.mu.Unlock()
+			return
+		}
+		delete(n.tts, ttsID)
+		retryID := newID()
+		p.ttsID = retryID
+		p.ttsRetriedID = retryID
+		if p.cueCaptureID == ttsID {
+			p.cueCaptureID = retryID
+		}
+		n.tts[retryID] = p
+		n.mu.Unlock()
+
+		slog.Warn("native_tts_watchdog_retry", "request", requestTag(p.id), "timeout_ms", timeout.Milliseconds())
+		_ = n.sendCancel(p.ctx, ttsID)
+		if err := n.sendTtsGenerate(p.ctx, retryID, text, whisper); err != nil {
+			p.cancel()
+		}
+	})
 }
 
 // abortOpenStream cleanly closes an opened IsStreaming response (e.g. if the
@@ -469,7 +583,9 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 			if err := n.sendTtsGenerate(p.ctx, ttsID, chunk, whisper); err != nil {
 				n.abortOpenStream(p)
 				p.cancel()
+				return
 			}
+			n.armTTSWatchdog(p, ttsID, chunk, whisper)
 		})
 		return
 	}
@@ -505,23 +621,59 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 			if err := n.sendTtsGenerate(p.ctx, ttsID, merged, whisper); err != nil {
 				n.abortOpenStream(p)
 				p.cancel()
+				return
 			}
+			n.armTTSWatchdog(p, ttsID, merged, whisper)
 		})
 		return
 	}
 	if p.ttsInFlight {
-		if p.audioStarted && p.nextTTSID == "" && len(p.ttsQueue) == 0 {
-			nextID := newID()
-			p.nextTTSID = nextID
-			n.tts[nextID] = p
-			whisper := p.inputWhisper
-			n.mu.Unlock()
-			n.wg.Go(func() {
-				if err := n.sendTtsGenerate(p.ctx, nextID, chunk, whisper); err != nil {
-					p.clearNextTTS(n, nextID)
+		if p.nextTTSID == "" {
+			if p.audioStarted && len(p.ttsQueue) == 0 {
+				nextID := newID()
+				p.nextTTSID = nextID
+				n.tts[nextID] = p
+				whisper := p.inputWhisper
+				n.mu.Unlock()
+				n.wg.Go(func() {
+					if err := n.sendTtsGenerate(p.ctx, nextID, chunk, whisper); err != nil {
+						p.clearNextTTS(n, nextID)
+					}
+				})
+				return
+			}
+			if !p.audioStarted {
+				p.ttsQueue = append(p.ttsQueue, chunk)
+				queuedRunes := 0
+				for _, q := range p.ttsQueue {
+					queuedRunes += utf8.RuneCountInString(q)
 				}
-			})
-			return
+				if queuedRunes >= 45 {
+					merged := strings.Join(p.ttsQueue, " ")
+					p.ttsQueue = nil
+					nextID := newID()
+					p.nextTTSID = nextID
+					n.tts[nextID] = p
+					whisper := p.inputWhisper
+					ready := p.streamReady
+					n.mu.Unlock()
+					n.wg.Go(func() {
+						if ready != nil {
+							select {
+							case <-ready:
+							case <-p.ctx.Done():
+								return
+							}
+						}
+						if err := n.sendTtsGenerate(p.ctx, nextID, merged, whisper); err != nil {
+							p.clearNextTTS(n, nextID)
+						}
+					})
+					return
+				}
+				n.mu.Unlock()
+				return
+			}
 		}
 		p.ttsQueue = append(p.ttsQueue, chunk)
 		n.mu.Unlock()
@@ -532,11 +684,21 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 	p.ttsInFlight = true
 	n.tts[ttsID] = p
 	whisper := p.inputWhisper
+	ready := p.streamReady
 	n.mu.Unlock()
 	n.wg.Go(func() {
+		if ready != nil {
+			select {
+			case <-ready:
+			case <-p.ctx.Done():
+				return
+			}
+		}
 		if err := n.sendTtsGenerate(p.ctx, ttsID, chunk, whisper); err != nil {
 			p.cancel()
+			return
 		}
+		n.armTTSWatchdog(p, ttsID, chunk, whisper)
 	})
 }
 
@@ -566,7 +728,15 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 	p.llmFinished = true
 	if tail != "" {
 		if p.ttsInFlight {
-			if p.audioStarted && p.nextTTSID == "" && len(p.ttsQueue) == 0 {
+			if p.nextTTSID == "" {
+				var nextText string
+				if len(p.ttsQueue) > 0 {
+					p.ttsQueue = append(p.ttsQueue, tail)
+					nextText = strings.Join(p.ttsQueue, " ")
+					p.ttsQueue = nil
+				} else {
+					nextText = tail
+				}
 				nextID := newID()
 				p.nextTTSID = nextID
 				n.tts[nextID] = p
@@ -574,7 +744,7 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 				n.mu.Unlock()
 				n.serverMu.Unlock()
 				n.wg.Go(func() {
-					if err := n.sendTtsGenerate(p.ctx, nextID, tail, whisper); err != nil {
+					if err := n.sendTtsGenerate(p.ctx, nextID, nextText, whisper); err != nil {
 						p.clearNextTTS(n, nextID)
 					}
 				})
@@ -597,7 +767,27 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 		whisper := p.inputWhisper
 		n.mu.Unlock()
 		n.serverMu.Unlock()
-		return n.sendTtsGenerate(p.ctx, ttsID, tail, whisper)
+		if err := n.sendTtsGenerate(p.ctx, ttsID, tail, whisper); err != nil {
+			return err
+		}
+		n.armTTSWatchdog(p, ttsID, tail, whisper)
+		return nil
+	}
+	if len(p.ttsQueue) > 0 && p.ttsInFlight && p.nextTTSID == "" {
+		merged := strings.Join(p.ttsQueue, " ")
+		p.ttsQueue = nil
+		nextID := newID()
+		p.nextTTSID = nextID
+		n.tts[nextID] = p
+		whisper := p.inputWhisper
+		n.mu.Unlock()
+		n.serverMu.Unlock()
+		n.wg.Go(func() {
+			if err := n.sendTtsGenerate(p.ctx, nextID, merged, whisper); err != nil {
+				p.clearNextTTS(n, nextID)
+			}
+		})
+		return nil
 	}
 	if len(p.ttsQueue) > 0 && !p.ttsInFlight {
 		merged := strings.Join(p.ttsQueue, " ")
@@ -609,7 +799,11 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 		whisper := p.inputWhisper
 		n.mu.Unlock()
 		n.serverMu.Unlock()
-		return n.sendTtsGenerate(p.ctx, ttsID, merged, whisper)
+		if err := n.sendTtsGenerate(p.ctx, ttsID, merged, whisper); err != nil {
+			return err
+		}
+		n.armTTSWatchdog(p, ttsID, merged, whisper)
+		return nil
 	}
 	if p.ttsInFlight {
 		n.mu.Unlock()

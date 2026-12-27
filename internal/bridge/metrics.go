@@ -23,6 +23,8 @@ type TurnMetric struct {
 	Route          string    `json:"route"`
 	Model          string    `json:"model,omitempty"`
 	WebSearch      bool      `json:"web_search"`
+	WebSearchMS    int64     `json:"web_search_ms,omitempty"`
+	CachedTokens   int       `json:"cached_tokens,omitempty"`
 	StreamingTTS   bool      `json:"streaming_tts"`
 	SpeculativeHit bool      `json:"speculative_hit"`
 	DecideMS       int64     `json:"decide_ms"`

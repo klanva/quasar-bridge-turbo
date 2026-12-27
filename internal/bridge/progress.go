@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -83,7 +84,12 @@ func (n *Native) progress(p *nativeRequest) func() {
 			}
 		}
 	})
-	return func() { close(stop); <-done }
+	var stopOnce sync.Once
+	cancelSignal := func() { stopOnce.Do(func() { close(stop) }) }
+	n.mu.Lock()
+	p.stopProgress = cancelSignal
+	n.mu.Unlock()
+	return func() { cancelSignal(); <-done }
 }
 func (p *nativeRequest) applicationID() string {
 	if id := p.request.GetHeader().GetRequestId(); id != "" {

@@ -70,7 +70,7 @@ func TestSentenceSplitterFirstTokenImmediateAndWordFallback(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected 1 early word-boundary chunk, got %q", got)
 	}
-	if got[0] != "Чтобы ускорить загрузку" {
+	if got[0] != "Чтобы ускорить" {
 		t.Fatalf("unexpected word-boundary chunk: %q", got[0])
 	}
 }

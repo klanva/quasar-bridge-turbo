@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"math"
 	"slices"
 
 	opus "github.com/skrashevich/go-opus"
 )
+
+const earlyWhisperThresholdBytes = 4096
 
 // Experimental acoustic heuristic calibrated on this speaker. No audio is
 // written to disk or sent to an additional service. Unknown input stays normal.
@@ -18,7 +21,9 @@ func (n *Native) collectWhisperAudio(data []byte) {
 	}
 	stream := int64(binary.BigEndian.Uint32(data[:4]))
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	var launchReq *nativeRequest
+	var rawSnap []byte
+	var done chan struct{}
 	for _, p := range n.requests {
 		if p.canceled || p.ctx.Err() != nil {
 			p.audioInput = nil
@@ -31,11 +36,36 @@ func (n *Native) collectWhisperAudio(data []byte) {
 		if len(p.audioInput)+len(data)-4 > 192*1024 {
 			p.audioInput = nil
 			p.audioInputDone = true
+			n.mu.Unlock()
 			return
 		}
 		p.audioInput = append(p.audioInput, data[4:]...)
+		if len(p.audioInput) >= earlyWhisperThresholdBytes && p.whisperDone == nil && !p.started {
+			done = make(chan struct{})
+			p.whisperDone = done
+			rawSnap = append([]byte(nil), p.audioInput...)
+			launchReq = p
+		}
+		n.mu.Unlock()
+		if launchReq != nil {
+			n.wg.Go(func() {
+				defer close(done)
+				pcm, decErr := decodeWhisperOpus(rawSnap)
+				if decErr == nil {
+					m := acousticWhisper(pcm)
+					n.mu.Lock()
+					launchReq.inputWhisper = m.Whisper
+					if m.Active >= 35 {
+						launchReq.whisperEarlyDone = true
+					}
+					n.mu.Unlock()
+					slog.Info("acoustic_whisper_early", "request", requestTag(launchReq.id), "whisper", m.Whisper, "active_frames", m.Active)
+				}
+			})
+		}
 		return
 	}
+	n.mu.Unlock()
 }
 
 func decodeWhisperOpus(b []byte) (pcm []float32, err error) {

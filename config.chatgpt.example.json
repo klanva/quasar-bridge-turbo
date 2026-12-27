@@ -4,7 +4,7 @@
   "llm_api": "chatgpt",
   "llm_model": "your-account-model",
   "llm_chatgpt_auth_file": "/data/opt/quasar-bridge/chatgpt-auth.json",
-  "llm_reasoning_effort": "low",
+  "llm_reasoning_effort": "none",
   "local_progress": {
     "enabled": true
   }
