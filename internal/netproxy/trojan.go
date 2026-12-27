@@ -1,0 +1,356 @@
+package netproxy
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/http2"
+)
+
+// TunnelHealth summarizes the Trojan-TLS / HTTP/2 outbound transport state
+// without issuing extra probe traffic.
+type TunnelHealth struct {
+	Enabled   bool      `json:"enabled"`
+	Addr      string    `json:"addr,omitempty"`
+	Proto     string    `json:"proto,omitempty"`
+	Status    int       `json:"status,omitempty"`
+	RTTMS     int64     `json:"rtt_ms,omitempty"`
+	OK        bool      `json:"ok"`
+	LastCheck time.Time `json:"last_check,omitzero"`
+	LastOK    time.Time `json:"last_ok,omitzero"`
+	LastError string    `json:"last_error,omitempty"`
+}
+
+var (
+	tunnelHealthMu sync.Mutex
+	tunnelHealth   TunnelHealth
+	lastActivityNS atomic.Int64
+	wakeWarmActive atomic.Bool
+)
+
+type activityRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (a activityRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := a.base.RoundTrip(req)
+	if err == nil {
+		lastActivityNS.Store(time.Now().UnixNano())
+	}
+	return resp, err
+}
+
+// GlobalTunnelHealth returns the latest recorded outbound tunnel health snapshot.
+func GlobalTunnelHealth() TunnelHealth {
+	tunnelHealthMu.Lock()
+	defer tunnelHealthMu.Unlock()
+	return tunnelHealth
+}
+
+func updateTunnelConfig(cfg Config) {
+	tunnelHealthMu.Lock()
+	defer tunnelHealthMu.Unlock()
+	tunnelHealth.Enabled = cfg.Addr != "" && cfg.Password != ""
+	if tunnelHealth.Enabled {
+		tunnelHealth.Addr = cfg.Addr
+	}
+}
+
+func recordTunnelProbe(proto string, status int, rtt time.Duration, err error) {
+	now := time.Now().UTC()
+	tunnelHealthMu.Lock()
+	defer tunnelHealthMu.Unlock()
+	tunnelHealth.LastCheck = now
+	tunnelHealth.RTTMS = rtt.Milliseconds()
+	if err != nil {
+		tunnelHealth.OK = false
+		tunnelHealth.LastError = err.Error()
+		return
+	}
+	tunnelHealth.Proto = proto
+	tunnelHealth.Status = status
+	tunnelHealth.OK = true
+	tunnelHealth.LastOK = now
+	tunnelHealth.LastError = ""
+}
+
+// Config configures a native Trojan-over-TLS outbound dialer for LLM/ChatGPT HTTP clients.
+// Yandex UniProxy WebSocket connections never use this client and stay direct.
+type Config struct {
+	Addr     string
+	Password string
+	SNI      string
+	Insecure bool
+}
+
+// ConfigFromEnv reads QUASAR_TROJAN_* settings. Empty Addr disables Trojan mode.
+func ConfigFromEnv() Config {
+	addr := strings.TrimSpace(os.Getenv("QUASAR_TROJAN_ADDR"))
+	if addr == "" {
+		return Config{}
+	}
+	sni := strings.TrimSpace(os.Getenv("QUASAR_TROJAN_SNI"))
+	if sni == "" {
+		if host, _, err := net.SplitHostPort(addr); err == nil {
+			sni = host
+		}
+	}
+	return Config{
+		Addr:     addr,
+		Password: strings.TrimSpace(os.Getenv("QUASAR_TROJAN_PASSWORD")),
+		SNI:      sni,
+		Insecure: os.Getenv("QUASAR_TROJAN_INSECURE") == "1",
+	}
+}
+
+// NewHTTPClient builds a tuned HTTP/2 keep-alive client. When cfg.Addr is set,
+// all connections are tunneled natively over Trojan-TLS with zero external proxy hops.
+func NewHTTPClient(cfg Config) *http.Client {
+	updateTunnelConfig(cfg)
+	dialer := &net.Dialer{
+		Timeout:       6 * time.Second,
+		KeepAlive:     20 * time.Second,
+		FallbackDelay: -1, // Disable Happy Eyeballs IPv6 delay on IPv4-only speakers.
+	}
+	innerCache := tls.NewLRUClientSessionCache(32)
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   6,
+		IdleConnTimeout:       120 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ExpectContinueTimeout: 0,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ClientSessionCache: innerCache,
+		},
+	}
+	if cfg.Addr != "" && cfg.Password != "" {
+		td := newTrojanDialer(cfg, dialer)
+		transport.Proxy = nil
+		transport.DialContext = td.DialContext
+	}
+	if h2t, err := http2.ConfigureTransports(transport); err == nil {
+		// Native HTTP/2 PING frames keep the Trojan-TLS tunnel warm and detect
+		// silent NAT drops without sending periodic unauthenticated HTTP probes.
+		h2t.ReadIdleTimeout = 20 * time.Second
+		h2t.PingTimeout = 5 * time.Second
+	}
+	return &http.Client{Transport: activityRoundTripper{base: transport}}
+}
+
+// DefaultHTTPClient returns a tuned client configured from QUASAR_TROJAN_* if present.
+func DefaultHTTPClient() *http.Client {
+	return NewHTTPClient(ConfigFromEnv())
+}
+
+// StartPrewarmer performs a single startup warmup to establish the HTTP/2
+// connection and populate GlobalTunnelHealth; subsequent liveness is maintained
+// by HTTP/2 PING frames (ReadIdleTimeout=25s) with zero periodic HTTP spam.
+func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) {
+	if client == nil || targetURL == "" {
+		return
+	}
+	probe := func() bool {
+		reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
+		if err != nil {
+			recordTunnelProbe("", 0, 0, err)
+			return false
+		}
+		start := time.Now()
+		resp, err := client.Do(req)
+		rtt := time.Since(start)
+		if err != nil {
+			recordTunnelProbe("", 0, rtt, err)
+			slog.Debug("llm_prewarm_failed", "error", err)
+			return false
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		lastActivityNS.Store(time.Now().UnixNano())
+		recordTunnelProbe(resp.Proto, resp.StatusCode, rtt, nil)
+		slog.Debug("llm_prewarm_ok", "status", resp.StatusCode, "proto", resp.Proto, "rtt_ms", rtt.Milliseconds())
+		return true
+	}
+	go func() {
+		// Short initial delay so startup/Wi-Fi settles, then warm up once (with
+		// bounded boot retry only if the first attempt fails).
+		delays := []time.Duration{1500 * time.Millisecond, 5 * time.Second, 15 * time.Second}
+		for _, delay := range delays {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if probe() {
+				return
+			}
+		}
+	}()
+}
+
+// WarmOnWake asynchronously re-establishes an idle HTTP/2 tunnel when VoiceInput
+// arrives after idleAfter of inactivity, hiding cold TCP/TLS handshakes behind
+// the user's own speech with zero periodic background traffic.
+func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idleAfter time.Duration) {
+	if client == nil || targetURL == "" {
+		return
+	}
+	if last := lastActivityNS.Load(); last > 0 && time.Since(time.Unix(0, last)) < idleAfter {
+		return
+	}
+	if !wakeWarmActive.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer wakeWarmActive.Store(false)
+		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
+		if err != nil {
+			return
+		}
+		start := time.Now()
+		resp, err := client.Do(req)
+		rtt := time.Since(start)
+		if err != nil {
+			recordTunnelProbe("", 0, rtt, err)
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		lastActivityNS.Store(time.Now().UnixNano())
+		recordTunnelProbe(resp.Proto, resp.StatusCode, rtt, nil)
+	}()
+}
+
+type trojanDialer struct {
+	addr       string
+	passHash   []byte
+	dialer     *net.Dialer
+	tlsConfig  *tls.Config
+}
+
+func newTrojanDialer(cfg Config, dialer *net.Dialer) *trojanDialer {
+	sum := sha256.Sum224([]byte(cfg.Password))
+	hashHex := make([]byte, hex.EncodedLen(len(sum)))
+	hex.Encode(hashHex, sum[:])
+	return &trojanDialer{
+		addr:     cfg.Addr,
+		passHash: hashHex,
+		dialer:   dialer,
+		tlsConfig: &tls.Config{
+			ServerName:         cfg.SNI,
+			InsecureSkipVerify: cfg.Insecure,
+			MinVersion:         tls.VersionTLS12,
+			NextProtos:         []string{"http/1.1"},
+			ClientSessionCache: tls.NewLRUClientSessionCache(16),
+		},
+	}
+}
+
+func (d *trojanDialer) DialContext(ctx context.Context, network, targetAddr string) (net.Conn, error) {
+	if !strings.HasPrefix(network, "tcp") {
+		return nil, errors.New("trojan dialer supports tcp only")
+	}
+	header, err := buildTrojanHeader(d.passHash, targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := d.dialer.DialContext(ctx, "tcp", d.addr)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	tlsConn := tls.Client(raw, d.tlsConfig.Clone())
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	return &trojanConn{
+		Conn:   tlsConn,
+		header: header,
+	}, nil
+}
+
+func buildTrojanHeader(passHash []byte, targetAddr string) ([]byte, error) {
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return nil, errors.New("invalid target port")
+	}
+	// Format: hex(SHA224(password)) + CRLF + CMD(0x01) + ATYP + ADDR + PORT(be16) + CRLF
+	buf := make([]byte, 0, len(passHash)+2+1+1+len(host)+2+2)
+	buf = append(buf, passHash...)
+	buf = append(buf, '\r', '\n', 0x01)
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			buf = append(buf, 0x01)
+			buf = append(buf, ip4...)
+		} else {
+			buf = append(buf, 0x04)
+			buf = append(buf, ip.To16()...)
+		}
+	} else {
+		if len(host) == 0 || len(host) > 255 {
+			return nil, errors.New("invalid target host")
+		}
+		buf = append(buf, 0x03, byte(len(host)))
+		buf = append(buf, host...)
+	}
+	buf = binary.BigEndian.AppendUint16(buf, uint16(portNum))
+	buf = append(buf, '\r', '\n')
+	return buf, nil
+}
+
+// trojanConn coalesces the Trojan header with the first payload write (e.g. inner TLS ClientHello)
+// into a single outer TLS record to save a round-trip write on connection setup.
+type trojanConn struct {
+	net.Conn
+	mu     sync.Mutex
+	header []byte
+}
+
+func (c *trojanConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	hdr := c.header
+	if len(hdr) > 0 {
+		c.header = nil
+		c.mu.Unlock()
+		combined := make([]byte, len(hdr)+len(p))
+		copy(combined, hdr)
+		copy(combined[len(hdr):], p)
+		n, err := c.Conn.Write(combined)
+		if n <= len(hdr) {
+			return 0, err
+		}
+		return n - len(hdr), err
+	}
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
