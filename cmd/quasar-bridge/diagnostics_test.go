@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/skrashevich/quasar-bridge/internal/bridge"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
 )
 
@@ -206,5 +207,44 @@ func TestDiagnosticsPreserveMarkupAsLogText(t *testing.T) {
 	response = diagnosticRequest(mux, "/diagnostics/download")
 	if response.Header().Get("Content-Type") != "text/plain; charset=utf-8" || !strings.HasPrefix(response.Header().Get("Content-Disposition"), "attachment;") || !strings.HasSuffix(response.Body.String(), entry) {
 		t.Fatal("download must preserve original log text as a plain text attachment")
+	}
+}
+
+func TestDiagnosticLogCircularWrapPreservesExactLines(t *testing.T) {
+	l := newDiagnosticLog(20)
+	for i := range 10 {
+		_, _ = l.Write([]byte("line" + strconv.Itoa(i) + "\n"))
+	}
+	got := l.snapshot(0)
+	if !got.Truncated || got.Cursor != 60 {
+		t.Fatalf("unexpected ring metadata: %+v", got)
+	}
+	if got.Text != "line7\nline8\nline9\n" {
+		t.Fatalf("circular wrap corrupted lines: %q", got.Text)
+	}
+	_, _ = l.Write([]byte("line10\n"))
+	inc := l.snapshot(got.Cursor)
+	if inc.Reset || inc.Text != "line10\n" {
+		t.Fatalf("incremental read after wrap failed: %+v", inc)
+	}
+}
+
+func TestDiagnosticsTuningEndpoint(t *testing.T) {
+	tuning := &bridge.RuntimeTuning{}
+	tuning.StreamingTTS.Store(true)
+	tuning.SmartWebSearch.Store(true)
+	mux := http.NewServeMux()
+	registerDiagnosticsAPI(mux, diagnosticControl{Tuning: tuning})
+
+	req := httptest.NewRequest("POST", "http://localhost:2704/diagnostics/api/tuning", strings.NewReader(`{"streaming_tts":false,"auto_whisper":true}`))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("tuning update failed: %d %s", w.Code, w.Body.String())
+	}
+	if tuning.StreamingTTS.Load() || !tuning.SmartWebSearch.Load() || !tuning.AutoWhisper.Load() {
+		t.Fatalf("tuning flags not updated cleanly: stream=%v ws=%v whisper=%v", tuning.StreamingTTS.Load(), tuning.SmartWebSearch.Load(), tuning.AutoWhisper.Load())
 	}
 }

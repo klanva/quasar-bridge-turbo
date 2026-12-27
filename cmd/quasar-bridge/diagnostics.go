@@ -33,11 +33,13 @@ var themeJS string
 //go:embed diagnostics.css
 var diagnosticsCSS string
 
-// diagnosticLog retains a bounded tail of the same JSON records sent to stderr.
+// diagnosticLog retains a bounded circular tail of the same JSON records sent to stderr.
 // It never opens configuration, identity or conversation-history files.
 type diagnosticLog struct {
 	mu      sync.Mutex
-	data    []byte
+	buf     []byte
+	head    int
+	size    int
 	limit   int
 	cursor  int64
 	run     string
@@ -46,28 +48,44 @@ type diagnosticLog struct {
 }
 
 func newDiagnosticLog(limit int) *diagnosticLog {
-	return &diagnosticLog{limit: limit, data: make([]byte, 0, limit), run: strconv.FormatInt(time.Now().UnixNano(), 36)}
+	if limit <= 0 {
+		limit = 128 << 10
+	}
+	return &diagnosticLog{limit: limit, buf: make([]byte, limit), run: strconv.FormatInt(time.Now().UnixNano(), 36)}
 }
 
 func (l *diagnosticLog) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
 	l.cursor += int64(n)
 	if n >= l.limit {
 		if n > l.limit {
 			l.partial = p[n-l.limit-1] != '\n'
-		} else if len(l.data) > 0 {
-			l.partial = l.data[len(l.data)-1] != '\n'
+		} else if l.size > 0 {
+			last := (l.head - 1 + l.limit) % l.limit
+			l.partial = l.buf[last] != '\n'
 		}
-		l.data = append(l.data[:0], p[n-l.limit:]...)
-	} else {
-		if excess := len(l.data) + n - l.limit; excess > 0 {
-			l.partial = l.data[excess-1] != '\n'
-			l.data = l.data[:copy(l.data, l.data[excess:])]
-		}
-		l.data = append(l.data, p...)
+		copy(l.buf, p[n-l.limit:])
+		l.head = 0
+		l.size = l.limit
+		return n, nil
 	}
+	if excess := l.size + n - l.limit; excess > 0 {
+		startPos := (l.head - l.size + l.limit) % l.limit
+		l.partial = l.buf[(startPos+excess-1)%l.limit] != '\n'
+		l.size = l.limit
+	} else {
+		l.size += n
+	}
+	first := copy(l.buf[l.head:], p)
+	if first < n {
+		copy(l.buf, p[first:])
+	}
+	l.head = (l.head + n) % l.limit
 	return n, nil
 }
 
@@ -84,12 +102,22 @@ type diagnosticSnapshot struct {
 func (l *diagnosticLog) snapshot(after int64) diagnosticSnapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	start := l.cursor - int64(len(l.data))
+	start := l.cursor - int64(l.size)
 	reset := after < start || after > l.cursor
 	if reset {
 		after = start
 	}
-	data := l.data[after-start:]
+	skip := int(after - start)
+	avail := l.size - skip
+	var data []byte
+	if avail > 0 {
+		data = make([]byte, avail)
+		pos := (l.head - l.size + skip + l.limit*2) % l.limit
+		first := copy(data, l.buf[pos:])
+		if first < avail {
+			copy(data[first:], l.buf[:avail-first])
+		}
+	}
 	if l.partial && after == start {
 		// An overwritten record must not appear as a complete JSON entry.
 		if i := bytes.IndexByte(data, '\n'); i >= 0 {

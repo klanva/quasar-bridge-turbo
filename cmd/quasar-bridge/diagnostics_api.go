@@ -29,6 +29,8 @@ type diagnosticControl struct {
 	ChatGPT       *panelChatGPT
 	Configuration *configurationControl
 	Engine        *bridge.Engine
+	Tuning        *bridge.RuntimeTuning
+	Metrics       *bridge.MetricsStore
 	Logs          *journal.Writer
 	MusicQueue    *assistant.MusicQueue
 	Status        func() map[string]any
@@ -60,8 +62,49 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 		state["capabilities"] = map[string]bool{
 			"query": control.Engine != nil, "decide": control.Engine != nil, "config": control.Configuration != nil,
 			"history": control.Logs != nil && control.Logs.Config().Path != "", "airplay": control.AirPlay != nil,
+			"tuning": control.Tuning != nil,
 		}
 		writeDiagnosticJSON(w, http.StatusOK, state)
+	})
+	register("POST /diagnostics/api/tuning", func(w http.ResponseWriter, r *http.Request) {
+		if control.Tuning == nil {
+			writeDiagnosticError(w, http.StatusServiceUnavailable, "Live tuning is unavailable")
+			return
+		}
+		var req struct {
+			StreamingTTS      *bool `json:"streaming_tts"`
+			SmartWebSearch    *bool `json:"smart_web_search"`
+			SpeculativeASR    *bool `json:"speculative_asr"`
+			SkipListenOnMusic *bool `json:"skip_listen_on_music"`
+			AutoWhisper       *bool `json:"auto_whisper"`
+		}
+		if !readDiagnosticJSON(w, r, &req) {
+			return
+		}
+		if req.StreamingTTS != nil {
+			control.Tuning.StreamingTTS.Store(*req.StreamingTTS)
+		}
+		if req.SmartWebSearch != nil {
+			control.Tuning.SmartWebSearch.Store(*req.SmartWebSearch)
+		}
+		if req.SpeculativeASR != nil {
+			control.Tuning.SpeculativeASR.Store(*req.SpeculativeASR)
+		}
+		if req.SkipListenOnMusic != nil {
+			control.Tuning.SkipListenOnMusic.Store(*req.SkipListenOnMusic)
+		}
+		if req.AutoWhisper != nil {
+			control.Tuning.AutoWhisper.Store(*req.AutoWhisper)
+		}
+		writeDiagnosticJSON(w, http.StatusOK, map[string]any{
+			"tuning": map[string]bool{
+				"streaming_tts":        control.Tuning.StreamingTTS.Load(),
+				"smart_web_search":     control.Tuning.SmartWebSearch.Load(),
+				"speculative_asr":      control.Tuning.SpeculativeASR.Load(),
+				"skip_listen_on_music": control.Tuning.SkipListenOnMusic.Load(),
+				"auto_whisper":         control.Tuning.AutoWhisper.Load(),
+			},
+		})
 	})
 	register("GET /diagnostics/api/config", func(w http.ResponseWriter, r *http.Request) {
 		if control.Configuration == nil {

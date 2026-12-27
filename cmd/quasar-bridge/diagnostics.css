@@ -357,3 +357,12 @@ footer { display:flex; gap:12px; border-top:1px solid var(--line); padding:22px 
 #routing-live { margin-top:14px; }
 #routing-live summary { cursor:pointer; font-size:13px; color:var(--accent); }
 #routing-live>p { margin:10px 0; }
+.turbo-pill { display:inline-flex; align-items:center; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; background:var(--tint); color:var(--muted); border:1px solid var(--line); }
+.turbo-pill.ok { color:var(--accent); border-color:var(--notice-line); }
+.turbo-pill.err { color:var(--danger); border-color:var(--danger-line); background:var(--danger-tint); }
+.turbo-facts { margin:0 0 14px; }
+.turbo-toggles { display:flex; flex-wrap:wrap; gap:10px 18px; margin-bottom:12px; }
+.turbo-toggle { display:inline-flex; align-items:center; gap:8px; font-size:13px; font-weight:600; cursor:pointer; }
+.turbo-recent { margin-top:10px; font-family:ui-monospace,Consolas,monospace; font-size:12px; line-height:1.6; }
+.turbo-row { padding:3px 0; border-bottom:1px solid var(--line); }
+.turbo-row:last-child { border-bottom:none; }

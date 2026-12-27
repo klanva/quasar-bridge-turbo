@@ -11,7 +11,7 @@ import (
 
 // Frame bytes stay in process memory. Only the detail handler decodes a copy
 // for display; forwarding and the ordinary log never serialize packet bodies.
-const packetBytesLimit = 1 << 20
+const packetBytesLimit = 128 << 10
 
 type diagnosticPacket struct {
 	data      []byte
@@ -20,7 +20,7 @@ type diagnosticPacket struct {
 
 type diagnosticPackets struct {
 	mu      sync.Mutex
-	entries [1024]diagnosticPacket
+	entries [256]diagnosticPacket
 	last    uint64
 	evicted uint64
 	size    int

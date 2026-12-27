@@ -53,6 +53,19 @@
         <section class="surface"><h3>Маршрутизация</h3><dl id="routing-state" class="detail-list"></dl><a class="text-link" href="#routing">Правила и проверка фразы</a></section>
         <section class="surface"><h3>Нейросеть</h3><p id="overview-model" class="model-name">Загрузка модели…</p><p id="overview-api" class="muted small"></p><a class="text-link" id="overview-provider-link" href="#settings" data-settings-filter="llm">Настройки модели</a></section>
       </div>
+      <section class="surface turbo-card" aria-labelledby="turbo-title">
+        <div class="section-heading"><h3 id="turbo-title">Turbo: туннель, задержка и быстрые переключатели</h3><span id="turbo-tunnel" class="turbo-pill">Туннель: —</span></div>
+        <dl id="turbo-latency" class="facts turbo-facts"><div><dt>p50 TTFT</dt><dd>—</dd></div><div><dt>p50 Первый TTS</dt><dd>—</dd></div><div><dt>Запросов / Speculative</dt><dd>—</dd></div></dl>
+        <div id="turbo-toggles" class="turbo-toggles" role="group" aria-label="Быстрые переключатели без перезапуска">
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="streaming_tts"> Streaming TTS</label>
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="smart_web_search"> Smart Web Search</label>
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="speculative_asr"> Speculative ASR</label>
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="skip_listen_on_music"> Тихая музыка (Skip Listen)</label>
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="auto_whisper"> Авто-шёпот</label>
+        </div>
+        <p id="turbo-message" class="notice" role="status" hidden></p>
+        <details id="turbo-recent-wrap" class="technical-details"><summary>Последние голосовые запросы</summary><div id="turbo-recent" class="turbo-recent muted small">Пока нет записей.</div></details>
+      </section>
       <h2 class="subheading">Сервисы станции</h2>
       <dl id="overview-state" class="facts"><div><dt>Состояние</dt><dd>Загружаем…</dd></div></dl>
       <section class="surface"><h3>Настройки Bridge</h3><p id="overview-config">Загружаем настройки…</p><a class="text-link" href="#settings">Открыть настройки</a></section>
@@ -160,7 +173,7 @@
     <section id="logs" class="page" aria-labelledby="log-title" hidden>
       <div class="section-heading"><div><h2 id="log-title">Журнал событий</h2><p class="muted small">Нажмите на строку с треугольником, чтобы увидеть поля пакета. Расшифровка доступна только в панели.</p></div><div class="actions"><button id="pause" type="button" aria-pressed="false">Приостановить обновление</button><a class="button primary" href="download" download>Скачать журнал (.txt)</a></div></div>
       <div class="log-tools"><label class="search-field"><span class="visually-hidden">Поиск в журнале</span><input id="log-search" type="search" placeholder="Найти событие, ошибку или запрос"></label><label class="level-field">Уровень<select id="log-level"><option value="">Все события</option><option value="DEBUG">Отладка</option><option value="INFO">Информация</option><option value="WARN">Предупреждения</option><option value="ERROR">Ошибки</option></select></label></div>
-      <p id="connection" class="muted small" role="status">Журнал загрузится при открытии раздела.</p><div id="log" role="region" tabindex="0" aria-label="Журнал событий Quasar Bridge"><div id="log-empty">Загружаем журнал…</div></div><p id="limit" class="muted small">Доступны события с запуска Bridge, до 1 МиБ. Файл содержит журнал, версию и текущее состояние AirPlay.</p><p class="muted small">Для разбора проблемы приложите файл к issue и укажите модель колонки, приложение и версию системы отправителя.</p>
+      <p id="connection" class="muted small" role="status">Журнал загрузится при открытии раздела.</p><div id="log" role="region" tabindex="0" aria-label="Журнал событий Quasar Bridge"><div id="log-empty">Загружаем журнал…</div></div><p id="limit" class="muted small">Доступны события с запуска Bridge, до 128 КиБ. Файл содержит журнал, версию и текущее состояние AirPlay.</p><p class="muted small">Для разбора проблемы приложите файл к issue и укажите модель колонки, приложение и версию системы отправителя.</p>
     </section>
     <footer>Quasar Bridge <span aria-hidden="true">/</span> <span id="last-updated">Ожидаем состояние колонки</span></footer>
   </main>

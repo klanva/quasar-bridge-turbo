@@ -141,6 +141,7 @@ function renderStatus(data) {
   byId("feature-state").replaceChildren(...features.map(([name, on]) => element("span", "feature" + (on ? "" : " disabled"), name + (on ? ": включено" : ": отключено"))));
   fillFacts("technical-state", [["Время работы", uptimeText(data.uptime_seconds)], ["Кадров от колонки", data.client_frames ?? "—"], ["Кадров от Яндекса", data.server_frames ?? "—"], ["Ошибок записи истории", data.conversation_log_failures ?? "—"], ["Ревизия маршрутов", data.routing_revision || "—"], ["Панель по сети", data.diagnostics?.network_access ? "Доступна" : "Только localhost"], ["Адрес панели", data.diagnostics?.address || "—"], ["Порт панели", data.diagnostics?.port ?? "—"]]);
   byId("status-json").textContent = JSON.stringify(data, null, 2);
+  renderTurbo(data);
   renderAirPlay(data.airplay);
   setQueryBusy(state.queryBusy);
   if (data.capabilities?.query === false) byId("execute-query").title = "Обработчик запросов недоступен";
@@ -148,6 +149,74 @@ function renderStatus(data) {
   byId("execute-help").textContent = data.capabilities?.query === false ? "Обработчик запросов недоступен. Проверьте состояние Bridge и повторите подключение." : "Ответы приходят без озвучивания. Воспроизведение имитируется; команды умного дома и изменения настроек выполняются.";
   byId("last-updated").textContent = "Состояние обновлено в " + new Date().toLocaleTimeString("ru-RU");
 }
+function renderTurbo(data) {
+  const pill = byId("turbo-tunnel");
+  if (!pill) return;
+  const tunnel = data.tunnel || {};
+  if (!tunnel.enabled) {
+    pill.textContent = "Туннель: прямое подключение";
+    pill.className = "turbo-pill";
+  } else if (tunnel.ok) {
+    const parts = ["Trojan OK"];
+    if (tunnel.rtt_ms) parts.push(tunnel.rtt_ms + " мс");
+    if (tunnel.proto) parts.push(tunnel.proto);
+    pill.textContent = parts.join(" · ");
+    pill.className = "turbo-pill ok";
+  } else if (tunnel.last_error) {
+    pill.textContent = "Trojan ошибка";
+    pill.title = tunnel.last_error;
+    pill.className = "turbo-pill err";
+  } else {
+    pill.textContent = "Trojan: ожидание прогрева";
+    pill.className = "turbo-pill";
+  }
+  const m = data.metrics || {};
+  const fmtMs = v => (typeof v === "number" && v > 0) ? (v + " мс") : "—";
+  fillFacts("turbo-latency", [
+    ["p50 / p95 TTFT", fmtMs(m.p50_llm_ttft_ms) + " / " + fmtMs(m.p95_llm_ttft_ms)],
+    ["p50 / p95 Первый TTS", fmtMs(m.p50_first_tts_ms) + " / " + fmtMs(m.p95_first_tts_ms)],
+    ["Запросов / Speculative", (m.total_turns ?? 0) + " / " + (m.speculative_hits ?? 0)]
+  ]);
+  const tuning = data.tuning;
+  const canTune = data.capabilities?.tuning !== false && Boolean(tuning);
+  document.querySelectorAll("[data-tuning]").forEach(input => {
+    const key = input.dataset.tuning;
+    input.disabled = !canTune || state.tuningBusy;
+    if (tuning && key in tuning) input.checked = Boolean(tuning[key]);
+  });
+  const recent = Array.isArray(m.recent) ? m.recent.slice(0, 6) : [];
+  const box = byId("turbo-recent");
+  if (!recent.length) {
+    box.replaceChildren(element("p", "muted small", "Пока нет записей голосовых запросов."));
+    return;
+  }
+  const rows = recent.map(item => {
+    const flags = [item.streaming_tts ? "Stream" : "", item.web_search ? "Web" : "", item.speculative_hit ? "Spec" : ""].filter(Boolean).join("·");
+    const ts = item.time ? new Date(item.time).toLocaleTimeString("ru-RU") : "";
+    const line = `${ts} · ${routeName(item.route)}${item.model ? " (" + item.model + ")" : ""} · TTFT ${fmtMs(item.llm_ttft_ms)} · TTS ${fmtMs(item.first_tts_ms)} · всего ${fmtMs(item.total_ms)}${flags ? " [" + flags + "]" : ""}`;
+    return element("div", "turbo-row", line);
+  });
+  box.replaceChildren(...rows);
+}
+
+async function toggleTuning(input) {
+  const key = input.dataset.tuning;
+  state.tuningBusy = true;
+  document.querySelectorAll("[data-tuning]").forEach(el => { el.disabled = true; });
+  message("turbo-message");
+  try {
+    const res = await post("api/tuning", { [key]: input.checked });
+    if (state.status) state.status.tuning = res.tuning;
+    message("turbo-message", "Переключатель применён без перезапуска.");
+  } catch (error) {
+    input.checked = !input.checked;
+    message("turbo-message", error.message, true);
+  } finally {
+    state.tuningBusy = false;
+    if (state.status) renderTurbo(state.status);
+  }
+}
+
 async function loadStatus(reportError = false) {
   if (state.statusBusy) return;
   state.statusBusy = true;
@@ -754,7 +823,7 @@ function appendLogs(data) {
     fragment.append(row.node);
   }
   let expired = 0;
-  while (expired < logState.rows.length && logState.rows[expired].start < data.cursor - 1048576) {
+  while (expired < logState.rows.length && logState.rows[expired].start < data.cursor - 131072) {
     logState.rows[expired++].node.remove();
   }
   if (expired) logState.rows.splice(0, expired);
@@ -771,7 +840,7 @@ async function loadLogs() {
     if (logState.paused) return;
     appendLogs(data);
     if (data.version) byId("version").textContent = "Версия " + data.version;
-    byId("limit").textContent = data.truncated ? "Начало журнала уже вышло за лимит 1 МиБ. Скачайте файл сейчас; полный сервисный журнал остаётся на колонке." : "Доступны события с запуска Bridge, до 1 МиБ. Файл содержит журнал, версию и текущее состояние AirPlay.";
+    byId("limit").textContent = data.truncated ? "Начало журнала уже вышло за лимит 128 КиБ. Скачайте файл сейчас; полный сервисный журнал остаётся на колонке." : "Доступны события с запуска Bridge, до 128 КиБ. Файл содержит журнал, версию и текущее состояние AirPlay.";
     byId("connection").classList.remove("error");
     byId("connection").textContent = "Обновлено в " + new Date().toLocaleTimeString("ru-RU") + ". Новые события появляются автоматически.";
   } catch (error) { if (!logState.paused) { byId("connection").classList.add("error"); byId("connection").textContent = error.message + " Панель попробует снова."; } }
@@ -797,6 +866,7 @@ function navigate() {
 }
 document.querySelector(".skip-link").addEventListener("click", event => { event.preventDefault(); byId("content").focus(); });
 byId("refresh-status").addEventListener("click", () => loadStatus(true));
+document.querySelectorAll("[data-tuning]").forEach(input => input.addEventListener("change", () => toggleTuning(input)));
 byId("refresh-config").addEventListener("click", () => { message("config-message"); loadConfig(); });
 byId("settings-search").addEventListener("input", filterSettings);
 byId("settings-form").addEventListener("submit", saveConfig);
