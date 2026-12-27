@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
+	"github.com/skrashevich/quasar-bridge/internal/wire"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,6 +18,7 @@ type Proxy struct {
 	Subscriptions *SubscriptionMonitor
 	Upstream      string
 	Observer      func(direction string, kind websocket.MessageType, data []byte)
+	FrameObserver func(direction string, kind websocket.MessageType, data []byte, frame wire.Frame)
 	NewSession    func(context.Context, Sender, Sender) Session
 }
 
@@ -25,6 +27,10 @@ type Session interface {
 	Client(context.Context, websocket.MessageType, []byte) error
 	Server(context.Context, websocket.MessageType, []byte) error
 	Close()
+}
+type frameSession interface {
+	ClientFrame(context.Context, websocket.MessageType, []byte, wire.Frame) error
+	ServerFrame(context.Context, websocket.MessageType, []byte, wire.Frame) error
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,9 +77,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer cancel()
 	var session Session
+	var nativeSession *Native
 	var trace *conversation
 	downSend := Sender(down.Write)
 	if p.Journal != nil {
+		p.Journal.EnableAsync()
 		trace = newConversation(p.Journal)
 		if p.NewSession != nil {
 			trace.initialRoute = ""
@@ -82,14 +90,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err := down.Write(ctx, k, data); err != nil {
 				return err
 			}
-			trace.server(data, true)
+			if !isRawOggAudioFrame(k, data) {
+				trace.server(data, true)
+			}
 			return nil
 		}
 	}
 	if p.NewSession != nil {
 		session = p.NewSession(ctx, up.Write, downSend)
-		if n, ok := session.(*Native); ok && trace != nil {
-			n.OnRoute = trace.route
+		if n, ok := session.(*Native); ok {
+			nativeSession = n
+			if trace != nil {
+				n.OnRoute = trace.route
+			}
 		}
 	}
 	if p.Subscriptions != nil {
@@ -98,25 +111,72 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if session != nil {
 		defer session.Close()
 	}
+	fastSession, _ := session.(frameSession)
 	copyMessages := func(dst, src *websocket.Conn, direction string) {
 		defer cancel()
+		dir := wire.ServerToClient
+		if direction == "client" {
+			dir = wire.ClientToServer
+		}
 		for {
 			kind, data, err := src.Read(ctx)
 			if err != nil {
 				return
 			}
+			rawAudio := isRawOggAudioFrame(kind, data)
+			if rawAudio {
+				if session != nil {
+					if direction == "client" {
+						if nativeSession != nil {
+							err = nativeSession.Client(ctx, kind, data)
+						} else {
+							err = session.Client(ctx, kind, data)
+						}
+					} else {
+						if nativeSession != nil {
+							err = nativeSession.Server(ctx, kind, data)
+						} else {
+							err = session.Server(ctx, kind, data)
+						}
+					}
+					if err != nil {
+						return
+					}
+					continue
+				}
+				send := Sender(dst.Write)
+				if direction == "server" {
+					send = downSend
+				}
+				if err := send(ctx, kind, data); err != nil {
+					return
+				}
+				continue
+			}
+
+			// Decode non-audio protobuf frames ONCE and share across journal, observer,
+			// subscription monitor, and native session (cuts ARM64 decode CPU ~3.5x).
+			decoded := wire.Decode(data, dir)
 			if trace != nil {
 				if direction == "client" {
-					trace.client(data)
+					trace.clientFrame(decoded)
 				} else {
-					trace.server(data, false)
+					trace.serverFrame(decoded, false)
 				}
 			}
-			if p.Observer != nil {
+			if p.FrameObserver != nil {
+				p.FrameObserver(direction, kind, data, decoded)
+			} else if p.Observer != nil {
 				p.Observer(direction, kind, data)
 			}
 			if session != nil {
-				if direction == "client" {
+				if fastSession != nil {
+					if direction == "client" {
+						err = fastSession.ClientFrame(ctx, kind, data, decoded)
+					} else {
+						err = fastSession.ServerFrame(ctx, kind, data, decoded)
+					}
+				} else if direction == "client" {
 					err = session.Client(ctx, kind, data)
 				} else {
 					err = session.Server(ctx, kind, data)
@@ -139,4 +199,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	wg.Go(func() { copyMessages(up, down, "client") })
 	wg.Go(func() { copyMessages(down, up, "server") })
 	wg.Wait()
+}
+
+// isRawOggAudioFrame identifies UniProxy binary audio stream frames ([4-byte streamID]["OggS"...])
+// so hot-path handlers skip failing protobuf unmarshals on mic/TTS audio packets.
+func isRawOggAudioFrame(k websocket.MessageType, data []byte) bool {
+	return k == websocket.MessageBinary && len(data) >= 8 &&
+		data[4] == 'O' && data[5] == 'g' && data[6] == 'g' && data[7] == 'S'
 }

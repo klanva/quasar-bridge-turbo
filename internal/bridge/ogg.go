@@ -126,6 +126,9 @@ func (o *oggSpeech) feed(b []byte) ([]byte, error) {
 			}
 		}
 		s.buffer = s.buffer[size:]
+		if len(s.buffer) == 0 {
+			s.buffer = s.buffer[:0]
+		}
 	}
 	return out, nil
 }
@@ -186,20 +189,29 @@ func (o *oggSpeech) page(packet []byte, flags byte, granule uint64) []byte {
 	binary.LittleEndian.PutUint32(b[22:], oggChecksum(b))
 	return b
 }
+var oggCRCTable = func() [256]uint32 {
+	var t [256]uint32
+	for i := range 256 {
+		r := uint32(i) << 24
+		for range 8 {
+			if r&0x80000000 != 0 {
+				r = (r << 1) ^ 0x04c11db7
+			} else {
+				r <<= 1
+			}
+		}
+		t[i] = r
+	}
+	return t
+}()
+
 func oggChecksum(b []byte) uint32 {
 	var crc uint32
 	for i, v := range b {
 		if i >= 22 && i < 26 {
 			v = 0
 		}
-		crc ^= uint32(v) << 24
-		for range 8 {
-			if crc&0x80000000 != 0 {
-				crc = (crc << 1) ^ 0x04c11db7
-			} else {
-				crc <<= 1
-			}
-		}
+		crc = (crc << 8) ^ oggCRCTable[byte(crc>>24)^v]
 	}
 	return crc
 }

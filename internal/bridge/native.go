@@ -11,11 +11,16 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	directive "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/directives"
 	request "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_request"
 	response "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_response"
+	asrproto "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/asr_result"
 	asrcommon "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/asr_result/common"
 	cancellation "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/cancel_request"
 	header "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/common/event_header"
@@ -28,15 +33,17 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
+	"github.com/skrashevich/quasar-bridge/internal/llm"
 	"github.com/skrashevich/quasar-bridge/internal/reply"
 	"github.com/skrashevich/quasar-bridge/internal/sound"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
 )
 
 type Resolution struct {
-	Route  string
-	Answer string
-	speech string // Optional TTS text with markup, separate from the displayed answer.
+	Route   string
+	Answer  string
+	speech  string // Optional TTS text with markup, separate from the displayed answer.
+	private bool
 }
 type Resolver interface {
 	Resolve(context.Context, string) (Resolution, error)
@@ -48,14 +55,76 @@ type RoutedResolver interface {
 type FallbackResolver interface {
 	Fallback(context.Context, string) (Resolution, error)
 }
+type speculativeResolver interface {
+	PreviewRoute(context.Context, string) RouteDecision
+	AllowsSpeculative() bool
+}
+
+type speculativeRun struct {
+	text     string
+	norm     string
+	decision RouteDecision
+	ctx      context.Context
+	cancel   context.CancelFunc
+	aborted  atomic.Bool
+	started  time.Time
+
+	deliveryMu sync.Mutex
+	deltas     []string
+	firstDelta time.Time
+	onDelta    func(string)
+
+	result Resolution
+	err    error
+	done   chan struct{}
+}
+
+func (s *speculativeRun) abort() {
+	s.aborted.Store(true)
+	s.cancel()
+}
+
+func (s *speculativeRun) handleDelta(delta string) {
+	if delta == "" {
+		return
+	}
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
+	if s.firstDelta.IsZero() {
+		s.firstDelta = time.Now()
+	}
+	if s.onDelta != nil {
+		s.onDelta(delta)
+		return
+	}
+	s.deltas = append(s.deltas, delta)
+}
+
+func (s *speculativeRun) attachDelta(fn func(string)) {
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
+	s.onDelta = fn
+	for _, d := range s.deltas {
+		fn(d)
+	}
+	s.deltas = nil
+}
+
+func (s *speculativeRun) firstDeltaTime() time.Time {
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
+	return s.firstDelta
+}
 
 type nativeRequest struct {
 	audioInput                      []byte
 	audioInputDone                  bool
 	inputWhisper                    bool
+	whisperDone                     chan struct{}
+	musicPlaying                    bool
 	streaming                       bool
 	listenOnStreamStart             bool
-	partial                         uint32
+	partial                         atomic.Uint32
 	responseID                      string
 	final                           bool
 	aggregateSeen                   bool
@@ -84,35 +153,107 @@ type nativeRequest struct {
 	audioStarted                    bool
 	audioStream                     uint32
 	audioWaiting                    bool
+	audioWaitGen                    uint64
 	progressAudioDone               chan struct{}
+	streamReady                     chan struct{}
+	earlyStream                     bool
+	ttsInFlight                     bool
+	llmFinished                     bool
+	ttsQueue                        []string
+	specAttempts                    int
+	spec                            *speculativeRun
+	specTimerCancel                 context.CancelFunc
+	specCandidate                   string
+	specPartialN                    int
+	turnStarted                     time.Time
+	firstTTSAt                      time.Time
 	soundRequest                    *sound.Request
 	soundDirective                  *soundDirective
 	soundSealed                     bool
 	expires                         *time.Timer
 }
 type Native struct {
-	connectionScope  string
-	ctx              context.Context
-	cancel           context.CancelFunc
-	up, down         Sender
-	resolver         Resolver
-	mu               sync.Mutex
-	listenTurn       *nativeRequest // Most recently accepted input on this speaker connection.
-	stopListenAbort  func() bool    // Non-nil only after this turn actually sent ShouldListen.
-	serverMu         sync.Mutex     // Orders inbound output and pending response replay.
-	requests         map[string]*nativeRequest
-	tts              map[string]*nativeRequest
-	streams          map[uint32]*nativeRequest
-	blocked          map[uint32]*nativeRequest
-	cloudStreams     map[uint32]*nativeRequest
-	cloudBytes       int
-	wg               sync.WaitGroup
-	OnRoute          func(id, route string)
-	GateText         bool
-	ShouldListen     bool
-	DecisionDelay    time.Duration
-	ProgressAfter    time.Duration
-	ProgressInterval time.Duration
+	connectionScope   string
+	ctx               context.Context
+	cancel            context.CancelFunc
+	up, down          Sender
+	resolver          Resolver
+	mu                sync.Mutex
+	listenTurn        *nativeRequest // Most recently accepted input on this speaker connection.
+	stopListenAbort   func() bool    // Non-nil only after this turn actually sent ShouldListen.
+	serverMu          sync.Mutex     // Orders inbound output and pending response replay.
+	requests          map[string]*nativeRequest
+	tts               map[string]*nativeRequest
+	streams           map[uint32]*nativeRequest
+	blocked           map[uint32]*nativeRequest
+	cloudStreams      map[uint32]*nativeRequest
+	cloudBytes        int
+	wg                sync.WaitGroup
+	OnRoute           func(id, route string)
+	OnVoiceWake       func()
+	Tuning            *RuntimeTuning
+	Metrics           *MetricsStore
+	GateText          bool
+	ShouldListen      bool
+	StreamingTTS      bool
+	SpeculativeASR    bool
+	SkipListenOnMusic bool
+	DecisionDelay     time.Duration
+	ProgressAfter     time.Duration
+	ProgressInterval  time.Duration
+}
+
+func (n *Native) streamingTTSEnabled() bool {
+	if n.Tuning != nil {
+		return n.Tuning.StreamingTTS.Load()
+	}
+	return n.StreamingTTS
+}
+
+func (n *Native) skipListenOnMusicEnabled() bool {
+	if n.Tuning != nil {
+		return n.Tuning.SkipListenOnMusic.Load()
+	}
+	return n.SkipListenOnMusic
+}
+
+func (n *Native) speculativeASREnabled() bool {
+	if n.Tuning != nil {
+		return n.Tuning.SpeculativeASR.Load()
+	}
+	return n.SpeculativeASR
+}
+
+func (n *Native) autoWhisperEnabled() bool {
+	if n.Tuning != nil {
+		return n.Tuning.AutoWhisper.Load()
+	}
+	return os.Getenv("QUASAR_AUTO_WHISPER") == "1"
+}
+
+func (n *Native) activeModelName() string {
+	if e, ok := n.resolver.(*Engine); ok && e.LLM != nil {
+		if lc, ok := e.LLM.(*llm.Client); ok {
+			if lc.SubscriptionModel != nil {
+				if m := lc.SubscriptionModel(); m != "" {
+					return m
+				}
+			}
+			return lc.Model
+		}
+	}
+	return ""
+}
+
+func (n *Native) stopSpecLocked(p *nativeRequest) {
+	if p.specTimerCancel != nil {
+		p.specTimerCancel()
+		p.specTimerCancel = nil
+	}
+	if p.spec != nil {
+		p.spec.abort()
+		p.spec = nil
+	}
 }
 
 func NewNative(ctx context.Context, up, down Sender, resolver Resolver) *Native {
@@ -127,7 +268,10 @@ func (n *Native) Close() {
 	for _, p := range n.requests {
 		p.canceled = true
 		p.cancel()
-		p.expires.Stop()
+		if p.expires != nil {
+			p.expires.Stop()
+		}
+		n.stopSpecLocked(p)
 		n.takeCloudLocked(p, false)
 	}
 	n.mu.Unlock()
@@ -137,10 +281,19 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 	if err := n.ctx.Err(); err != nil {
 		return err
 	}
-	if k == websocket.MessageBinary {
+	if k == websocket.MessageBinary && n.autoWhisperEnabled() {
 		n.collectWhisperAudio(data)
 	}
-	f := wire.Decode(data, wire.ClientToServer)
+	if isRawOggAudioFrame(k, data) {
+		return n.up(ctx, k, data)
+	}
+	return n.ClientFrame(ctx, k, data, wire.Decode(data, wire.ClientToServer))
+}
+
+func (n *Native) ClientFrame(ctx context.Context, k websocket.MessageType, data []byte, f wire.Frame) error {
+	if err := n.ctx.Err(); err != nil {
+		return err
+	}
 	if f.Client == nil || f.Client.GetEvent() == nil {
 		return n.up(ctx, k, data)
 	}
@@ -166,6 +319,9 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		req = e.GetTextInput()
 	case "VoiceInput":
 		req = e.GetVoiceInput()
+		if req != nil && n.OnVoiceWake != nil {
+			n.OnVoiceWake()
+		}
 	case "SpeechInput":
 		req = e.GetSpeechInput()
 	}
@@ -188,10 +344,11 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 			pctx = context.WithValue(pctx, wakewordTagKey{}, tag)
 		}
 		pctx = reply.WithPolicy(pctx)
-		playerState := nativePlaybackState(req)
+		deviceState := decodeDeviceState(req)
+		playerState := nativePlaybackStateFrom(deviceState)
 		pctx = sound.WithPlaybackState(pctx, playerState)
 		slog.Info("native_player_state", "request", requestTag(id), "present", playerState.Present, "player_state", playerState.PlayerState, "offset_known", playerState.OffsetKnown, "offset_ms", playerState.OffsetMS, "has_stream", playerState.StreamID != "", "stream_tag", requestTag(playerState.StreamID))
-		p := &nativeRequest{id: id, request: proto.Clone(req).(*request.TAliceRequestProto), text: req.GetRequest().GetEvent().GetText(), ctx: pctx, cancel: cancel, outputPending: true}
+		p := &nativeRequest{id: id, request: proto.Clone(req).(*request.TAliceRequestProto), text: req.GetRequest().GetEvent().GetText(), ctx: pctx, cancel: cancel, outputPending: true, musicPlaying: nativeMusicPlayingFrom(deviceState, time.Now())}
 		p.ctx = sound.WithPlayer(p.ctx, func(ctx context.Context, request sound.Request) error {
 			return n.queueSound(ctx, p, request)
 		})
@@ -224,6 +381,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 			defer n.mu.Unlock()
 			p.canceled = true
 			p.cancel()
+			n.stopSpecLocked(p)
 			if n.listenTurn == p {
 				n.abortListenLocked(p)
 				n.listenTurn = nil
@@ -235,8 +393,11 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 			}
 			n.takeCloudLocked(p, false)
 			delete(n.requests, p.id)
-			delete(n.tts, p.ttsID)
-			delete(n.tts, p.progressTTS)
+			for id, q := range n.tts {
+				if q == p {
+					delete(n.tts, id)
+				}
+			}
 			for stream, q := range n.blocked {
 				if q == p {
 					delete(n.blocked, stream)
@@ -291,6 +452,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		if p != nil {
 			p.canceled = true
 			p.cancel()
+			n.stopSpecLocked(p)
 			n.abortListenLocked(p)
 			n.takeCloudLocked(p, true)
 			ttsID = p.ttsID
@@ -323,36 +485,60 @@ func (n *Native) findLocked(h *header.TEventHeader) (*nativeRequest, bool) {
 	}
 	return nil, false
 }
+func decodeServerFrame(k websocket.MessageType, data []byte) wire.Frame {
+	if isRawOggAudioFrame(k, data) {
+		return wire.Frame{Raw: data}
+	}
+	return wire.Decode(data, wire.ServerToClient)
+}
+
 func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byte) error {
+	return n.ServerFrame(ctx, k, data, decodeServerFrame(k, data))
+}
+
+func (n *Native) ServerFrame(ctx context.Context, k websocket.MessageType, data []byte, f wire.Frame) error {
 	n.serverMu.Lock()
 	defer n.serverMu.Unlock()
 	if err := n.ctx.Err(); err != nil {
 		return err
 	}
-	if held, err := n.holdCloud(wire.Decode(data, wire.ServerToClient), k, data); held || err != nil {
+	if held, err := n.holdCloud(f, k, data); held || err != nil {
 		return err
 	}
-	return n.server(ctx, k, data)
+	return n.serverFrame(ctx, k, data, f)
 }
 
 func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byte) error {
-	f := wire.Decode(data, wire.ServerToClient)
+	return n.serverFrame(ctx, k, data, decodeServerFrame(k, data))
+}
+
+func (n *Native) serverFrame(ctx context.Context, k websocket.MessageType, data []byte, f wire.Frame) error {
 	if f.Server == nil {
 		if len(data) >= 4 {
+			streamID := binary.BigEndian.Uint32(data)
 			n.mu.Lock()
-			p := n.streams[binary.BigEndian.Uint32(data)]
-			drop := n.blocked[binary.BigEndian.Uint32(data)] != nil || (p != nil && p.canceled)
+			p := n.streams[streamID]
+			drop := n.blocked[streamID] != nil || (p != nil && p.canceled)
 			if p != nil && (p.streaming || p.markedTTS) && !drop {
 				out, err := p.audio.feed(data[4:])
-				if err == nil && len(out) > 0 {
-					err = n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, p.audioStream), out...))
-				}
+				audioStream := p.audioStream
 				if err != nil {
 					p.cancel()
 					n.abortListenLocked(p)
+					n.mu.Unlock()
+					return err
 				}
 				n.mu.Unlock()
-				return err
+				if len(out) > 0 {
+					if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), out...)); err != nil {
+						n.mu.Lock()
+						p.cancel()
+						n.abortListenLocked(p)
+						n.mu.Unlock()
+						return err
+					}
+				}
+				return nil
 			}
 			n.mu.Unlock()
 			if drop {
@@ -395,26 +581,101 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 					return err
 				}
 				if p.audioIsProgress && sc.GetClose().GetReason() == 0 {
-					if tail := p.audio.flushPending(0, 0); len(tail) > 0 {
-						if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, p.audioStream), tail...)); err != nil {
-							n.mu.Unlock()
-							return err
-						}
-					}
+					tail := p.audio.flushPending(0, 0)
+					audioStream := p.audioStream
 					if !p.audioWaiting {
 						p.audioWaiting = true
 						n.waitAudio(p)
 						close(p.progressAudioDone)
 					}
 					n.mu.Unlock()
+					if len(tail) > 0 {
+						if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), tail...)); err != nil {
+							return err
+						}
+					}
 					return nil
 				}
+				if p.earlyStream && sc.GetClose().GetReason() == 0 {
+					if msgID := sc.GetMessageId(); msgID != "" && msgID != p.progressTTS {
+						delete(n.tts, msgID)
+					}
+					if len(p.ttsQueue) > 0 || !p.llmFinished {
+						tail := p.audio.flushPending(0, 0)
+						audioStream := p.audioStream
+						if len(p.ttsQueue) > 0 {
+							// Coalesce all queued sentences into one Yandex TTS call to eliminate
+							// serial round-trip gaps and preserve natural Russian intonation.
+							nextText := strings.Join(p.ttsQueue, " ")
+							p.ttsQueue = nil
+							nextID := newID()
+							p.ttsID = nextID
+							n.tts[nextID] = p
+							p.ttsInFlight = true
+							whisper := p.inputWhisper
+							n.mu.Unlock()
+							if len(tail) > 0 {
+								if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), tail...)); err != nil {
+									return err
+								}
+							}
+							n.wg.Go(func() {
+								if err := n.sendTtsGenerate(p.ctx, nextID, nextText, whisper); err != nil {
+									p.cancel()
+								}
+							})
+							return nil
+						}
+						p.ttsInFlight = false
+						if !p.audioWaiting {
+							p.audioWaiting = true
+							// Sentence 1 already buffered seconds of audio in the speaker;
+							// delay silence keepalive so normal inter-sentence gaps stay 0ms.
+							n.waitAudioAfter(p, 1200*time.Millisecond)
+						}
+						n.mu.Unlock()
+						if len(tail) > 0 {
+							if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), tail...)); err != nil {
+								return err
+							}
+						}
+						return nil
+					}
+					p.ttsInFlight = false
+				}
 				end := p.audio.finish()
-				if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, p.audioStream), end...)); err != nil {
+				if len(end) == 0 {
+					end = p.audio.finishSilence()
+				}
+				audioStream := p.audioStream
+				sc.StreamId = int64(audioStream)
+				sc.MessageId = p.id
+				finalSpeech := !p.streaming || !p.audioIsProgress
+				out, err := f.Marshal()
+				if err != nil {
+					n.abortListenLocked(p)
 					n.mu.Unlock()
 					return err
 				}
-				sc.StreamId = int64(p.audioStream)
+				n.mu.Unlock()
+				if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, audioStream), end...)); err != nil {
+					n.mu.Lock()
+					n.abortListenLocked(p)
+					n.mu.Unlock()
+					return err
+				}
+				err = n.down(ctx, k, out)
+				n.mu.Lock()
+				if err != nil {
+					n.abortListenLocked(p)
+				} else if finalSpeech && sc.GetClose().GetReason() == stream.TStreamControl_TActionClose_OK {
+					if n.listenTurn == p {
+						n.disarmListenLocked()
+					}
+					reply.Delivered(p.ctx)
+				}
+				n.mu.Unlock()
+				return err
 			}
 			sc.MessageId = p.id
 			finalSpeech := sc.GetClose() != nil && (!p.streaming || !p.audioIsProgress)
@@ -424,7 +685,9 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 				n.mu.Unlock()
 				return err
 			}
+			n.mu.Unlock()
 			err = n.down(ctx, k, out)
+			n.mu.Lock()
 			if err != nil {
 				n.abortListenLocked(p)
 			} else if finalSpeech && sc.GetClose().GetReason() == stream.TStreamControl_TActionClose_OK {
@@ -503,15 +766,21 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 					return errors.New("joining speech segments requires Opus")
 				}
 				p.audioIsProgress = p.ttsID == p.progressTTS
+				if !p.audioIsProgress && p.firstTTSAt.IsZero() {
+					p.firstTTSAt = time.Now()
+				}
 				p.audio.next()
 				p.audio.source.discardAudio = p.audioIsProgress
 				if p.audioStarted {
 					p.audioWaiting = false
+					p.audioWaitGen++
 					n.mu.Unlock()
 					return nil
 				}
 				p.audioStream = uint32(e.Header.GetStreamId())
 				p.audioStarted = true
+			} else if p.firstTTSAt.IsZero() {
+				p.firstTTSAt = time.Now()
 			}
 			slog.Info("native_tts_ready", "request", requestTag(p.id), "format", e.GetTtsSpeak().GetFormat(), "stream", e.Header.GetStreamId())
 		}
@@ -551,12 +820,33 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 			if n.OnRoute != nil {
 				n.OnRoute(p.id, "llm")
 			}
-			p.ttsID = newID()
-			n.tts[p.ttsID] = p
+			useStream := n.streamingTTSEnabled() && !ShouldUsePerRequestTTSMarkup(p.text)
+			if !useStream {
+				p.ttsID = newID()
+				n.tts[p.ttsID] = p
+			} else {
+				p.listenOnStreamStart = true
+			}
 			query := p.text
+			fbStart := time.Now()
+			p.turnStarted = fbStart
 			n.mu.Unlock()
 			n.wg.Go(func() {
-				result, err := resolver.Fallback(p.ctx, query)
+				fbCtx := p.ctx
+				var splitter *sentenceSplitter
+				var firstDelta time.Time
+				if useStream {
+					splitter = &sentenceSplitter{}
+					fbCtx = llm.WithTextDelta(p.ctx, func(delta string) {
+						if firstDelta.IsZero() && delta != "" {
+							firstDelta = time.Now()
+						}
+						for _, chunk := range splitter.Feed(delta) {
+							n.enqueueStreamSpeech(p, chunk)
+						}
+					})
+				}
+				result, err := resolver.Fallback(fbCtx, query)
 				if p.ctx.Err() != nil {
 					return
 				}
@@ -568,11 +858,34 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 					n.discardSound(p)
 					result.Answer = "Сейчас не получилось получить ответ локальной модели."
 				}
-				_ = n.sendCancel(p.ctx, p.id)
-				if err := n.reply(p, result); err != nil {
-					slog.Warn("native_reply_failed", "request", requestTag(p.id))
+				n.mu.Lock()
+				earlyStream := p.earlyStream
+				if !earlyStream && p.ttsID == "" {
+					p.ttsID = newID()
+					n.tts[p.ttsID] = p
 				}
-				slog.Info("native_fallback", "request", requestTag(p.id), "route", "llm")
+				firstTTS := p.firstTTSAt
+				n.mu.Unlock()
+				if earlyStream {
+					var rem string
+					if err != nil {
+						rem = result.Answer
+					} else if splitter != nil {
+						rem, _, _ = splitter.Flush()
+					}
+					voice := speechText(result.Answer)
+					if finishErr := n.finishEarlyStream(p, result.Answer, voice, rem); finishErr != nil {
+						p.cancel()
+						slog.Warn("native_reply_failed", "request", requestTag(p.id))
+					}
+				} else {
+					_ = n.sendCancel(p.ctx, p.id)
+					if err := n.reply(p, result); err != nil {
+						slog.Warn("native_reply_failed", "request", requestTag(p.id))
+					}
+				}
+				n.recordTurnMetric("llm", query, earlyStream, false, 0, fbStart, firstDelta, firstTTS)
+				slog.Info("native_fallback", "request", requestTag(p.id), "route", "llm", "streaming_tts", earlyStream)
 			})
 			return nil
 		}
@@ -591,18 +904,16 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 		}
 		if asr.GetEndOfUtt() {
 			p.final = true
+			if p.specTimerCancel != nil {
+				p.specTimerCancel()
+				p.specTimerCancel = nil
+			}
 			slog.Info("native_asr_final", "request", requestTag(p.id), "hypotheses", len(asr.GetRecognition()), "code", asr.GetResponseCode().String(), "aggregate_present", aggregate != nil, "aggregate_final", aggregate.GetIsFinal(), "aggregate_index", aggregate.GetIndex(), "aggregate_text_bytes", len(aggregate.GetRecognizedText()))
 		}
 		if asr.GetEndOfUtt() && len(asr.GetRecognition()) > 0 {
-			r := asr.GetRecognition()[0]
-			p.text = r.GetNormalized()
-			if p.text == "" {
-				var words []string
-				for _, w := range r.GetWords() {
-					words = append(words, w.GetValue())
-				}
-				p.text = strings.Join(words, " ")
-			}
+			p.text = extractAsrRecognition(asr)
+		} else if !asr.GetEndOfUtt() && asr.GetResponseCode() == asrcommon.EAsrResponseCode_OK && n.speculativeASREnabled() {
+			n.handleSpeculativePartialLocked(p, asr)
 		}
 		emptyFinal = !p.started && asr.GetEndOfUtt() && asr.GetResponseCode() == asrcommon.EAsrResponseCode_OK && strings.TrimSpace(p.text) == ""
 
@@ -627,47 +938,161 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		return
 	}
 	p.started = true
+	turnStarted := time.Now()
+	p.turnStarted = turnStarted
 	audioInput := p.audioInput
 	p.audioInput = nil
 	p.audioInputDone = true
 	text := p.text
+	if p.specTimerCancel != nil {
+		p.specTimerCancel()
+		p.specTimerCancel = nil
+	}
+	spec := p.spec
+	p.spec = nil
 	n.mu.Unlock()
 	n.wg.Go(func() {
-		if os.Getenv("QUASAR_AUTO_WHISPER") == "1" && strings.TrimSpace(text) != "" && len(audioInput) > 0 {
-			inputBytes := len(audioInput)
-			pcm, err := decodeWhisperOpus(audioInput)
-			audioInput = nil
-			if err == nil {
-				m := acousticWhisper(pcm)
-				n.mu.Lock()
-				p.inputWhisper = m.Whisper
-				n.mu.Unlock()
-				slog.Info("acoustic_whisper", "request", requestTag(p.id), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced)
-			} else {
-				slog.Info("acoustic_whisper_unavailable", "request", requestTag(p.id), "audio_bytes", inputBytes, "reason", err.Error())
-			}
-		}
 		if n.DecisionDelay > 0 {
 			select {
 			case <-time.After(n.DecisionDelay):
 			case <-p.ctx.Done():
+				if spec != nil {
+					spec.abort()
+				}
 				return
 			}
 		}
 		result := Resolution{Route: "yandex"}
 		var err error
+		var splitter *sentenceSplitter
+		var decideMS int64
+		var firstDelta time.Time
+		specHit := false
+
+		startParallelWhisper := func() {
+			if !n.autoWhisperEnabled() || strings.TrimSpace(text) == "" || len(audioInput) == 0 {
+				audioInput = nil
+				return
+			}
+			rawAudio := audioInput
+			audioInput = nil
+			done := make(chan struct{})
+			n.mu.Lock()
+			p.whisperDone = done
+			n.mu.Unlock()
+			n.wg.Go(func() {
+				defer close(done)
+				inputBytes := len(rawAudio)
+				pcm, decErr := decodeWhisperOpus(rawAudio)
+				if decErr == nil {
+					m := acousticWhisper(pcm)
+					n.mu.Lock()
+					p.inputWhisper = m.Whisper
+					n.mu.Unlock()
+					slog.Info("acoustic_whisper", "request", requestTag(p.id), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced)
+				} else {
+					slog.Info("acoustic_whisper_unavailable", "request", requestTag(p.id), "audio_bytes", inputBytes, "reason", decErr.Error())
+				}
+			})
+		}
+
+		if spec != nil {
+			if normalizeSpecText(text) == spec.norm && !spec.aborted.Load() {
+				specHit = true
+			} else {
+				slog.Info("native_speculative_miss", "request", requestTag(p.id), "partial_bytes", len(spec.text), "final_bytes", len(text), "elapsed_ms", turnStarted.Sub(spec.started).Milliseconds())
+				spec.abort()
+				spec = nil
+			}
+		}
+
 		if n.resolver != nil && strings.TrimSpace(text) != "" {
-			if routed, ok := n.resolver.(RoutedResolver); ok {
+			if specHit {
+				startParallelWhisper()
+				slog.Info("native_speculative_hit", "request", requestTag(p.id), "route", spec.decision.Route, "headstart_ms", turnStarted.Sub(spec.started).Milliseconds())
+				// If speculative LLM already completed during EPD silence, deliver in one
+				// single TtsGenerate round-trip instead of splitting into streamed chunks.
+				specAlreadyDone := false
+				select {
+				case <-spec.done:
+					specAlreadyDone = true
+					result, err = spec.result, spec.err
+					firstDelta = spec.firstDeltaTime()
+				default:
+				}
+				if !specAlreadyDone {
+					useStream := spec.decision.Route == "llm" && n.streamingTTSEnabled() && !ShouldUsePerRequestTTSMarkup(text)
+					if n.ProgressAfter > 0 || useStream {
+						n.mu.Lock()
+						p.listenOnStreamStart = true
+						n.mu.Unlock()
+					}
+					stop := func() {}
+					if n.ProgressAfter > 0 {
+						stop = n.progress(p)
+					}
+					if useStream {
+						splitter = &sentenceSplitter{}
+						spec.attachDelta(func(delta string) {
+							for _, chunk := range splitter.Feed(delta) {
+								n.enqueueStreamSpeech(p, chunk)
+							}
+						})
+					}
+					select {
+					case <-spec.done:
+						result, err = spec.result, spec.err
+						firstDelta = spec.firstDeltaTime()
+					case <-p.ctx.Done():
+						spec.abort()
+						stop()
+						return
+					}
+					stop()
+				}
+				if err == nil {
+					if committer, ok := n.resolver.(interface {
+						CommitSpeculative(context.Context, string, Resolution)
+					}); ok {
+						committer.CommitSpeculative(p.ctx, text, result)
+					}
+				}
+			} else if routed, ok := n.resolver.(RoutedResolver); ok {
+				decideStart := time.Now()
 				decision := routed.Decide(p.ctx, text)
+				decideMS = time.Since(decideStart).Milliseconds()
 				slog.Info("native_route_decision", "request", requestTag(p.id), "route", decision.Route, "source", decision.Source)
+				if decision.Route != "yandex" {
+					startParallelWhisper()
+				} else {
+					audioInput = nil
+				}
+				useStream := decision.Route == "llm" && n.streamingTTSEnabled() && !ShouldUsePerRequestTTSMarkup(text)
+				if (decision.Route != "yandex" && n.ProgressAfter > 0) || useStream {
+					n.mu.Lock()
+					p.listenOnStreamStart = true
+					n.mu.Unlock()
+				}
 				stop := func() {}
 				if decision.Route != "yandex" && n.ProgressAfter > 0 {
-					p.listenOnStreamStart = true
 					stop = n.progress(p)
 				}
-				result, err = routed.ResolveDecision(p.ctx, text, decision)
+				resolveCtx := p.ctx
+				if useStream {
+					splitter = &sentenceSplitter{}
+					resolveCtx = llm.WithTextDelta(p.ctx, func(delta string) {
+						if firstDelta.IsZero() && delta != "" {
+							firstDelta = time.Now()
+						}
+						for _, chunk := range splitter.Feed(delta) {
+							n.enqueueStreamSpeech(p, chunk)
+						}
+					})
+				}
+				result, err = routed.ResolveDecision(resolveCtx, text, decision)
 				stop()
 			} else {
+				startParallelWhisper()
 				result, err = n.resolver.Resolve(p.ctx, text)
 			}
 		}
@@ -727,22 +1152,30 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			p.local = false
 			p.cloud = true
 			frames := n.takeCloudLocked(p, false)
+			gated := p.gated
+			inputBytes := p.input
+			contBytes := p.continuation
+			p.input = nil
+			p.continuation = nil
 			var err error
-			if p.gated {
-				control := p.continuation
+			var control []byte
+			if gated {
+				control = contBytes
 				if control == nil {
 					control, err = n.makeContinue(p)
 				}
-				if err == nil {
-					err = n.up(p.ctx, websocket.MessageBinary, control)
-				}
-			} else {
-				err = n.up(p.ctx, websocket.MessageBinary, p.input)
-				if err == nil && p.continuation != nil {
-					err = n.up(p.ctx, websocket.MessageBinary, p.continuation)
-				}
 			}
 			n.mu.Unlock()
+			if err == nil {
+				if gated {
+					err = n.up(p.ctx, websocket.MessageBinary, control)
+				} else {
+					err = n.up(p.ctx, websocket.MessageBinary, inputBytes)
+					if err == nil && contBytes != nil {
+						err = n.up(p.ctx, websocket.MessageBinary, contBytes)
+					}
+				}
+			}
 			if err == nil {
 				err = n.replayCloud(p.ctx, p, frames)
 			}
@@ -751,11 +1184,16 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				n.cancel()
 			}
 			n.serverMu.Unlock()
+			n.recordTurnMetric("yandex", text, false, false, decideMS, turnStarted, time.Time{}, time.Time{})
 			slog.Info("native_route", "request", requestTag(p.id), "route", "yandex", "sent", err == nil)
 			return
 		}
 		p.local = true
+		p.input = nil
+		p.continuation = nil
 		n.takeCloudLocked(p, true)
+		earlyStream := p.earlyStream
+		firstTTS := p.firstTTSAt
 		if !p.streaming {
 			p.ttsID = newID()
 			n.tts[p.ttsID] = p
@@ -763,6 +1201,25 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		n.mu.Unlock()
 		n.serverMu.Unlock()
 		slog.Info("native_route", "request", requestTag(p.id), "route", result.Route)
+		if earlyStream {
+			var rem string
+			if err != nil {
+				// Speak the error message cleanly instead of cutting off in silence.
+				rem = result.Answer
+			} else if splitter != nil {
+				rem, _, _ = splitter.Flush()
+			}
+			voice := result.Answer
+			if result.Route == "llm" {
+				voice = speechText(voice)
+			}
+			if finishErr := n.finishEarlyStream(p, result.Answer, voice, rem); finishErr != nil {
+				p.cancel()
+				slog.Warn("native_reply_failed", "request", requestTag(p.id))
+			}
+			n.recordTurnMetric(result.Route, text, true, specHit, decideMS, turnStarted, firstDelta, firstTTS)
+			return
+		}
 		if p.gated && !p.streaming {
 			if err := n.sendCancel(p.ctx, p.id); err != nil {
 				return
@@ -772,6 +1229,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			p.cancel()
 			slog.Warn("native_reply_failed", "request", requestTag(p.id))
 		}
+		n.recordTurnMetric(result.Route, text, false, specHit, decideMS, turnStarted, firstDelta, firstTTS)
 	})
 }
 func (n *Native) sendCancel(ctx context.Context, id string) error {
@@ -799,12 +1257,19 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 	}
 	answer := &response.TAliceResponseProto{Header: &response.TAliceResponseProto_THeader{RequestId: new(requestID), ResponseId: new(newID()), DialogId: new(p.request.GetHeader().GetDialogId()), SequenceNumber: new(p.request.GetHeader().GetSequenceNumber())}, VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(voice)}, HasVoiceResponse: true}, Response: &response.TAliceResponseProto_TResponse{Cards: []*response.TAliceResponseProto_TResponse_TCard{{Type: "simple_text", Text: new(text), CardId: new(newID())}}}}
 	silentPlayback := n.hasSilentPlayback(p)
-	answer.VoiceResponse.ShouldListen = n.ShouldListen && !silentPlayback && reply.ListeningAllowed(p.ctx)
+	suppressMusicListen := n.skipListenOnMusicEnabled() && p.musicPlaying && !endsWithQuestion(text)
+	allowListen := n.ShouldListen && !silentPlayback && !suppressMusicListen && reply.ListeningAllowed(p.ctx)
+	answer.VoiceResponse.ShouldListen = allowListen
 	if silentPlayback {
 		answer.VoiceResponse.HasVoiceResponse = false
 		answer.VoiceResponse.OutputSpeech.Text = new("")
 	}
 	answer.Response.Directives = n.takeSound(p)
+	if !silentPlayback && p.musicPlaying && len(answer.Response.Directives) == 0 {
+		// Hold DIALOG_CHANNEL cleanly while speaking over music so audio focus
+		// returns smoothly to CONTENT_CHANNEL at the exact end of TTS.
+		answer.Response.Directives = []*directive.TDirective{{Type: "client_action", Name: "tts_play_placeholder"}}
+	}
 	m := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{Header: &header.TEventHeader{MessageId: newID(), RefMessageId: p.id}, Event: &server.TServerMessage_TEvent_AliceResponse{AliceResponse: answer}}}}
 	b, err := (wire.Frame{Server: m, Prefix: []byte("AAPI")}).Marshal()
 	if err != nil {
@@ -818,14 +1283,27 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 	if err := n.down(p.ctx, websocket.MessageBinary, b); err != nil {
 		return err
 	}
-	n.captureDelivered(p, text, true, silentPlayback || len(answer.Response.Directives) > 0, true)
+	n.captureDelivered(p, text, true, silentPlayback || hasActionDirectives(answer.Response.Directives), true)
 	if silentPlayback {
 		return nil
 	}
 	return n.synthesize(p, speech)
 }
+
+func hasActionDirectives(directives []*directive.TDirective) bool {
+	for _, d := range directives {
+		if d.GetType() != "client_action" || d.GetName() != "tts_play_placeholder" {
+			return true
+		}
+	}
+	return false
+}
 func (n *Native) synthesize(p *nativeRequest, text string) error {
-	if p.inputWhisper {
+	waitWhisperReady(p)
+	n.mu.Lock()
+	whisper := p.inputWhisper
+	n.mu.Unlock()
+	if whisper {
 		text = `<speaker is_whisper="true">` + text
 		slog.Info("tts_whisper_enabled", "request", requestTag(p.id))
 	}
@@ -841,6 +1319,11 @@ func (n *Native) synthesize(p *nativeRequest, text string) error {
 	}
 	return n.up(p.ctx, websocket.MessageBinary, b)
 }
+func endsWithQuestion(text string) bool {
+	trimmed := strings.TrimRight(text, " \t\r\n\"'»”’)]}")
+	return strings.HasSuffix(trimmed, "?")
+}
+
 func requestTag(id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return fmt.Sprintf("%x", sum[:4])
@@ -889,7 +1372,168 @@ func (n *Native) discardStale(p *nativeRequest) {
 	n.mu.Lock()
 	p.canceled = true
 	p.cancel()
+	n.stopSpecLocked(p)
 	n.takeCloudLocked(p, true)
 	n.mu.Unlock()
 	_ = n.sendCancel(n.ctx, p.id)
+}
+
+func extractAsrRecognition(asr *asrproto.TAsrResult) string {
+	if len(asr.GetRecognition()) > 0 {
+		r := asr.GetRecognition()[0]
+		if norm := r.GetNormalized(); norm != "" {
+			return norm
+		}
+		var words []string
+		for _, w := range r.GetWords() {
+			words = append(words, w.GetValue())
+		}
+		if len(words) > 0 {
+			return strings.Join(words, " ")
+		}
+	}
+	if agg := asr.GetAggregatedRecognition(); agg != nil {
+		return agg.GetRecognizedText()
+	}
+	return ""
+}
+
+var incompleteSpecTailWords = map[string]bool{
+	"и": true, "а": true, "но": true, "или": true, "что": true, "как": true,
+	"в": true, "во": true, "на": true, "по": true, "о": true, "об": true,
+	"от": true, "до": true, "для": true, "про": true, "при": true, "под": true,
+	"над": true, "из": true, "за": true, "с": true, "со": true, "у": true, "к": true, "ко": true,
+	"ну": true, "вот": true, "этот": true, "эта": true, "это": true, "эти": true,
+	"если": true, "когда": true, "чтобы": true, "чтоб": true, "ли": true, "же": true, "бы": true,
+	"который": true, "которая": true, "которое": true, "которые": true,
+	"не": true, "ни": true, "уже": true, "еще": true, "очень": true, "просто": true, "типа": true, "короче": true,
+}
+
+func normalizeSpecText(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.ReplaceAll(s, "ё", "е")
+	var b strings.Builder
+	b.Grow(len(s))
+	space := false
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if space && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteRune(r)
+			space = false
+		} else {
+			space = true
+		}
+	}
+	res := b.String()
+	// Strip leading wakeword prefixes so partials match normalized finals.
+	for _, prefix := range []string{"слушай алиса ", "привет алиса ", "окей алиса ", "алиса "} {
+		if strings.HasPrefix(res, prefix) {
+			res = strings.TrimPrefix(res, prefix)
+			break
+		}
+	}
+	return res
+}
+
+// handleSpeculativePartialLocked inspects non-final AsrResult frames under n.mu.
+// Launches speculative LLM ONLY when Yandex marks AggregatedRecognition.IsFinal=true,
+// avoiding wasted mid-sentence OpenAI calls and HTTP/2 stream contention on unstable partials.
+func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.TAsrResult) {
+	if p.started || p.canceled || p.local || p.cloud {
+		return
+	}
+	cand := strings.TrimSpace(extractAsrRecognition(asr))
+	norm := normalizeSpecText(cand)
+	if p.spec != nil {
+		if norm == "" || norm == p.spec.norm {
+			return
+		}
+		p.spec.abort()
+		p.spec = nil
+	}
+	if p.specAttempts >= 2 {
+		return
+	}
+	agg := asr.GetAggregatedRecognition()
+	if agg == nil || !agg.GetIsFinal() {
+		return
+	}
+	fields := strings.Fields(norm)
+	if len(fields) < 2 || utf8.RuneCountInString(norm) < 10 {
+		return
+	}
+	p.specCandidate = norm
+	p.specPartialN = 1
+	n.wg.Go(func() { n.tryLaunchSpeculative(p, cand, norm) })
+}
+
+func (n *Native) tryLaunchSpeculative(p *nativeRequest, text, norm string) {
+	specRes, ok := n.resolver.(speculativeResolver)
+	if !ok || !specRes.AllowsSpeculative() {
+		return
+	}
+	routed, ok := n.resolver.(RoutedResolver)
+	if !ok || ShouldUsePerRequestTTSMarkup(text) {
+		return
+	}
+	// Pure read-only route preview (never consumes dialogue state or calls classifier LLM).
+	decision := specRes.PreviewRoute(p.ctx, text)
+	if decision.Route != "llm" || decision.Source == "dialogue_retry" || decision.Source == "dialogue_reset" || decision.Source == "bridge_configuration" {
+		return
+	}
+	n.mu.Lock()
+	if p.started || p.canceled || p.local || p.cloud || p.specAttempts >= 3 || p.spec != nil || p.specCandidate != norm || p.ctx.Err() != nil {
+		n.mu.Unlock()
+		return
+	}
+	p.specAttempts++
+	specCtx, specCancel := context.WithCancel(p.ctx)
+	spec := &speculativeRun{
+		text:     text,
+		norm:     norm,
+		decision: decision,
+		ctx:      specCtx,
+		cancel:   specCancel,
+		started:  time.Now(),
+		done:     make(chan struct{}),
+	}
+	p.spec = spec
+	n.mu.Unlock()
+
+	slog.Info("native_speculative_launch", "request", requestTag(p.id), "text_bytes", len(text))
+	defer close(spec.done)
+	defer specCancel()
+	resolveCtx := llm.WithTextDelta(withSpeculativeRun(specCtx), spec.handleDelta)
+	spec.result, spec.err = routed.ResolveDecision(resolveCtx, text, decision)
+}
+
+func (n *Native) recordTurnMetric(route, query string, streamingTTS, specHit bool, decideMS int64, turnStart, firstDelta, firstTTS time.Time) {
+	if n.Metrics == nil {
+		return
+	}
+	now := time.Now()
+	var ttftMS, firstTTSMS int64
+	if !firstDelta.IsZero() {
+		ttftMS = max(0, firstDelta.Sub(turnStart).Milliseconds())
+	}
+	if !firstTTS.IsZero() {
+		firstTTSMS = max(0, firstTTS.Sub(turnStart).Milliseconds())
+	} else if route != "yandex" {
+		firstTTSMS = max(0, now.Sub(turnStart).Milliseconds())
+	}
+	m := TurnMetric{
+		Time:           now.UTC(),
+		Route:          route,
+		Model:          n.activeModelName(),
+		WebSearch:      route == "llm" && needsWebSearch(query),
+		StreamingTTS:   streamingTTS,
+		SpeculativeHit: specHit,
+		DecideMS:       decideMS,
+		LLMTTFTMS:      ttftMS,
+		FirstTTSMS:     firstTTSMS,
+		TotalMS:        max(0, now.Sub(turnStart).Milliseconds()),
+	}
+	n.Metrics.Record(m)
 }
