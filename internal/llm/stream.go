@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
 const maxStreamBytes = 2 << 20
@@ -52,6 +51,20 @@ func TextDeltaForTest(ctx context.Context) func(string) { return textDeltaFromCo
 // TextDoneForTest exposes the registered text-done callback for cross-package tests.
 func TextDoneForTest(ctx context.Context) func() { return textDoneFromContext(ctx) }
 
+// EmitStreamedText delivers a precomputed or cached answer directly into the
+// context's streaming callbacks (used to trigger speculative Pre-TTS before EndOfUtt).
+func EmitStreamedText(ctx context.Context, text string) {
+	if text == "" {
+		return
+	}
+	if onDelta := textDeltaFromContext(ctx); onDelta != nil {
+		onDelta(text)
+	}
+	if onDone := textDoneFromContext(ctx); onDone != nil {
+		onDone()
+	}
+}
+
 // readResponseStream releases output only after the terminal response. Some
 // providers omit its output array, so retain completed items, never deltas.
 func readResponseStream(body io.Reader) ([]byte, error) {
@@ -62,11 +75,84 @@ func readResponseStreamWithDelta(body io.Reader, onDelta func(string)) ([]byte, 
 	return readResponseStreamWithCallbacks(body, onDelta, nil)
 }
 
+var (
+	sseDoneMarker   = []byte("[DONE]")
+	sseUTF8BOM      = []byte("\xef\xbb\xbf")
+	sseDataPrefix   = []byte("data:")
+	sseDeltaNeedle  = []byte(`"response.output_text.delta"`)
+	sseDoneNeedle   = []byte(`"response.output_text.done"`)
+	sseHeavyNeedles = [][]byte{
+		[]byte(`"response.completed"`),
+		[]byte(`"response.output_item.done"`),
+		[]byte(`"response.failed"`),
+		[]byte(`"response.incomplete"`),
+		[]byte(`"error"`),
+	}
+)
+
+// extractSSEDeltaFast scans a JSON object with a reusable jsontext.Decoder without reflection,
+// verifying full JSON syntax and returning (eventType, delta, ok).
+func extractSSEDeltaFast(dec *jsontext.Decoder, br *bytes.Reader, payload []byte) (eventType string, delta string, ok bool) {
+	br.Reset(payload)
+	dec.Reset(br)
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		return "", "", false
+	}
+	for dec.PeekKind() != '}' {
+		kTok, err := dec.ReadToken()
+		if err != nil || kTok.Kind() != '"' {
+			return "", "", false
+		}
+		key := kTok.String()
+		switch key {
+		case "type":
+			vTok, err := dec.ReadToken()
+			if err != nil || vTok.Kind() != '"' {
+				return "", "", false
+			}
+			eventType = vTok.String()
+		case "delta":
+			if dec.PeekKind() == '"' {
+				vTok, err := dec.ReadToken()
+				if err != nil {
+					return "", "", false
+				}
+				delta = vTok.String()
+			} else if err := dec.SkipValue(); err != nil {
+				return "", "", false
+			}
+		default:
+			if err := dec.SkipValue(); err != nil {
+				return "", "", false
+			}
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil { // closing '}'
+		return "", "", false
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return "", "", false
+	}
+	return eventType, delta, eventType != ""
+}
+
+func isHeavySSEEvent(payload []byte) bool {
+	for _, needle := range sseHeavyNeedles {
+		if bytes.Contains(payload, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDone func()) ([]byte, error) {
 	limited := &io.LimitedReader{R: body, N: maxStreamBytes + 1}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxStreamBytes+1)
 	var data bytes.Buffer
+	var sseReader bytes.Reader
+	sseDec := jsontext.NewDecoder(&sseReader)
 	items := make(map[int]jsontext.Value)
 	first := true
 	consume := func() ([]byte, error) {
@@ -74,9 +160,51 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 			return nil, nil
 		}
 		payload := data.Bytes()
-		if bytes.Equal(payload, []byte("[DONE]")) {
+		if bytes.Equal(payload, sseDoneMarker) {
 			data.Reset()
 			return nil, errors.New("LLM response stream not completed")
+		}
+		// Zero-reflection fast path for the 95%+ high-frequency SSE events
+		// (deltas, output_text.done, and intermediate progress frames).
+		if bytes.Contains(payload, sseDeltaNeedle) {
+			evType, delta, ok := extractSSEDeltaFast(sseDec, &sseReader, payload)
+			if !ok {
+				data.Reset()
+				return nil, errors.New("invalid LLM response stream")
+			}
+			if evType == "response.output_text.delta" {
+				data.Reset()
+				if onDelta != nil && delta != "" {
+					onDelta(delta)
+				}
+				return nil, nil
+			}
+		} else if bytes.Contains(payload, sseDoneNeedle) {
+			evType, _, ok := extractSSEDeltaFast(sseDec, &sseReader, payload)
+			if !ok {
+				data.Reset()
+				return nil, errors.New("invalid LLM response stream")
+			}
+			if evType == "response.output_text.done" {
+				data.Reset()
+				if onDone != nil {
+					onDone()
+				}
+				return nil, nil
+			}
+		} else if !isHeavySSEEvent(payload) {
+			evType, _, ok := extractSSEDeltaFast(sseDec, &sseReader, payload)
+			if !ok {
+				data.Reset()
+				return nil, errors.New("invalid LLM response stream")
+			}
+			switch evType {
+			case "response.output_text.delta", "response.output_text.done", "response.output_item.done", "response.completed", "response.failed", "error", "response.incomplete":
+				// Fall through to full handler below.
+			default:
+				data.Reset()
+				return nil, nil
+			}
 		}
 		var event struct {
 			Type        string         `json:"type"`
@@ -169,25 +297,28 @@ func readResponseStreamWithCallbacks(body io.Reader, onDelta func(string), onDon
 		if limited.N <= 0 {
 			return nil, errors.New("LLM response exceeded size limit")
 		}
-		line := scanner.Text()
+		line := scanner.Bytes()
 		if first {
-			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+			line = bytes.TrimPrefix(line, sseUTF8BOM)
 			first = false
 		}
-		if line == "" {
+		if len(line) == 0 {
 			if response, err := consume(); response != nil || err != nil {
 				return response, err
 			}
 			continue
 		}
-		field, value, _ := strings.Cut(line, ":")
-		if field != "data" {
+		if !bytes.HasPrefix(line, sseDataPrefix) {
 			continue
+		}
+		value := line[len(sseDataPrefix):]
+		if len(value) > 0 && value[0] == ' ' {
+			value = value[1:]
 		}
 		if data.Len() > 0 {
 			data.WriteByte('\n')
 		}
-		data.WriteString(strings.TrimPrefix(value, " "))
+		data.Write(value)
 	}
 	if limited.N <= 0 {
 		return nil, errors.New("LLM response exceeded size limit")

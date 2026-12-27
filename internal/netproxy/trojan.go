@@ -193,7 +193,7 @@ func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) 
 	go func() {
 		// Short initial delay so startup/Wi-Fi settles, then warm up once (with
 		// bounded boot retry only if the first attempt fails).
-		delays := []time.Duration{1500 * time.Millisecond, 5 * time.Second, 15 * time.Second}
+		delays := []time.Duration{300 * time.Millisecond, 2 * time.Second, 6 * time.Second, 15 * time.Second}
 		for _, delay := range delays {
 			timer := time.NewTimer(delay)
 			select {
@@ -245,10 +245,14 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 }
 
 type trojanDialer struct {
-	addr       string
-	passHash   []byte
-	dialer     *net.Dialer
-	tlsConfig  *tls.Config
+	addr      string
+	passHash  []byte
+	dialer    *net.Dialer
+	tlsConfig *tls.Config
+
+	resolveMu   sync.RWMutex
+	resolvedIP  string
+	resolvedExp time.Time
 }
 
 func newTrojanDialer(cfg Config, dialer *net.Dialer) *trojanDialer {
@@ -269,6 +273,33 @@ func newTrojanDialer(cfg Config, dialer *net.Dialer) *trojanDialer {
 	}
 }
 
+func (d *trojanDialer) dialAddr(ctx context.Context) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(d.addr)
+	if err != nil || net.ParseIP(host) != nil {
+		return d.dialer.DialContext(ctx, "tcp", d.addr)
+	}
+	now := time.Now()
+	d.resolveMu.RLock()
+	cached := d.resolvedIP
+	valid := cached != "" && now.Before(d.resolvedExp)
+	d.resolveMu.RUnlock()
+	if valid {
+		if raw, dialErr := d.dialer.DialContext(ctx, "tcp", net.JoinHostPort(cached, port)); dialErr == nil {
+			return raw, nil
+		}
+	}
+	ips, lookupErr := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	if lookupErr == nil && len(ips) > 0 {
+		ipStr := ips[0].String()
+		d.resolveMu.Lock()
+		d.resolvedIP = ipStr
+		d.resolvedExp = time.Now().Add(5 * time.Minute)
+		d.resolveMu.Unlock()
+		return d.dialer.DialContext(ctx, "tcp", net.JoinHostPort(ipStr, port))
+	}
+	return d.dialer.DialContext(ctx, "tcp", d.addr)
+}
+
 func (d *trojanDialer) DialContext(ctx context.Context, network, targetAddr string) (net.Conn, error) {
 	if !strings.HasPrefix(network, "tcp") {
 		return nil, errors.New("trojan dialer supports tcp only")
@@ -277,7 +308,7 @@ func (d *trojanDialer) DialContext(ctx context.Context, network, targetAddr stri
 	if err != nil {
 		return nil, err
 	}
-	raw, err := d.dialer.DialContext(ctx, "tcp", d.addr)
+	raw, err := d.dialAddr(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -288,7 +288,7 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 					_ = resp.Body.Close()
 					select {
-					case <-time.After(180 * time.Millisecond):
+					case <-time.After(80 * time.Millisecond):
 						continue
 					case <-ctx.Done():
 						return nil, fmt.Errorf("LLM transport: %w", ctx.Err())

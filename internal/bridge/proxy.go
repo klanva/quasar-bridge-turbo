@@ -2,8 +2,10 @@ package bridge
 
 import (
 	"context"
+	"crypto/tls"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,6 +22,37 @@ type Proxy struct {
 	Observer      func(direction string, kind websocket.MessageType, data []byte)
 	FrameObserver func(direction string, kind websocket.MessageType, data []byte, frame wire.Frame)
 	NewSession    func(context.Context, Sender, Sender) Session
+	OnConnect     func(context.Context)
+
+	httpOnce   sync.Once
+	httpClient *http.Client
+}
+
+func (p *Proxy) upstreamHTTPClient() *http.Client {
+	p.httpOnce.Do(func() {
+		dialer := &net.Dialer{
+			Timeout:       6 * time.Second,
+			KeepAlive:     15 * time.Second,
+			FallbackDelay: -1, // Skip Happy Eyeballs IPv6 probe stall on IPv4-first speakers.
+		}
+		p.httpClient = &http.Client{
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           dialer.DialContext,
+				ForceAttemptHTTP2:     false, // WebSocket Upgrade requires HTTP/1.1.
+				MaxIdleConns:          8,
+				MaxIdleConnsPerHost:   4,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   6 * time.Second,
+				ExpectContinueTimeout: 0,
+				TLSClientConfig: &tls.Config{
+					MinVersion:         tls.VersionTLS12,
+					ClientSessionCache: tls.NewLRUClientSessionCache(32),
+				},
+			},
+		}
+	})
+	return p.httpClient
 }
 
 type Sender func(context.Context, websocket.MessageType, []byte) error
@@ -55,8 +88,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			protocols = append(protocols, value)
 		}
 	}
+	if p.OnConnect != nil {
+		p.OnConnect(r.Context())
+	}
 	dialCtx, dialCancel := context.WithTimeout(r.Context(), 15*time.Second)
-	up, _, err := websocket.Dial(dialCtx, u.String(), &websocket.DialOptions{HTTPHeader: headers, Subprotocols: protocols})
+	up, _, err := websocket.Dial(dialCtx, u.String(), &websocket.DialOptions{
+		HTTPClient:   p.upstreamHTTPClient(),
+		HTTPHeader:   headers,
+		Subprotocols: protocols,
+	})
 	dialCancel()
 	if err != nil {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)

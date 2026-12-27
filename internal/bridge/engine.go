@@ -49,6 +49,7 @@ type Engine struct {
 	PerRequestTTSMarkup bool
 	SmartWebSearch      bool
 	Tuning              *RuntimeTuning
+	AnswerCache         *AnswerCache
 	FastPathStatus      func() (string, time.Duration)
 	Timezone            string
 	// StripPrefixes are model addresses removed only from outbound requests.
@@ -72,6 +73,15 @@ func isSpeculativeRun(ctx context.Context) bool {
 // AllowsSpeculative reports whether speculative ASR -> LLM pre-launch is safe.
 func (e *Engine) AllowsSpeculative() bool {
 	return e.Assistant == nil
+}
+
+// PreviewFastPath computes a read-only local fastpath answer without mutating
+// dialogue state or tickets (used for speculative Pre-TTS before EndOfUtt).
+func (e *Engine) PreviewFastPath(text string) (string, bool) {
+	if ShouldUsePerRequestTTSMarkup(text) {
+		return "", false
+	}
+	return TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus)
 }
 
 // CommitSpeculative persists a confirmed speculative hit into dialogue history.
@@ -329,6 +339,19 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	// Trust dialogue_context TTL (already bounded to 120s / 3 turns / 2000 chars)
 	// so multi-turn follow-ups after a 20-30s voice reply never hit surprise amnesia.
 	attachHistory := len(snapshot.Messages) > 0
+	cacheEligible := e.AnswerCache != nil && e.Assistant == nil && !useMarkup && !attachHistory
+	if cacheEligible {
+		if cached, ok := e.AnswerCache.Get(text); ok {
+			r.setModelAnswer(cached, false)
+			if isSpeculativeRun(ctx) {
+				return r, nil
+			}
+			if !e.dialogue().Commit(ctx, ticket, text, r.Answer, false) {
+				return Resolution{Route: r.Route}, context.Canceled
+			}
+			return r, nil
+		}
+	}
 	if attachHistory {
 		messages = append(messages, snapshot.Messages...)
 	}
@@ -372,6 +395,9 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	}
 	r.setModelAnswer(answer, useMarkup)
 	r.private = private
+	if cacheEligible && !private && strings.TrimSpace(r.Answer) != "" {
+		e.AnswerCache.Put(text, r.Answer)
+	}
 	if isSpeculativeRun(ctx) {
 		// Defer committing until EndOfUtt confirms a speculative hit so aborted
 		// mid-sentence speculations can never pollute dialogue history.

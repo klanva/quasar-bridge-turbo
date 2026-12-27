@@ -227,6 +227,7 @@ func main() {
 		PerRequestTTSMarkup: !cfg.LLMTTSMarkup,
 		SmartWebSearch:      false,
 		Tuning:              tuning,
+		AnswerCache:         bridge.NewAnswerCache(64),
 		Timezone:            cfg.AssistantTools.Timezone,
 	}
 	// Recovery is a direct command path, independent of assistant tool settings
@@ -403,6 +404,11 @@ func main() {
 			prewarmURL = prewarmBase + "/models"
 		}
 
+		if prewarmURL != "" {
+			proxy.OnConnect = func(c context.Context) {
+				netproxy.WarmOnWake(c, lc.HTTP, prewarmURL, 10*time.Second)
+			}
+		}
 		proxy.NewSession = func(ctx context.Context, up, down bridge.Sender) bridge.Session {
 			n := bridge.NewNative(ctx, up, down, engine)
 			n.GateText = false
@@ -413,7 +419,7 @@ func main() {
 			n.Metrics = metrics
 			if prewarmURL != "" {
 				n.OnVoiceWake = func() {
-					netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 15*time.Second)
+					netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 10*time.Second)
 				}
 			}
 			if cfg.LocalProgress.Enabled {

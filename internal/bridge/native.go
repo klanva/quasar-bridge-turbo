@@ -80,13 +80,15 @@ type speculativeRun struct {
 	preTextDone bool
 
 	// Pre-synthesized TTS state (guarded by Native.mu).
-	preTTSID     string
-	preTTSStream uint32
-	preTTSSpeak  *server.TServerMessage
-	preTTSBuf    [][]byte
-	preTTSBytes  int
-	preTTSClosed bool
-	preTTSUsed   bool
+	preTTSID       string
+	preTTSStream   uint32
+	preTTSSpeak    *server.TServerMessage
+	preTTSBuf      [][]byte
+	preTTSBytes    int
+	preTTSClosed   bool
+	preTTSUsed     bool
+	whisperChecked bool
+	whisper        bool
 
 	result Resolution
 	err    error
@@ -171,6 +173,30 @@ func (s *speculativeRun) handleTextDone(launchFirst func(string)) {
 		onChunk(rem)
 	} else if firstChunk != "" && launchFirst != nil {
 		launchFirst(firstChunk)
+	}
+}
+
+// handleCompleteForPreTTS launches pre-TTS for an already-complete local or
+// cached answer in one single Yandex TTS call (preserving natural prosody and
+// avoiding unnecessary mid-phrase splitting).
+func (s *speculativeRun) handleCompleteForPreTTS(text string, launchFirst func(string)) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	s.deliveryMu.Lock()
+	if s.firstDelta.IsZero() {
+		s.firstDelta = time.Now()
+	}
+	if s.preStarted || s.onPreChunk != nil {
+		s.deliveryMu.Unlock()
+		return
+	}
+	s.preStarted = true
+	s.preTextDone = true
+	s.deliveryMu.Unlock()
+	if launchFirst != nil {
+		launchFirst(text)
 	}
 }
 
@@ -1358,11 +1384,19 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 
 		if n.resolver != nil && strings.TrimSpace(text) != "" {
 			if specHit {
-				startParallelWhisper()
-				slog.Info("native_speculative_hit", "request", requestTag(p.id), "route", spec.decision.Route, "headstart_ms", turnStarted.Sub(spec.started).Milliseconds())
 				n.mu.Lock()
 				hasPreTTS := spec.preTTSID != ""
+				whisperChecked := spec.whisperChecked
+				specWhisper := spec.whisper
+				if whisperChecked {
+					p.inputWhisper = specWhisper
+					audioInput = nil
+				}
 				n.mu.Unlock()
+				if !whisperChecked {
+					startParallelWhisper()
+				}
+				slog.Info("native_speculative_hit", "request", requestTag(p.id), "route", spec.decision.Route, "headstart_ms", turnStarted.Sub(spec.started).Milliseconds())
 				specAlreadyDone := false
 				select {
 				case <-spec.done:
@@ -1850,7 +1884,7 @@ func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.
 		return
 	}
 	fields := strings.Fields(norm)
-	if len(fields) < 2 || utf8.RuneCountInString(norm) < 10 {
+	if len(fields) < 2 || utf8.RuneCountInString(norm) < 8 {
 		p.specCandidate = norm
 		p.specPartialN = 0
 		return
@@ -1916,6 +1950,10 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 		if pcm, err := decodeWhisperOpus(audioSnap); err == nil {
 			whisper = acousticWhisper(pcm).Whisper
 		}
+		n.mu.Lock()
+		spec.whisperChecked = true
+		spec.whisper = whisper
+		n.mu.Unlock()
 	}
 	slog.Info("native_speculative_pre_tts", "request", requestTag(p.id), "chunk_bytes", len(chunk), "whisper", whisper)
 	if err := n.sendTtsGenerate(spec.ctx, preID, chunk, whisper); err != nil {
@@ -2064,7 +2102,7 @@ func (n *Native) tryLaunchSpeculative(p *nativeRequest, text, norm string) {
 	}
 	// Pure read-only route preview (never consumes dialogue state or calls classifier LLM).
 	decision := specRes.PreviewRoute(p.ctx, text)
-	if decision.Route != "llm" || decision.Source == "dialogue_retry" || decision.Source == "dialogue_reset" || decision.Source == "bridge_configuration" {
+	if (decision.Route != "llm" && decision.Route != "fastpath") || decision.Source == "dialogue_retry" || decision.Source == "dialogue_reset" || decision.Source == "bridge_configuration" {
 		return
 	}
 	n.mu.Lock()
@@ -2091,11 +2129,26 @@ func (n *Native) tryLaunchSpeculative(p *nativeRequest, text, norm string) {
 	p.spec = spec
 	n.mu.Unlock()
 
-	slog.Info("native_speculative_launch", "request", requestTag(p.id), "text_bytes", len(text))
+	slog.Info("native_speculative_launch", "request", requestTag(p.id), "route", decision.Route, "text_bytes", len(text))
 	defer close(spec.done)
 	defer specCancel()
 	launchPreTTS := func(chunk string) {
 		n.wg.Go(func() { n.startSpecPreTTS(p, spec, chunk) })
+	}
+	if decision.Route == "fastpath" {
+		fp, ok := n.resolver.(interface{ PreviewFastPath(string) (string, bool) })
+		if !ok {
+			return
+		}
+		ans, ok := fp.PreviewFastPath(text)
+		if !ok || strings.TrimSpace(ans) == "" {
+			return
+		}
+		spec.result = Resolution{Route: "llm", Answer: ans}
+		if n.streamingTTSEnabled() {
+			spec.handleCompleteForPreTTS(ans, launchPreTTS)
+		}
+		return
 	}
 	resolveCtx := llm.WithTextDelta(withSpeculativeRun(specCtx), func(delta string) {
 		spec.handleDeltaWithPreTTS(delta, launchPreTTS)
@@ -2104,6 +2157,10 @@ func (n *Native) tryLaunchSpeculative(p *nativeRequest, text, norm string) {
 		spec.handleTextDone(launchPreTTS)
 	})
 	spec.result, spec.err = routed.ResolveDecision(resolveCtx, text, decision)
+	if spec.err == nil && strings.TrimSpace(spec.result.Answer) != "" && n.streamingTTSEnabled() {
+		// Instant cache hits return without streaming deltas; pre-synthesize as one clean chunk.
+		spec.handleCompleteForPreTTS(spec.result.Answer, launchPreTTS)
+	}
 }
 
 func (n *Native) recordTurnMetric(route, query string, streamingTTS, specHit bool, decideMS int64, turnStart, firstDelta, firstTTS time.Time) {
