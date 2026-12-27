@@ -33,7 +33,6 @@ OPTIMIZED_SYSTEM_PROMPT = (
     "Первое предложение делай коротким (до 10–12 слов) и сразу с главным ответом; по умолчанию укладывайся в 1–2 предложения (подробнее только если явно попросят). "
     "Пиши числа, даты и единицы так, чтобы их приятно слушалось вслух. "
     "Английские термины и аббревиатуры, которые синтезатор может исказить, пиши по-русски как произносятся (например: Вай-Фай, Эй-Пи-Ай, Гитхаб). "
-    "Город по умолчанию — Санкт-Петербург. "
     "Для базовых знаний, объяснений и логики отвечай сразу без поиска. "
     "Если спрашивают про свежие события, курсы, цены, незнакомые модели, версии, программы или факты, в которых ты не уверен, — сразу используй веб-поиск и дай готовый ответ. "
     "Никогда не пиши «проверю» или «поищу» вместо самого ответа и не переспрашивай уточнения."
@@ -251,13 +250,17 @@ OPTIMIZED_REFUSAL = {
 }
 
 
-def patch_config(cfg: dict) -> dict:
+def patch_config(cfg: dict, city: str = "") -> dict:
     # Keep pure fast gpt-6-luna (no multi-model escalation).
     cfg["llm_model"] = "gpt-6-luna"
     cfg["llm_reasoning_effort"] = "none"
     cfg["llm_tts_markup"] = False
     cfg["llm_strip_prefixes"] = STRIP_PREFIXES
-    cfg["llm_system_prompt"] = OPTIMIZED_SYSTEM_PROMPT
+    prompt = OPTIMIZED_SYSTEM_PROMPT
+    city = city.strip()
+    if city:
+        prompt = f"{prompt} Город по умолчанию — {city}."
+    cfg["llm_system_prompt"] = prompt
 
     cfg["dialogue_context"] = {
         "enabled": True,
@@ -286,6 +289,7 @@ def main() -> int:
     parser.add_argument("--input", "-i", help="Input config.json path")
     parser.add_argument("--output", "-o", help="Output patched config.json path")
     parser.add_argument("--in-place", help="Patch config.json in place (writes backup .bak first)")
+    parser.add_argument("--city", default="", help="Optional default city to append to the system prompt")
     args = parser.parse_args()
 
     if args.in_place:
@@ -300,7 +304,7 @@ def main() -> int:
         parser.error("Specify either --in-place PATH or both --input and --output")
 
     data = json.loads(src.read_text(encoding="utf-8-sig"))
-    patched = patch_config(data)
+    patched = patch_config(data, city=args.city)
     with dst.open("w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(patched, ensure_ascii=False, indent=2) + "\n")
     print(f"Patched config written to {dst} (rules={len(patched['routing']['rules'])}, ttl={patched['dialogue_context']['ttl_seconds']}s)")

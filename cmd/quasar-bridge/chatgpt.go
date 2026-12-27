@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/skrashevich/quasar-bridge/internal/chatgpt"
@@ -31,18 +33,32 @@ func newLLMClient(cfg config, apiKey string) *llm.Client {
 		c.PromptCacheKey = "quasar-bridge-voice-v1"
 		c.TextVerbosity = "low"
 		c.SearchContextSize = "low"
-		tz := cfg.AssistantTools.Timezone
-		if tz == "" {
-			tz = "Europe/Moscow"
-		}
-		c.WebSearchLocation = map[string]string{
-			"type":     "approximate",
-			"country":  "RU",
-			"city":     "Saint Petersburg",
-			"timezone": tz,
-		}
+		c.WebSearchLocation = webSearchLocationFromEnv(cfg.AssistantTools.Timezone)
 	}
 	return c
+}
+
+func webSearchLocationFromEnv(fallbackTZ string) map[string]string {
+	country := strings.TrimSpace(os.Getenv("QUASAR_WEB_SEARCH_COUNTRY"))
+	city := strings.TrimSpace(os.Getenv("QUASAR_WEB_SEARCH_CITY"))
+	tz := strings.TrimSpace(os.Getenv("QUASAR_WEB_SEARCH_TZ"))
+	if country == "" && city == "" && tz == "" {
+		return nil
+	}
+	loc := map[string]string{"type": "approximate"}
+	if country != "" {
+		loc["country"] = country
+	}
+	if city != "" {
+		loc["city"] = city
+	}
+	if tz == "" {
+		tz = strings.TrimSpace(fallbackTZ)
+	}
+	if tz != "" {
+		loc["timezone"] = tz
+	}
+	return loc
 }
 
 func runChatGPTAuth(ctx context.Context, action, path, address string, out io.Writer) error {
