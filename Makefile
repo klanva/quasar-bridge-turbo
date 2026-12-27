@@ -2,8 +2,9 @@ VERSION ?= 0.8.2-turbo
 LDFLAGS := -s -w -X github.com/skrashevich/quasar-bridge/internal/update.Version=$(VERSION)
 SLIM_TAGS := noairplay,nomcp
 DIST := dist
+PKG ?= ./internal/bridge
 
-.PHONY: all build build-arm64 build-armv7 build-slim-arm64 build-slim-armv7 build-amd64 build-darwin build-windows build-all fast-ntp test check clean
+.PHONY: all build build-arm64 build-armv7 build-slim-arm64 build-slim-armv7 build-amd64 build-darwin build-windows build-all fast-ntp test test-device check clean
 
 all: build
 
@@ -40,9 +41,13 @@ build-all: build-arm64 build-armv7 build-slim-arm64 build-slim-armv7 build-amd64
 test:
 	go test -race ./... -count=1 -timeout=60s
 
+test-device:
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-on-device.ps1 -Package "$(PKG)"
+
 check:
 	python3 scripts/check-public-tree.py
 	go vet ./...
+	go vet -tags "$(SLIM_TAGS)" ./...
 
 clean:
 	rm -rf $(DIST)

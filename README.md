@@ -58,7 +58,7 @@
 Время, дата, день недели, проценты, корни, арифметика, статус моста, приветствия и «спасибо» отрабатывают прямо на колонке за доли миллисекунды — ещё до обращения к сети. Приветствия, похвала и благодарности выбираются из живых наборов фраз с защитой от повтора двух одинаковых ответов подряд.
 
 ### Стабильный кэш промпта и свежие факты
-Штамп даты в системном промпте стабилен 24 часа (минуты больше не сбивают KV-кэш на сервере модели каждые 60 секунд). Веб-поиск в OpenAI Responses API работает автономно с привязкой к твоему городу и часовому поясу — цены, новости и версии программ приходят сразу актуальными.
+Штамп даты в системном промпте стабилен 24 часа (минуты больше не сбивают KV-кэш на сервере модели каждые 60 секунд). Веб-поиск в OpenAI Responses API работает автономно, а привязку к городу и часовому поясу можно опционально задать через `QUASAR_WEB_SEARCH_COUNTRY`, `QUASAR_WEB_SEARCH_CITY` и `QUASAR_WEB_SEARCH_TZ` — без зашитой геолокации в бинарнике.
 
 ### Разгон холодной загрузки Мини 2 до 7 секунд *(опционально)*
 В репозиторий включены утилита **`cmd/fast-ntp`** (синхронизирует системные часы по NTP за **`<10 мс`** вместо 6–32 секунд в `chronyd`), патчер конфига **`scripts/patch_speaker_config.py`** и подробный пошаговый гайд **[docs/mini2-boot-tuning.md](docs/mini2-boot-tuning.md)** — как безопасно сбить старт Мини 2 с `66.3 с` до **`6.93 с`** с полным резервным копированием и откатом.
@@ -137,21 +137,24 @@
 
 ## Установка
 
-### На Яндекс Станцию (с root-доступом по SSH)
+### На Яндекс Станцию (сборка из исходников и деплой по SSH)
+
+Собери свежий бинарник под архитектуру колонки (`make build-slim-arm64` без AirPlay/MCP или `make build-arm64` — полная сборка) и обнови `/data/opt/quasar-bridge/app/bin/quasar-bridge`:
 
 ```sh
-curl -fsSL -o /tmp/install-quasar-bridge.sh \
-  https://github.com/klanva/quasar-bridge-turbo/releases/latest/download/install.sh \
-  && sh /tmp/install-quasar-bridge.sh root@SPEAKER_IP -p 2222
-```
-
-Или собери свежий бинарник локально и замени `/data/opt/quasar-bridge/app/bin/quasar-bridge`:
-
-```sh
+git clone https://github.com/klanva/quasar-bridge-turbo.git
+cd quasar-bridge-turbo
 make build-slim-arm64
 scp -P 2222 dist/quasar-bridge-slim-linux-arm64 root@SPEAKER_IP:/data/opt/quasar-bridge/app/bin/quasar-bridge
 ssh -p 2222 root@SPEAKER_IP 'sh /data/opt/quasar-bridge/app/control.sh restart'
 ```
+
+> **Установщик `install.sh`:** после публикации релизных архивов в GitHub Releases скрипт можно забирать напрямую из ветки `main` (или указать своё зеркало через `QUASAR_RELEASE_URL`):
+> ```sh
+> curl -fsSL -o /tmp/install-quasar-bridge.sh \
+>   https://raw.githubusercontent.com/klanva/quasar-bridge-turbo/main/install.sh \
+>   && sh /tmp/install-quasar-bridge.sh root@SPEAKER_IP -p 2222
+> ```
 
 ### Включение встроенного Trojan-TLS *(опционально)*
 
@@ -163,10 +166,24 @@ QUASAR_TROJAN_PASSWORD="your-trojan-password"
 QUASAR_TROJAN_SNI="your-vps.example.com"
 ```
 
+### Геолокация веб-поиска ChatGPT *(опционально)*
+
+По умолчанию геолокация веб-поиска не отправляется (`nil`), чтобы бинарник работал одинаково в любой стране. При желании задай свой регион в `/data/opt/quasar-bridge/runtime.env`:
+
+```sh
+QUASAR_WEB_SEARCH_COUNTRY="RU"
+QUASAR_WEB_SEARCH_CITY="Moscow"
+QUASAR_WEB_SEARCH_TZ="Europe/Moscow"
+```
+
+Если `QUASAR_WEB_SEARCH_TZ` не задан, но указан город или страна, подставится `assistant_tools.timezone` из `config.json`.
+
 ### Быстрый тюнинг конфига для Мини 2
 
 ```sh
 python3 scripts/patch_speaker_config.py --in-place /data/opt/quasar-bridge/config.json
+# опционально добавить город по умолчанию в системный промпт:
+python3 scripts/patch_speaker_config.py --in-place /data/opt/quasar-bridge/config.json --city "Москва"
 ```
 
 Скрипт не трогает токены, ключи и адреса — только обновляет правила маршрутизации, список отказов Алисы, 120-секундный контекст и голосовой системный промпт.
