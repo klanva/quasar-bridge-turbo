@@ -58,7 +58,7 @@ jobs:
       - run: CGO_ENABLED=0 go build -trimpath -o /tmp/station-pcm-package github.com/skrashevich/station-airplay/cmd/station-pcm-package
       - name: Check shell syntax
         run: |
-          for script in install.sh packaging/speaker/*.sh packaging/speaker/S96quasar-bridge; do
+          for script in install.sh tune-mini2.sh packaging/speaker/*.sh packaging/speaker/S96quasar-bridge; do
             sh -n "$script"
           done
       - name: Test standalone installation with BusyBox
@@ -77,6 +77,10 @@ jobs:
             python3 scripts/build-source-package.py
           fi
           cp install.sh dist/install.sh
+          cp tune-mini2.sh dist/tune-mini2.sh
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/fast-ntp-linux-arm64 ./cmd/fast-ntp
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o dist/fast-ntp-linux-armv7 ./cmd/fast-ntp
+          (cd dist && sha256sum fast-ntp-linux-arm64 > fast-ntp-linux-arm64.sha256 && sha256sum fast-ntp-linux-armv7 > fast-ntp-linux-armv7.sha256)
       - name: Keep common release assets
         if: inputs.upload-speaker
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -84,6 +88,11 @@ jobs:
           name: speaker-release-common
           path: |
             dist/install.sh
+            dist/tune-mini2.sh
+            dist/fast-ntp-linux-arm64
+            dist/fast-ntp-linux-arm64.sha256
+            dist/fast-ntp-linux-armv7
+            dist/fast-ntp-linux-armv7.sha256
             dist/quasar-bridge-source.tar.gz
             dist/quasar-bridge-source.tar.gz.sha256
           if-no-files-found: error

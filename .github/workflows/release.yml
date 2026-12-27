@@ -63,6 +63,7 @@ jobs:
           cd dist
           for arch in arm64 armv7; do
             sha256sum --check "quasar-bridge-linux-$arch.tar.gz.sha256"
+            sha256sum --check "fast-ntp-linux-$arch.sha256"
           done
           sha256sum --check quasar-bridge-source.tar.gz.sha256
 
@@ -81,6 +82,9 @@ jobs:
           # A failed upload leaves a draft that a rerun can complete.
           gh release upload "$RELEASE_TAG" --clobber \
             ./install.sh \
+            ./tune-mini2.sh \
+            ./fast-ntp-linux-arm64 ./fast-ntp-linux-arm64.sha256 \
+            ./fast-ntp-linux-armv7 ./fast-ntp-linux-armv7.sha256 \
             ./quasar-bridge-source.tar.gz ./quasar-bridge-source.tar.gz.sha256 \
             ./quasar-bridge-linux-arm64.tar.gz ./quasar-bridge-linux-arm64.tar.gz.sha256 \
             ./quasar-bridge-linux-armv7.tar.gz ./quasar-bridge-linux-armv7.tar.gz.sha256

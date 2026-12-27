@@ -51,6 +51,9 @@ func main() {
 	speakerConfig := flag.String("speaker-config", "/system/vendor/quasar/quasar.cfg", "firmware configuration path")
 	speakerBackup := flag.String("speaker-backup", "/data/opt/quasar-bridge/endpoint-backup.json", "persistent endpoint backup")
 	speakerURL := flag.String("speaker-url", "ws://127.0.0.1:8443/uni.ws", "on-device bridge URL")
+	tuneAction := flag.String("tune", "", "apply a safe JSON tune action: eq, eq-stock, debloat, launch-no-telemetry, bridge-config")
+	tuneLaunch := flag.String("launch-config", "/system/vendor/quasar/launch.json", "firmware launch.json path for -tune")
+	tuneCity := flag.String("tune-city", "", "optional default city for -tune bridge-config")
 	flag.Parse()
 	if *version {
 		fmt.Println(update.Version)
@@ -63,6 +66,14 @@ func main() {
 	}
 	if _, ok := os.LookupEnv("GOGC"); !ok {
 		debug.SetGCPercent(400)
+	}
+	if *tuneAction != "" {
+		if err := runTuneAction(*tuneAction, *speakerConfig, *tuneLaunch, *path, *tuneCity); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Printf("Tune action %s applied successfully\n", *tuneAction)
+		return
 	}
 	if *speakerAction != "" {
 		if err := setSpeakerEndpoint(*speakerConfig, *speakerBackup, *speakerURL, *speakerAction); err != nil {

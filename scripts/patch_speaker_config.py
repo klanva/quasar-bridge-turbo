@@ -250,9 +250,10 @@ OPTIMIZED_REFUSAL = {
 }
 
 
-def patch_config(cfg: dict, city: str = "") -> dict:
-    # Keep pure fast gpt-6-luna (no multi-model escalation).
-    cfg["llm_model"] = "gpt-6-luna"
+def patch_config(cfg: dict, city: str = "", model: str = "") -> dict:
+    # Preserve the user's chosen llm_model unless --model is explicitly passed.
+    if model.strip():
+        cfg["llm_model"] = model.strip()
     cfg["llm_reasoning_effort"] = "none"
     cfg["llm_tts_markup"] = False
     cfg["llm_strip_prefixes"] = STRIP_PREFIXES
@@ -290,6 +291,7 @@ def main() -> int:
     parser.add_argument("--output", "-o", help="Output patched config.json path")
     parser.add_argument("--in-place", help="Patch config.json in place (writes backup .bak first)")
     parser.add_argument("--city", default="", help="Optional default city to append to the system prompt")
+    parser.add_argument("--model", default="", help="Optional llm_model override (keeps current model by default)")
     args = parser.parse_args()
 
     if args.in_place:
@@ -304,7 +306,7 @@ def main() -> int:
         parser.error("Specify either --in-place PATH or both --input and --output")
 
     data = json.loads(src.read_text(encoding="utf-8-sig"))
-    patched = patch_config(data, city=args.city)
+    patched = patch_config(data, city=args.city, model=args.model)
     with dst.open("w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(patched, ensure_ascii=False, indent=2) + "\n")
     print(f"Patched config written to {dst} (rules={len(patched['routing']['rules'])}, ttl={patched['dialogue_context']['ttl_seconds']}s)")

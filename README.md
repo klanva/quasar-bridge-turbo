@@ -60,11 +60,12 @@
 - **Быстрый шёпот (`5.5×`):** классификация запускается ещё во время записи речи с микрофона (`71–86 мс` на ARM64).
 - **Чистая русская речь и музыка:** нормализация валют (`$`, `€`, `₽`), градусов, единиц (`ГБ`, `Мбит/с`, `ГГц`, `кВт·ч`, `дБ`) и англоязычных названий (`Wi-Fi`, `AirPlay`, `Bluetooth`, `iPhone`, `USB-C`, `VPN` и др.); удаление фразы *«Ссылка доступна в текстовом ответе»*; плавное затухание и быстрый возврат музыки (без лишнего прослушивания после ответа поверх трека).
 
-### Настройка Мини 2: Hi-Fi эквалайзер, зачистка балласта и старт за `6.93 с` *(опционально)*
-Всё проверено на реальной Яндекс Станции Мини 2 и описано в **[гайде по настройке Мини 2](docs/mini2-boot-tuning.md)** с полной резервной копией и откатом:
-- **10-полосный Hi-Fi эквалайзер (`F32LE`):** пересборка GStreamer-тракта с 4-полюсным ФВЧ на `55 Гц` (убирает бубнёж и перегруз динамика), запасом по уровню `0.80`, 10-полосной коррекцией (прибранный низ, чистая середина, открытый верх) и мягким компрессором (`soft-knee`).
-- **Зачистка системного балласта и ZRAM:** отключение `maind --telemetry` (`+23 МБ` свободной ОЗУ), `128 МБ` LZO ZRAM (`swappiness=10`), отключение 8-канального дампа `audiosender`, записей `teleme3d` в NAND, `fluent-bitd`, `monitord`, `traffic_monitor` и `Minidump` (`quasar.cfg` уменьшен с `62` до `49 КБ`), отключение лишней онлайн-проверки споттера активации и градиентная подсветка кольца.
-- **Холодная загрузка за `6.93 с`:** мгновенная синхронизация часов `fast-ntp` (`<10 мс`), кэш частоты Wi-Fi и развод очереди сервисов (`66.3 с → 6.93 с`, «Алиса» слышит уже на `6.45 с`).
+### Настройка Мини 2 в одну команду: Hi-Fi эквалайзер, ZRAM и старт за `6.93 с` *(опционально)*
+Никакого ручного редактирования JSON и скриптов — всё ставится интерактивным мастером **[`tune-mini2.sh`](tune-mini2.sh)** с автоматическим бэкапом и полным откатом (подробнее в **[гайде Мини 2](docs/mini2-boot-tuning.md)**):
+- **Hi-Fi 10-полосный эквалайзер (`F32LE`):** 4-полюсный ФВЧ на `55 Гц` (убирает бубнёж и перегруз динамика), запас по уровню `0.80`, 10-полосная коррекция и мягкий компрессор (`soft-knee`).
+- **Память и тишина (`+23 МБ` ОЗУ + `128 МБ` ZRAM):** отключение `maind --telemetry`, сжатый LZO ZRAM (`swappiness=10`), отключение дампов `audiosender`, записей `teleme3d` в NAND и `Minidump`, градиентная подсветка кольца.
+- **Холодная загрузка за `6.93 с` *(только `axg_mini2_revf-uni`)*:** `fast-ntp` (`<10 мс`), кэш канала Wi-Fi и развод очереди сервисов (`66.3 с → 6.93 с`, «Алиса» слышит уже на `6.45 с`).
+- **Турбо-конфиг + Trojan-TLS *(подходит для любых Станций)*:** 7 быстрых правил, контекст `120 с`, промпт и встроенный Trojan-TLS без ручной правки файлов.
 
 ---
 
@@ -123,9 +124,9 @@
 
 ## Установка
 
-### На рутованную Станцию одной командой
+### Шаг 1. Установка Quasar Bridge Turbo (любая рутованная Станция)
 
-Скрипт определит архитектуру (`ARM64` / `ARMv7`), скачает свежий релиз с проверкой SHA-256 и настроит автозапуск:
+Скрипт сам определит архитектуру (`ARM64` / `ARMv7`), скачает свежий релиз с проверкой SHA-256, настроит автозапуск и при необходимости предложит указать встроенный **Trojan-TLS** прямо в мастере:
 
 ```sh
 curl -fsSL -o /tmp/install-quasar-bridge.sh \
@@ -133,20 +134,35 @@ curl -fsSL -o /tmp/install-quasar-bridge.sh \
   && sh /tmp/install-quasar-bridge.sh root@SPEAKER_IP -p 2222
 ```
 
-После установки откройте веб-панель колонки на порту `:2704` для подключения ChatGPT или API-ключа.
+*(На Windows запускайте команду из Git Bash или WSL; `SPEAKER_IP` — локальный IP вашей колонки.)*
+
+После установки откройте веб-панель колонки на порту `:2704` (`http://SPEAKER_IP:2704/diagnostics/`).
+
+### Шаг 2 *(опционально)*. Эквалайзер, ZRAM, быстрый старт `6.93 с`, Турбо-конфиг и Trojan-TLS
+
+Запустите интерактивный мастер **`tune-mini2.sh`** — он сам сделает резервную копию заводских файлов, проверит ревизию платы и даст выбрать нужные модули (или откатить всё в 1 клик):
+
+```sh
+curl -fsSL -o /tmp/tune-mini2.sh \
+  https://raw.githubusercontent.com/klanva/quasar-bridge-turbo/main/tune-mini2.sh \
+  && sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222
+```
+
+Можно сразу передать флаг без меню: `--eq` (только Hi-Fi эквалайзер), `--memory` (`+23 МБ` ОЗУ + ZRAM), `--boot` (старт `6.93 с` для Мини 2 `revf-uni`), `--bridge` (Турбо-правила и промпт), `--trojan` (настройка Trojan-TLS), `--status` (проверка состояния) или `--rollback` (полный откат к заводским файлам).
 
 <details>
 <summary>Сборка из исходников и цели Makefile (Go 1.27+)</summary>
 
-Для Мини 2 и Лайт без AirPlay и Home Assistant рекомендуется сборка `slim` — она расходует меньше памяти:
+Для Мини 2 и Лайт без AirPlay и Home Assistant можно собрать облегчённый вариант `slim` — он меньше по размеру и быстрее стартует:
 
 ```sh
 git clone https://github.com/klanva/quasar-bridge-turbo.git
 cd quasar-bridge-turbo
 make build-slim-arm64
-scp -P 2222 dist/quasar-bridge-slim-linux-arm64 root@SPEAKER_IP:/data/opt/quasar-bridge/app/bin/quasar-bridge
-ssh -p 2222 root@SPEAKER_IP 'sh /data/opt/quasar-bridge/app/control.sh restart'
+ssh -p 2222 root@SPEAKER_IP 'cat > /data/opt/quasar-bridge/app/bin/quasar-bridge.new && chmod 755 /data/opt/quasar-bridge/app/bin/quasar-bridge.new && mv -f /data/opt/quasar-bridge/app/bin/quasar-bridge.new /data/opt/quasar-bridge/app/bin/quasar-bridge && sh /data/opt/quasar-bridge/app/control.sh restart' < dist/quasar-bridge-slim-linux-arm64
 ```
+
+*(Через `ssh ... 'cat > ...'` работает даже на прошивках с BusyBox/Dropbear без `scp`.)*
 
 | Цель | Команда | Назначение |
 | :--- | :--- | :--- |
@@ -162,9 +178,9 @@ ssh -p 2222 root@SPEAKER_IP 'sh /data/opt/quasar-bridge/app/control.sh restart'
 </details>
 
 <details>
-<summary>Настройка встроенного Trojan-TLS и региона веб-поиска (опционально)</summary>
+<summary>Ручная настройка Trojan-TLS и региона веб-поиска (если не через мастер)</summary>
 
-Добавьте переменные в `/data/opt/quasar-bridge/runtime.env` на колонке и перезапустите сервис:
+Проще всего настроить через `sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --trojan`. Для ручной правки добавьте переменные в `/data/opt/quasar-bridge/runtime.env` на колонке и перезапустите сервис:
 
 ```sh
 # Trojan-TLS только для OpenAI / ChatGPT (Яндекс всегда идёт напрямую)
@@ -176,19 +192,6 @@ QUASAR_TROJAN_SNI="your-vps.example.com"
 QUASAR_WEB_SEARCH_COUNTRY="RU"
 QUASAR_WEB_SEARCH_CITY="Moscow"
 QUASAR_WEB_SEARCH_TZ="Europe/Moscow"
-```
-
-</details>
-
-<details>
-<summary>Патч конфига для Мини 2</summary>
-
-Обновляет правила маршрутизации, список отказов Алисы, 120-секундный контекст и системный промпт, не затрагивая токены и ключи:
-
-```sh
-python3 scripts/patch_speaker_config.py --in-place /data/opt/quasar-bridge/config.json
-# опционально указать город по умолчанию в системном промпте:
-python3 scripts/patch_speaker_config.py --in-place /data/opt/quasar-bridge/config.json --city "Москва"
 ```
 
 </details>

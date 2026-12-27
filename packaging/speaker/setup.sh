@@ -94,6 +94,36 @@ setting() {
  printf '%s' "$2" | sed 's/[\\`"$]/\\&/g'
  printf '"\n'
 }
+configure_trojan() {
+ section 'Встроенный Trojan-TLS (только для OpenAI / ChatGPT)'
+ info 'Яндекс (Алиса и музыка) всегда остаётся напрямую без туннеля.'
+ ask 'Адрес сервера Trojan (host:port, Enter — отключить):'
+ t_addr=$answer
+ if [ -f "$state/runtime.env" ]; then
+  sed '/^# BEGIN QUASAR TROJAN$/,/^# END QUASAR TROJAN$/d; /^QUASAR_TROJAN_/d' "$state/runtime.env" > "$saved/runtime.trojan"
+ else
+  : > "$saved/runtime.trojan"
+ fi
+ if [ -n "$t_addr" ]; then
+  secret 'Пароль Trojan:'
+  t_pass=$answer
+  t_def_sni=${t_addr%:*}
+  ask "SNI домен [$t_def_sni]:"
+  t_sni=${answer:-$t_def_sni}
+  {
+   printf '\n# BEGIN QUASAR TROJAN\n'
+   setting QUASAR_TROJAN_ADDR "$t_addr"
+   setting QUASAR_TROJAN_PASSWORD "$t_pass"
+   setting QUASAR_TROJAN_SNI "$t_sni"
+   printf '# END QUASAR TROJAN\n'
+  } >> "$saved/runtime.trojan"
+  ok "Trojan-TLS сохранён ($t_addr)."
+ else
+  ok 'Trojan-TLS отключён.'
+ fi
+ mv "$saved/runtime.trojan" "$state/runtime.env"
+ chmod 0600 "$state/runtime.env"
+}
 save_configuration() {
  changed=true
  if [ ! -f "$state/config.json" ]; then
@@ -255,10 +285,19 @@ if [ "$configure" = true ]; then
   chat_parameters='{}'
   save_configuration
   if ! choose_model; then
-   ask 'Ввести настройки подключения заново? [Y/n]'
-   answer=${answer:-y}
-   yes || exit 1
-   continue
+   printf '\n'
+   info '1 — Ввести подключение заново (по умолчанию)'
+   info '2 — Настроить встроенный Trojan-TLS (если OpenAI заблокирован)'
+   info '0 — Отменить установку'
+   ask 'Что сделать? [1]:'
+   case "$answer" in
+    2)
+     configure_trojan
+     choose_model || continue
+     ;;
+    ''|1|y|Y|yes|YES|д|Д|да|Да) continue ;;
+    *) exit 1 ;;
+   esac
   fi
   save_configuration
   if [ "$api" = chat_completions ] && ! probe_compatibility; then
@@ -283,6 +322,7 @@ if [ "$configure" = true ]; then
    info '1 — Изменить подключение к нейросети (по умолчанию)'
    info '2 — Изменить URL Home Assistant'
    info '3 — Повторить проверку'
+   info '4 — Настроить встроенный Trojan-TLS (если OpenAI заблокирован)'
    info '0 — Отменить установку'
    ask 'Что сделать? [1]:'
    case "$answer" in
@@ -296,8 +336,11 @@ if [ "$configure" = true ]; then
      save_configuration
      ;;
     3) ;;
+    4)
+     configure_trojan
+     ;;
     0|n|N|no|NO|н|Н|нет|Нет) exit 1 ;;
-    *) warn 'Введите 1, 2, 3 или 0.' ;;
+    *) warn 'Введите 1, 2, 3, 4 или 0.' ;;
    esac
   done
  done

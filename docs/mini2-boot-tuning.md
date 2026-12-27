@@ -1,7 +1,50 @@
-# Оптимизация холодной загрузки Яндекс Станции Мини 2 (`66.3 с → 6.93 с`)
+# Настройка Яндекс Станции Мини 2: звук, ОЗУ и старт за `6.93 с`
 
-> **Важно:** этот гайд — **отдельная, необязательная настройка ОС колонки** для владельцев рутованной **Яндекс Станции Мини 2** (`axg_mini2_revf-uni`, Linux 4.9, 4× Cortex-A53 1200 МГц, 238 МБ RAM, одноканальный SLC NAND UBIFS, Unisoc `uwe5621`).
+> **Важно:** этот набор — **отдельная, необязательная настройка ОС колонки** для рутованной **Яндекс Станции Мини 2** (`axg_mini2_revf-uni`, Linux 4.9, 4× Cortex-A53 1200 МГц, 238 МБ ОЗУ, SLC NAND UBIFS, Unisoc `uwe5621`).
 > Сам `Quasar Bridge Turbo` работает на любой поддерживаемой Станции и без этих правок ОС.
+
+## Автоматическая установка в одну команду (без ручного редактирования файлов)
+
+Вам **не нужно** править JSON или `init.d`-скрипты руками. Запустите интерактивный мастер [`tune-mini2.sh`](../tune-mini2.sh) с компьютера по SSH (macOS, Linux или Windows Git Bash / WSL):
+
+```sh
+curl -fsSL -o /tmp/tune-mini2.sh \
+  https://raw.githubusercontent.com/klanva/quasar-bridge-turbo/main/tune-mini2.sh \
+  && sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222
+```
+
+Что делает мастер автоматически:
+1. Перед первым изменением **сохраняет резервную копию всех заводских файлов** в `/data/opt/backup/mini2-orig/` (при повторных запусках оригиналы не перезаписываются).
+2. Проверяет модель платы по `/proc/device-tree/amlogic-dt-id` — пакет быстрой загрузки (`--boot`) разрешён **строго на `axg_mini2_revf-uni`**, чтобы случайно не поставить его на другую Станцию.
+3. Правит `quasar.cfg`, `launch.json` и `config.json` через встроенный в `quasar-bridge` атомарный JSON-патчер (`-tune`), проверяет каждый shell-скрипт через `sh -n` и гарантированно возвращает корневую ФС `/` обратно в режим `ro`.
+4. Скачивает и проверяет по SHA-256 бинарник `fast-ntp` с компьютера (на колонке не нужны `python3`, `git`, `scp` или компилятор Go).
+
+### Выбор отдельных модулей (или полный откат)
+
+```sh
+# Только 10-полосный Hi-Fi эквалайзер (F32LE, ФВЧ 55 Гц + мягкий компрессор)
+sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --eq
+
+# Только память (+23 МБ ОЗУ, 128 МБ ZRAM, чистка телеметрии и градиент кольца)
+sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --memory
+
+# Только быстрый старт (66.3 с -> 6.93 с, только revf-uni)
+sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --boot
+
+# Турбо-конфиг Bridge + настройка Trojan-TLS (работает на любых Станциях)
+sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --bridge --trojan
+
+# Проверить текущее состояние (ОЗУ, ZRAM, EQ, телеметрия, fast-ntp, Bridge)
+sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --status
+
+# Вернуть только заводской эквалайзер
+sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --eq-stock
+
+# Полный откат всех системных файлов к заводским + bootdelay=1
+sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --rollback
+```
+
+---
 
 ## Зачем это вообще делать
 
@@ -81,7 +124,7 @@ fw_setenv bootdelay 0
 ## Дополнительно для Мини 2: звук (Hi-Fi эквалайзер) и память (`+23 МБ` ОЗУ + ZRAM)
 
 ### 10-полосный Hi-Fi эквалайзер (`F32LE`)
-В `/system/vendor/quasar/quasar.cfg` (ключ `VOLUME_EQUALIZER` в секции `mediad`) стандартную цепочку GStreamer можно заменить на 32-битный тракт с отсечкой инфразвука на `55 Гц` (убирает гул и хрип на высокой громкости), запасом по уровню `0.80`, 10-полосной АЧХ под компактный динамик Мини 2 и мягким компрессором:
+В `/system/vendor/quasar/quasar.cfg` (ключ `audioclient.controller.playbackParams.common.gstProperties.VOLUME_EQUALIZER`) стандартную цепочку GStreamer мастер `tune-mini2.sh --eq` заменяет на 32-битный тракт с отсечкой инфразвука на `55 Гц` (убирает гул и хрип на высокой громкости), запасом по уровню `0.80`, 10-полосной АЧХ под компактный динамик Мини 2 и мягким компрессором:
 
 ```text
 volume name=equalizer-preamp ! equalizer-nbands name=equalizer ! audioconvert ! audio/x-raw,format=F32LE ! audiocheblimit mode=high-pass cutoff=55 poles=4 ! volume volume=0.80 ! equalizer-10bands band0=-3.0 band1=1.6 band2=2.8 band3=-1.8 band4=-0.8 band5=0.5 band6=1.4 band7=1.8 band8=2.4 band9=2.0 ! audiodynamic mode=compressor characteristics=soft-knee threshold=0.80 ratio=0.50 ! audioconvert ! audio/x-raw,format=S16LE
@@ -96,21 +139,8 @@ volume name=equalizer-preamp ! equalizer-nbands name=equalizer ! audioconvert ! 
 
 ## Полный откат
 
-Чтобы вернуть заводские системные файлы колонки за 10 секунд:
+Одной командой с компьютера (восстанавливает все файлы из `/data/opt/backup/mini2-orig/`, удаляет `S02zram` и `15-chrony-sync`, возвращает `bootdelay=1` и переводит `/` обратно в `ro`):
 
 ```sh
-mount -o remount,rw /
-cp -a /data/opt/backup/boot-orig/quasar.cfg /system/vendor/quasar/quasar.cfg
-cp -a /data/opt/backup/boot-orig/launch.json /system/vendor/quasar/launch.json
-cp -a /data/opt/backup/boot-orig/onboot.sh /system/vendor/quasar/onboot.sh
-cp -a /data/opt/backup/boot-orig/chrony-status /system/vendor/quasar/chrony-status
-cp -a /data/opt/backup/boot-orig/rcS /etc/init.d/rcS
-cp -a /data/opt/backup/boot-orig/S40wifi /etc/init.d/S40wifi
-cp -a /data/opt/backup/boot-orig/S70unbound /etc/init.d/S70unbound
-cp -a /data/opt/backup/boot-orig/dhcpcd.conf /etc/dhcpcd.conf
-cp -a /data/opt/backup/boot-orig/chrony.conf /etc/chrony.conf
-fw_setenv bootdelay 1
-sync
-mount -o remount,ro /
-reboot
+sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222 --rollback
 ```
