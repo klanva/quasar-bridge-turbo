@@ -8,6 +8,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/skrashevich/go-opus v0.1.1
 	github.com/skrashevich/quasar-go-genproto v0.3.0
+	github.com/skrashevich/quasarc v0.0.0-20261121060458-9da9b1bf1d40
 	github.com/skrashevich/station-airplay v0.3.0
 	golang.org/x/net v0.63.0
 	google.golang.org/protobuf v1.36.12

@@ -5,59 +5,69 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"google.golang.org/protobuf/encoding/protowire"
+	"github.com/skrashevich/quasarc/protocol"
+	"github.com/skrashevich/quasarc/station"
 )
 
 const (
-	DefaultAliceIPCAddr  = "127.0.0.1:9875"
-	DefaultIOHubAddr     = "127.0.0.1:9910"
+	DefaultAliceIPCAddr   = "127.0.0.1:9875"
+	DefaultIOHubAddr      = "127.0.0.1:9910"
 	DefaultStereoPairAddr = "127.0.0.1:9921"
-	maxVocalizeRunes     = 2000
-	maxIPCFrameSize      = 512 * 1024
+	maxVocalizeRunes      = 2000
 )
 
-func appendVarintField(b []byte, num protowire.Number, v uint64) []byte {
-	b = protowire.AppendTag(b, num, protowire.VarintType)
-	return protowire.AppendVarint(b, v)
+func protoBytes(id uint64, body []byte) []byte {
+	return (protocol.Frame{ID: id, WT: 2, Payload: body}).EncodeDirect()
 }
 
-func appendBytesField(b []byte, num protowire.Number, v []byte) []byte {
-	b = protowire.AppendTag(b, num, protowire.BytesType)
-	return protowire.AppendBytes(b, v)
+func protoVarint(id, val uint64) []byte {
+	out := protocol.AppendVarint(nil, id<<3)
+	return protocol.AppendVarint(out, val)
 }
 
-func appendFixed32Field(b []byte, num protowire.Number, v uint32) []byte {
-	b = protowire.AppendTag(b, num, protowire.Fixed32Type)
-	return protowire.AppendFixed32(b, v)
+func decodeVarint(b []byte) (uint64, bool) {
+	var v uint64
+	for i := 0; i < len(b) && i < 10; i++ {
+		v |= uint64(b[i]&0x7f) << (7 * i)
+		if b[i] < 0x80 {
+			return v, true
+		}
+	}
+	return 0, false
 }
 
-func frameIPC(payload []byte) []byte {
-	out := make([]byte, 4+len(payload))
-	binary.LittleEndian.PutUint32(out[:4], uint32(len(payload)))
-	copy(out[4:], payload)
-	return out
+func protoFixed32(id uint64, val uint32) []byte {
+	out := protocol.AppendVarint(nil, id<<3|5)
+	return binary.LittleEndian.AppendUint32(out, val)
 }
 
-func aliceRPCFrame(field protowire.Number, payload []byte) []byte {
-	var remote []byte
-	remote = appendBytesField(remote, 7, []byte("AliceCapability"))
-	remote = appendBytesField(remote, field, payload)
-	var env []byte
-	env = appendBytesField(env, 252, remote)
-	env = appendVarintField(env, 253, 210)
-	return frameIPC(env)
+func resolveServiceAddr(explicit, service, fallback string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if _, ports, err := station.LoadConfig(""); err == nil {
+		if port := ports[service]; port > 0 {
+			return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		}
+	}
+	return fallback
 }
 
-// EncodeVocalizeFrames returns the framed protobuf IPC messages for AliceCapability
+func aliceCapabilityFrame(field uint64, payload []byte) protocol.Frame {
+	body := append(protoBytes(7, []byte("AliceCapability")), protoBytes(field, payload)...)
+	return protocol.Frame{ID: 210, WT: 2, Payload: body}
+}
+
+// BuildVocalizeFrames constructs the Quasar IPC frames for AliceCapability
 // subscription, optional dialog cancellation, and START_VOCALIZE (method 18).
-func EncodeVocalizeFrames(text string, interrupt bool) ([]byte, error) {
+func BuildVocalizeFrames(text string, interrupt bool) ([]protocol.Frame, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, errors.New("text is empty")
@@ -65,33 +75,27 @@ func EncodeVocalizeFrames(text string, interrupt bool) ([]byte, error) {
 	if utf8.RuneCountInString(text) > maxVocalizeRunes {
 		return nil, fmt.Errorf("text exceeds %d characters", maxVocalizeRunes)
 	}
-	var out []byte
-	sub := appendBytesField(nil, 1, []byte("AliceCapability"))
-	out = append(out, aliceRPCFrame(20, sub)...)
+	frames := []protocol.Frame{
+		aliceCapabilityFrame(20, protoBytes(1, []byte("AliceCapability"))),
+	}
 	if interrupt {
 		// CANCEL_DIALOG_AND_CLEAR_QUEUE = 6
-		out = append(out, aliceRPCFrame(8, appendVarintField(nil, 1, 6))...)
+		frames = append(frames, aliceCapabilityFrame(8, protoVarint(1, 6)))
 	}
 	// TVocalizeDirective: field 1 = text, field 2 = Append(1)
-	var dir []byte
-	dir = appendBytesField(dir, 1, []byte(text))
-	dir = appendVarintField(dir, 2, 1)
+	dir := append(protoBytes(1, []byte(text)), protoVarint(2, 1)...)
 	// START_VOCALIZE = 18, events = true (field 3 = 1), directive (field 13)
-	var req []byte
-	req = appendVarintField(req, 1, 18)
-	req = appendVarintField(req, 3, 1)
-	req = appendBytesField(req, 13, dir)
-	out = append(out, aliceRPCFrame(8, req)...)
-	return out, nil
+	req := protoVarint(1, 18)
+	req = append(req, protoVarint(3, 1)...)
+	req = append(req, protoBytes(13, dir)...)
+	frames = append(frames, aliceCapabilityFrame(8, req))
+	return frames, nil
 }
 
-// Vocalize speaks text through the speaker's local maind AliceCapability IPC (127.0.0.1:9875).
-// It waits briefly for TTS_STARTED confirmation (event=6) or returns cleanly once dispatched.
+// Vocalize speaks text through the local aliced AliceCapability IPC via quasarc/protocol.
 func Vocalize(ctx context.Context, addr, text string, interrupt bool) error {
-	if addr == "" {
-		addr = DefaultAliceIPCAddr
-	}
-	frames, err := EncodeVocalizeFrames(text, interrupt)
+	addr = resolveServiceAddr(addr, "aliced", DefaultAliceIPCAddr)
+	frames, err := BuildVocalizeFrames(text, interrupt)
 	if err != nil {
 		return err
 	}
@@ -106,30 +110,20 @@ func Vocalize(ctx context.Context, addr, text string, interrupt bool) error {
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
 	}
-	if _, err := conn.Write(frames); err != nil {
-		return fmt.Errorf("write alice ipc: %w", err)
+	bus := protocol.NewBus(conn, protocol.Envelope, protocol.Envelope)
+	for _, f := range frames {
+		if err := bus.WriteFrame(f); err != nil {
+			return fmt.Errorf("write alice ipc: %w", err)
+		}
 	}
 	// Best-effort wait up to 1.5s for TTS_STARTED (6) or ON_ALICE_ERROR (4).
-	_ = conn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
-	var lenBuf [4]byte
+	_ = bus.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 	for {
-		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-			// Timeout after successful write is non-fatal on firmware variants that
-			// do not emit TTS_STARTED back over unsubscribed IPC sockets.
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				return nil
-			}
+		f, err := bus.ReadFrame()
+		if err != nil {
 			return nil
 		}
-		sz := binary.LittleEndian.Uint32(lenBuf[:])
-		if sz == 0 || sz > maxIPCFrameSize {
-			return nil
-		}
-		buf := make([]byte, sz)
-		if _, err := io.ReadFull(conn, buf); err != nil {
-			return nil
-		}
-		if ev, ok := parseAliceEventCode(buf); ok {
+		if ev, ok := parseAliceEventCode(*f); ok {
 			switch ev {
 			case 6, 1: // TTS_STARTED or TTS_COMPLETED
 				return nil
@@ -140,133 +134,77 @@ func Vocalize(ctx context.Context, addr, text string, interrupt bool) error {
 	}
 }
 
-func parseAliceEventCode(env []byte) (uint64, bool) {
-	var tag uint64
-	var remote []byte
-	for b := env; len(b) > 0; {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return 0, false
-		}
-		b = b[n:]
-		switch {
-		case num == 253 && typ == protowire.VarintType:
-			v, m := protowire.ConsumeVarint(b)
-			if m < 0 {
-				return 0, false
-			}
-			tag = v
-			b = b[m:]
-		case num == 252 && typ == protowire.BytesType:
-			v, m := protowire.ConsumeBytes(b)
-			if m < 0 {
-				return 0, false
-			}
-			remote = v
-			b = b[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, b)
-			if m < 0 {
-				return 0, false
-			}
-			b = b[m:]
-		}
-	}
-	if len(remote) == 0 || (tag != 3 && tag != 210) {
+func parseAliceEventCode(f protocol.Frame) (uint64, bool) {
+	if f.ID != 3 && f.ID != 210 {
 		return 0, false
 	}
 	var capName string
 	var evBody []byte
-	for b := remote; len(b) > 0; {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return 0, false
-		}
-		b = b[n:]
+	if err := protocol.WalkFields(f.Payload, func(part protocol.Frame) error {
 		switch {
-		case num == 7 && typ == protowire.BytesType:
-			v, m := protowire.ConsumeBytes(b)
-			if m < 0 {
-				return 0, false
-			}
-			capName = string(v)
-			b = b[m:]
-		case num == 18 && typ == protowire.BytesType:
-			v, m := protowire.ConsumeBytes(b)
-			if m < 0 {
-				return 0, false
-			}
-			evBody = v
-			b = b[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, b)
-			if m < 0 {
-				return 0, false
-			}
-			b = b[m:]
+		case part.ID == 7 && part.WT == 2:
+			capName = string(part.Payload)
+		case part.ID == 18 && part.WT == 2:
+			evBody = part.Payload
 		}
-	}
-	if tag == 210 && capName != "AliceCapability" {
+		return nil
+	}); err != nil {
 		return 0, false
 	}
-	for b := evBody; len(b) > 0; {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return 0, false
-		}
-		b = b[n:]
-		if num == 1 && typ == protowire.VarintType {
-			v, m := protowire.ConsumeVarint(b)
-			if m < 0 {
-				return 0, false
-			}
-			return v, true
-		}
-		m := protowire.ConsumeFieldValue(num, typ, b)
-		if m < 0 {
-			return 0, false
-		}
-		b = b[m:]
+	if f.ID == 210 && capName != "AliceCapability" {
+		return 0, false
 	}
-	return 0, false
+	var code uint64
+	var found bool
+	_ = protocol.WalkFields(evBody, func(part protocol.Frame) error {
+		if part.ID == 1 && part.WT == 0 {
+			if v, ok := decodeVarint(part.Payload); ok {
+				code = v
+				found = true
+			}
+		}
+		return nil
+	})
+	return code, found
 }
 
-// EncodeSilentVolumeFrames builds both direct (field 88) and SharedMessage (field 252/253=88)
-// silent volume_set frames for Quasar iohub_clients (127.0.0.1:9910).
-func EncodeSilentVolumeFrames(percent int) []byte {
+// BuildSilentVolumeFrame constructs an iohub_clients volume_set directive with
+// IgnoreAnswer=true and IsLedSilent=true (silent volume adjustment without waking the LED ring).
+func BuildSilentVolumeFrame(percent int) protocol.Frame {
 	if percent < 0 {
 		percent = 0
 	}
 	if percent > 100 {
 		percent = 100
 	}
-	var payload []byte
-	payload = appendFixed32Field(payload, 1, math.Float32bits(float32(percent)))
-	payload = appendVarintField(payload, 2, 0)    // Mode = Default
-	payload = appendVarintField(payload, 3, 1000) // Source = ESourceOther
+	payload := protoFixed32(1, math.Float32bits(float32(percent)))
+	payload = append(payload, protoVarint(2, 0)...)    // Mode = Default
+	payload = append(payload, protoVarint(3, 1000)...) // Source = ESourceOther
 
-	var dir []byte
-	dir = appendBytesField(dir, 1, []byte("client_action"))
-	dir = appendBytesField(dir, 2, []byte("volume_set"))
-	dir = appendVarintField(dir, 4, 1) // IgnoreAnswer = true
-	dir = appendVarintField(dir, 8, 1) // IsLedSilent = true
-	dir = appendBytesField(dir, 15, payload)
+	dir := protoBytes(1, []byte("client_action"))
+	dir = append(dir, protoBytes(2, []byte("volume_set"))...)
+	dir = append(dir, protoVarint(4, 1)...) // IgnoreAnswer = true
+	dir = append(dir, protoVarint(8, 1)...) // IsLedSilent = true
+	dir = append(dir, protoBytes(15, payload)...)
 
-	dirList := appendBytesField(nil, 1, dir)
-	extDirs := appendBytesField(nil, 1, dirList)
-	ioCmd := appendBytesField(nil, 95, extDirs)
-
-	direct := frameIPC(appendBytesField(nil, 88, ioCmd))
-	var wrappedEnv []byte
-	wrappedEnv = appendBytesField(wrappedEnv, 252, ioCmd)
-	wrappedEnv = appendVarintField(wrappedEnv, 253, 88)
-	wrapped := frameIPC(wrappedEnv)
-
-	return append(direct, wrapped...)
+	ioCmd := protoBytes(95, protoBytes(1, protoBytes(1, dir)))
+	return protocol.Frame{ID: 88, WT: 2, Payload: ioCmd}
 }
 
-// SetVolumeSilent sets the logical Quasar volume (0..100%) silently via iohub_clients (127.0.0.1:9910).
+// SetVolumeSilent adjusts the logical Quasar volume (0..100%) silently via iohub_clients
+// using quasarc/protocol, falling back to quasarc/station.SetVolume on Station Max builds.
 func SetVolumeSilent(ctx context.Context, addr string, percent int) error {
+	if addr == "" {
+		if _, ports, err := station.LoadConfig(""); err == nil {
+			if ports["iohub_clients"] == 0 && ports["volume_setd"] != 0 {
+				_, err := station.SetVolume(ctx, percent)
+				return err
+			}
+			if p := ports["iohub_clients"]; p > 0 {
+				addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(p))
+			}
+		}
+	}
 	if addr == "" {
 		addr = DefaultIOHubAddr
 	}
@@ -281,101 +219,47 @@ func SetVolumeSilent(ctx context.Context, addr string, percent int) error {
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	}
-	if _, err := conn.Write(EncodeSilentVolumeFrames(percent)); err != nil {
+	frame := BuildSilentVolumeFrame(percent)
+	bus := protocol.NewBus(conn, protocol.Envelope, protocol.Envelope)
+	if err := bus.WriteFrame(frame); err != nil {
 		return fmt.Errorf("write volume_set: %w", err)
 	}
 	return nil
 }
 
-// ParseVolumeFrame parses a Quasar StereoPair (field 198 -> 1 -> 11 VolumeManager.State) frame.
-func ParseVolumeFrame(frame []byte) (percent int, muted bool, ok bool) {
-	var spBody []byte
-	var msgType uint64
-	var f252 []byte
-	for b := frame; len(b) > 0; {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
+// ParseVolumeFrame decodes a Quasar StereoPair (field 198 -> 1 -> 11) volume snapshot.
+func ParseVolumeFrame(f protocol.Frame) (percent int, muted bool, ok bool) {
+	if f.ID != 198 {
+		return 0, false, false
+	}
+	data := f.Payload
+	for _, id := range []uint64{1, 11} {
+		var child []byte
+		if err := protocol.WalkFields(data, func(part protocol.Frame) error {
+			if part.ID == id && part.WT == 2 {
+				child = part.Payload
+			}
+			return nil
+		}); err != nil || child == nil {
 			return 0, false, false
 		}
-		b = b[n:]
-		switch {
-		case num == 198 && typ == protowire.BytesType:
-			v, m := protowire.ConsumeBytes(b)
-			if m < 0 {
-				return 0, false, false
-			}
-			spBody = v
-			b = b[m:]
-		case num == 252 && typ == protowire.BytesType:
-			v, m := protowire.ConsumeBytes(b)
-			if m < 0 {
-				return 0, false, false
-			}
-			f252 = v
-			b = b[m:]
-		case num == 253 && typ == protowire.VarintType:
-			v, m := protowire.ConsumeVarint(b)
-			if m < 0 {
-				return 0, false, false
-			}
-			msgType = v
-			b = b[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, b)
-			if m < 0 {
-				return 0, false, false
-			}
-			b = b[m:]
-		}
-	}
-	if len(spBody) == 0 && msgType == 198 {
-		spBody = f252
-	}
-	if len(spBody) == 0 {
-		return 0, false, false
-	}
-	stateBody := findBytesField(spBody, 1)
-	if len(stateBody) == 0 {
-		return 0, false, false
-	}
-	volBody := findBytesField(stateBody, 11)
-	if len(volBody) == 0 {
-		return 0, false, false
+		data = child
 	}
 	var hasPct, hasMute bool
 	var pctFloat float32
-	for b := volBody; len(b) > 0; {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return 0, false, false
-		}
-		b = b[n:]
+	if err := protocol.WalkFields(data, func(part protocol.Frame) error {
 		switch {
-		case num == 6 && typ == protowire.Fixed32Type:
-			v, m := protowire.ConsumeFixed32(b)
-			if m < 0 {
-				return 0, false, false
-			}
-			pctFloat = math.Float32frombits(v)
+		case part.ID == 6 && part.WT == 5 && len(part.Payload) == 4:
+			pctFloat = math.Float32frombits(binary.LittleEndian.Uint32(part.Payload))
 			hasPct = true
-			b = b[m:]
-		case num == 3 && typ == protowire.VarintType:
-			v, m := protowire.ConsumeVarint(b)
-			if m < 0 {
-				return 0, false, false
+		case part.ID == 3 && part.WT == 0:
+			if v, ok := decodeVarint(part.Payload); ok {
+				muted = v != 0
+				hasMute = true
 			}
-			muted = v != 0
-			hasMute = true
-			b = b[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, b)
-			if m < 0 {
-				return 0, false, false
-			}
-			b = b[m:]
 		}
-	}
-	if !hasPct && !hasMute {
+		return nil
+	}); err != nil || (!hasPct && !hasMute) {
 		return 0, false, false
 	}
 	p := int(math.Round(float64(pctFloat)))
@@ -391,33 +275,17 @@ func ParseVolumeFrame(frame []byte) (percent int, muted bool, ok bool) {
 	return p, muted, true
 }
 
-func findBytesField(msg []byte, target protowire.Number) []byte {
-	for b := msg; len(b) > 0; {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return nil
-		}
-		b = b[n:]
-		if num == target && typ == protowire.BytesType {
-			v, m := protowire.ConsumeBytes(b)
-			if m < 0 {
-				return nil
-			}
-			return v
-		}
-		m := protowire.ConsumeFieldValue(num, typ, b)
-		if m < 0 {
-			return nil
-		}
-		b = b[m:]
-	}
-	return nil
-}
-
-// ReadVolume connects to Quasar stereo_pair (127.0.0.1:9921) and reads the current logical volume.
+// ReadVolume reads the speaker's logical playback volume. When addr is empty,
+// delegates directly to github.com/skrashevich/quasarc/station.Volume (supports
+// both Linux Stations via stereo_pair and Android Station Max via volume_setd).
 func ReadVolume(ctx context.Context, addr string) (int, bool, error) {
 	if addr == "" {
-		addr = DefaultStereoPairAddr
+		pct, err := station.Volume(ctx)
+		if err != nil {
+			return 0, false, err
+		}
+		p := int(math.Round(pct))
+		return p, p == 0, nil
 	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", addr)
@@ -430,20 +298,13 @@ func ReadVolume(ctx context.Context, addr string) (int, bool, error) {
 		deadline = dl
 	}
 	_ = conn.SetDeadline(deadline)
-	var lenBuf [4]byte
+	bus := protocol.NewBus(conn, protocol.Envelope, protocol.Envelope)
 	for range 16 {
-		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		f, err := bus.ReadFrame()
+		if err != nil {
 			return 0, false, fmt.Errorf("read volume state: %w", err)
 		}
-		sz := binary.LittleEndian.Uint32(lenBuf[:])
-		if sz == 0 || sz > maxIPCFrameSize {
-			return 0, false, errors.New("invalid ipc frame length")
-		}
-		buf := make([]byte, sz)
-		if _, err := io.ReadFull(conn, buf); err != nil {
-			return 0, false, err
-		}
-		if pct, muted, ok := ParseVolumeFrame(buf); ok {
+		if pct, muted, ok := ParseVolumeFrame(*f); ok {
 			return pct, muted, nil
 		}
 	}

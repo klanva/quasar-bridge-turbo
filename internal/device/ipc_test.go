@@ -2,17 +2,15 @@ package device
 
 import (
 	"context"
-	"encoding/binary"
-	"io"
 	"math"
 	"net"
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/encoding/protowire"
+	"github.com/skrashevich/quasarc/protocol"
 )
 
-func TestEncodeVocalizeFramesAndRoundTrip(t *testing.T) {
+func TestVocalizeRoundTripOverQuasarcBus(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -26,26 +24,19 @@ func TestEncodeVocalizeFramesAndRoundTrip(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+		bus := protocol.NewBus(conn, protocol.Envelope, protocol.Envelope)
 		count := 0
-		var lenBuf [4]byte
 		for range 3 {
-			if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-				break
-			}
-			sz := binary.LittleEndian.Uint32(lenBuf[:])
-			buf := make([]byte, sz)
-			if _, err := io.ReadFull(conn, buf); err != nil {
+			f, err := bus.ReadFrame()
+			if err != nil || f.ID != 210 {
 				break
 			}
 			count++
 		}
-		// Send back TTS_STARTED (event=6)
-		ev := appendVarintField(nil, 1, 6)
-		remote := appendBytesField(nil, 7, []byte("AliceCapability"))
-		remote = appendBytesField(remote, 18, ev)
-		env := appendBytesField(nil, 252, remote)
-		env = appendVarintField(env, 253, 210)
-		_, _ = conn.Write(frameIPC(env))
+		// Send back TTS_STARTED (event=6) over Envelope bus.
+		ev := protoVarint(1, 6)
+		body := append(protoBytes(7, []byte("AliceCapability")), protoBytes(18, ev)...)
+		_ = bus.WriteFrame(protocol.Frame{ID: 210, WT: 2, Payload: body})
 		gotFrames <- count
 	}()
 
@@ -59,30 +50,38 @@ func TestEncodeVocalizeFramesAndRoundTrip(t *testing.T) {
 	}
 }
 
-func TestVolumeReadAndSilentWrite(t *testing.T) {
+func TestVolumeReadAndSilentWriteOverQuasarcBus(t *testing.T) {
 	// Build a StereoPair (field 198 -> 1 -> 11 VolumeManager.State: field 6 = 42.0)
-	var vol []byte
-	vol = appendFixed32Field(vol, 6, math.Float32bits(42.0))
-	vol = appendVarintField(vol, 3, 0)
-	state := appendBytesField(nil, 11, vol)
-	sp := appendBytesField(nil, 1, state)
-	var env []byte
-	env = appendBytesField(env, 252, sp)
-	env = appendVarintField(env, 253, 198)
-
-	pct, muted, ok := ParseVolumeFrame(env)
+	vol := append(protoFixed32(6, math.Float32bits(42.0)), protoVarint(3, 0)...)
+	sp := protoBytes(1, protoBytes(11, vol))
+	pct, muted, ok := ParseVolumeFrame(protocol.Frame{ID: 198, WT: 2, Payload: sp})
 	if !ok || muted || pct != 42 {
 		t.Fatalf("ParseVolumeFrame = (%d, %v, %v), want (42, false, true)", pct, muted, ok)
 	}
 
-	// Test SetVolumeSilent wire encoding
-	frames := EncodeSilentVolumeFrames(55)
-	if len(frames) < 100 {
-		t.Fatalf("expected two framed messages, got %d bytes", len(frames))
+	// Verify SetVolumeSilent sends frame ID 88 over quasarc Envelope bus.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	firstLen := binary.LittleEndian.Uint32(frames[:4])
-	num, typ, _ := protowire.ConsumeTag(frames[4 : 4+firstLen])
-	if num != 88 || typ != protowire.BytesType {
-		t.Fatalf("first frame tag = (%d, %d), want (88, bytes)", num, typ)
+	defer ln.Close()
+	gotID := make(chan uint64, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		bus := protocol.NewBus(conn, protocol.Envelope, protocol.Envelope)
+		f, err := bus.ReadFrame()
+		if err == nil {
+			gotID <- f.ID
+		}
+	}()
+	if err := SetVolumeSilent(t.Context(), ln.Addr().String(), 55); err != nil {
+		t.Fatalf("SetVolumeSilent failed: %v", err)
+	}
+	if id := <-gotID; id != 88 {
+		t.Fatalf("silent volume frame ID = %d, want 88", id)
 	}
 }
