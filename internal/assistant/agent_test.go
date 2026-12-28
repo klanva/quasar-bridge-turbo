@@ -176,6 +176,10 @@ func (t *parallelReadOnlyTools) Definitions() []llm.Tool {
 	}
 }
 
+func (t *parallelReadOnlyTools) IsReadOnlyTool(name string) bool {
+	return isBuiltinReadOnlyTool(name)
+}
+
 func (t *parallelReadOnlyTools) Call(ctx context.Context, name, args string) (any, error) {
 	t.arrived <- name + ":" + args
 	select {

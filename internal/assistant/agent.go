@@ -235,7 +235,7 @@ func (a *Agent) isParallelReadOnly(name string) bool {
 	if policy, ok := a.Tools.(interface{ IsReadOnlyTool(string) bool }); ok {
 		return policy.IsReadOnlyTool(name)
 	}
-	return isBuiltinReadOnlyTool(name)
+	return false
 }
 
 func (a *Agent) execute(ctx context.Context, call llm.ToolCall, historyRead *bool, phase string, defNames map[string]struct{}) (llm.Message, error) {
