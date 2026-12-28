@@ -170,7 +170,6 @@ func registerDiagnostics(mux *http.ServeMux, logs *diagnosticLog, status func() 
 		sum := sha256.Sum256([]byte(asset.body))
 		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 		mux.HandleFunc("GET "+asset.path, guard(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("ETag", etag)
 			w.Header().Set("Content-Type", asset.contentType)
 			http.ServeContent(w, r, asset.path, diagnosticsBootTime, strings.NewReader(asset.body))

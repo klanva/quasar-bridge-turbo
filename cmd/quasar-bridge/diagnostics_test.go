@@ -290,8 +290,12 @@ func TestDiagnosticsStaticAssetsHaveETagAnd304(t *testing.T) {
 
 	first := diagnosticRequest(mux, "/diagnostics/app.js")
 	etag := first.Header().Get("ETag")
-	if first.Code != http.StatusOK || etag == "" || first.Header().Get("Last-Modified") == "" || first.Header().Get("Cache-Control") != "no-cache" {
-		t.Fatalf("missing ETag/Last-Modified/no-cache: code=%d headers=%v", first.Code, first.Header())
+	if first.Code != http.StatusOK || etag == "" || first.Header().Get("Last-Modified") == "" || first.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing ETag/Last-Modified/no-store: code=%d headers=%v", first.Code, first.Header())
+	}
+	index := diagnosticRequest(mux, "/diagnostics/")
+	if index.Code != http.StatusOK || index.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("diagnostics index missing no-store: code=%d headers=%v", index.Code, index.Header())
 	}
 
 	req := httptest.NewRequest("GET", "http://localhost:18443/diagnostics/app.js", nil)

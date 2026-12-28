@@ -435,6 +435,10 @@ func main() {
 			return
 		}
 		if *check {
+			// -check-backends probes the stored token directly without rotating
+			// or retrying OAuth credentials on 401.
+			lc.ForceRefreshToken = nil
+			lc.OnUnauthorized = nil
 			_, err := lc.Complete(ctx, []llm.Message{{Role: "user", Content: "Ответь одним словом: связь"}}, false)
 			if err != nil {
 				slog.Error("LLM check failed", "error", err)

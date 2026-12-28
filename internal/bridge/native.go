@@ -2176,13 +2176,13 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			n.serverMu.Unlock()
 			return
 		}
-		if n.OnRoute != nil {
-			n.OnRoute(p.id, result.Route)
-		}
 		p.route = result.Route
 		p.outputPending = false
 		if result.Route == "yandex" {
 			if p.streaming {
+				if n.OnRoute != nil {
+					n.OnRoute(p.id, result.Route)
+				}
 				// A local player is already open and the cloud request was canceled.
 				// Switching executors here would leave two incompatible streams.
 				p.canceled = true
@@ -2223,6 +2223,9 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 					}
 				}
 			}
+			if n.OnRoute != nil {
+				n.OnRoute(p.id, result.Route)
+			}
 			if err == nil {
 				if err = p.ctx.Err(); err == nil {
 					err = n.replayCloud(n.writeCtx(), p, frames)
@@ -2236,6 +2239,9 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			n.recordTurnMetric(p, "yandex", text, false, false, decideMS, turnStarted, time.Time{}, time.Time{})
 			slog.Info("native_route", "request", p.reqTag(), "route", "yandex", "sent", err == nil)
 			return
+		}
+		if n.OnRoute != nil {
+			n.OnRoute(p.id, result.Route)
 		}
 		p.local = true
 		p.input = nil

@@ -147,7 +147,7 @@ func (s *Store) load() (credentials, error) {
 	return c, nil
 }
 
-func (s *Store) save(c credentials) error {
+func (s *Store) saveFile(c credentials) error {
 	path, err := s.filename()
 	if err != nil {
 		return err
@@ -173,11 +173,14 @@ func (s *Store) save(c credentials) error {
 	if err != nil || closeErr != nil || os.Rename(temporary, path) != nil {
 		return errors.New("cannot save ChatGPT credentials")
 	}
-	if c.signedIn() {
-		s.updateCache(path, c)
-	} else {
-		s.invalidateCache()
+	return nil
+}
+
+func (s *Store) save(c credentials) error {
+	if err := s.saveFile(c); err != nil {
+		return err
 	}
+	s.invalidateCache()
 	return nil
 }
 
@@ -497,8 +500,13 @@ func (s *Store) refreshLockedWithExpiry(ctx context.Context, account *Status, th
 	c.AccessToken, c.RefreshToken, c.Scope = token.AccessToken, token.RefreshToken, token.Scope
 	c.ExpiresAt = time.Now().UTC().Add(time.Duration(token.ExpiresIn) * time.Second)
 	// A refreshed ID token is not used as identity until validated during sign-in.
-	if err := s.save(c); err != nil {
+	if err := s.saveFile(c); err != nil {
 		return "", time.Time{}, err
+	}
+	if c.signedIn() {
+		s.updateCache(path, c)
+	} else {
+		s.invalidateCache()
 	}
 	if !hasPlanScope(token.Scope) {
 		return "", time.Time{}, errors.New("ChatGPT plan permission is missing; run -chatgpt-auth login")
