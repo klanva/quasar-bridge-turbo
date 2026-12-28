@@ -24,13 +24,11 @@ type Planner interface {
 	Complete(context.Context, []llm.Message, bool) (string, error)
 }
 type Controller struct {
-	Tools        ToolCaller
-	Planner      Planner
-	Domains      []string
-	exposureMu   sync.Mutex
-	guideMu      sync.Mutex
-	guidesLoaded bool
-	exposures    map[string]exposureEntry
+	Tools      ToolCaller
+	Planner    Planner
+	Domains    []string
+	exposureMu sync.Mutex
+	exposures  map[string]exposureEntry
 }
 type exposureEntry struct {
 	value   bool
@@ -71,44 +69,92 @@ func (c *Controller) Entities(ctx context.Context) ([]Entity, error) {
 	if len(domains) == 0 {
 		domains = []string{"light", "switch", "climate", "cover", "fan", "vacuum", "sensor", "binary_sensor", "media_player"}
 	}
+	if len(domains) == 1 {
+		return c.domainEntities(ctx, domains[0])
+	}
+	searchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	byDomain := make([][]Entity, len(domains))
+	errs := make([]error, len(domains))
+	sem := make(chan struct{}, min(len(domains), 8))
+	var wg sync.WaitGroup
+	for i, domain := range domains {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+			case <-searchCtx.Done():
+				errs[i] = searchCtx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			list, err := c.domainEntities(searchCtx, domain)
+			if err != nil {
+				errs[i] = err
+				cancel()
+				return
+			}
+			byDomain[i] = list
+		})
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
 	var entities []Entity
 	seen := map[string]bool{}
-	for _, domain := range domains {
-		for offset := 0; ; {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+	for _, list := range byDomain {
+		for _, e := range list {
+			if !seen[e.ID] {
+				seen[e.ID] = true
+				entities = append(entities, e)
 			}
-			raw, err := c.Tools.Call(ctx, "ha_search", map[string]any{"domain_filter": domain, "limit": 200, "offset": offset, "include_hidden": false, "result_fields": []string{"entity_id", "friendly_name", "state", "area", "aliases", "member_entity_ids"}})
-			if err != nil {
-				return nil, err
-			}
-			var result struct {
-				Entities   []Entity `json:"entities"`
-				HasMore    bool     `json:"has_more"`
-				Partial    bool     `json:"partial"`
-				NextOffset int      `json:"next_offset"`
-			}
-			if err := json.Unmarshal(raw, &result); err != nil {
-				return nil, err
-			}
-			if result.Partial {
-				return nil, errors.New("Home Assistant inventory incomplete")
-			}
-			previousCount := len(entities)
-			for _, e := range result.Entities {
-				if !seen[e.ID] {
-					seen[e.ID] = true
-					entities = append(entities, e)
-				}
-			}
-			if !result.HasMore {
-				break
-			}
-			if result.NextOffset <= offset || len(entities) == previousCount {
-				return nil, errors.New("Home Assistant pagination did not advance")
-			}
-			offset = result.NextOffset
 		}
+	}
+	return entities, nil
+}
+
+func (c *Controller) domainEntities(ctx context.Context, domain string) ([]Entity, error) {
+	var entities []Entity
+	seen := map[string]bool{}
+	for offset := 0; ; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		raw, err := c.Tools.Call(ctx, "ha_search", map[string]any{"domain_filter": domain, "limit": 200, "offset": offset, "include_hidden": false, "result_fields": []string{"entity_id", "friendly_name", "state", "area", "aliases", "member_entity_ids"}})
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			Entities   []Entity `json:"entities"`
+			HasMore    bool     `json:"has_more"`
+			Partial    bool     `json:"partial"`
+			NextOffset int      `json:"next_offset"`
+		}
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return nil, err
+		}
+		if result.Partial {
+			return nil, errors.New("Home Assistant inventory incomplete")
+		}
+		previousCount := len(entities)
+		for _, e := range result.Entities {
+			if !seen[e.ID] {
+				seen[e.ID] = true
+				entities = append(entities, e)
+			}
+		}
+		if !result.HasMore {
+			break
+		}
+		if result.NextOffset <= offset || len(entities) == previousCount {
+			return nil, errors.New("Home Assistant pagination did not advance")
+		}
+		offset = result.NextOffset
 	}
 	return entities, nil
 }
@@ -119,9 +165,6 @@ func (c *Controller) Handle(ctx context.Context, text string) (string, error) {
 
 // HandleDialogue uses prior turns to resolve clarifications, fetching current HA state each time.
 func (c *Controller) HandleDialogue(ctx context.Context, text string, history []llm.Message) (string, error) {
-	if err := c.guides(ctx); err != nil {
-		return "", err
-	}
 	inventory := Controller{Tools: c.Tools, Planner: c.Planner, Domains: c.Domains}
 	if len(inventory.Domains) == 0 {
 		inventory.Domains = controlDomains(text)
@@ -278,63 +321,132 @@ func (c *Controller) HandleDialogue(ctx context.Context, text string, history []
 		}
 		targets = append(targets, a.EntityID)
 		names = append(names, known[a.EntityID].Name)
-		visible, err := c.exposed(ctx, a.EntityID, false)
+	}
+	if len(targets) == 1 {
+		visible, err := c.exposed(ctx, targets[0], false)
 		if err != nil {
 			return "", err
 		}
 		if !visible {
 			return "", errors.New("home target is not exposed to Assist")
 		}
+	} else {
+		expVis := make([]bool, len(targets))
+		expErrs := make([]error, len(targets))
+		var expWG sync.WaitGroup
+		for i, id := range targets {
+			expWG.Go(func() {
+				expVis[i], expErrs[i] = c.exposed(ctx, id, false)
+			})
+		}
+		expWG.Wait()
+		for i, err := range expErrs {
+			if err != nil {
+				return "", err
+			}
+			if !expVis[i] {
+				return "", errors.New("home target is not exposed to Assist")
+			}
+		}
+	}
+	// Group actions by EntityID so sequential pairs on the same device (e.g.
+	// climate.turn_on followed by climate.set_temperature) stay strictly ordered,
+	// while actions targeting distinct devices execute concurrently.
+	type actionChain struct {
+		entityID string
+		actions  []Action
+	}
+	chains := make([]actionChain, 0, len(targets))
+	chainIdx := make(map[string]int, len(targets))
+	for _, a := range plan.Actions {
+		if idx, ok := chainIdx[a.EntityID]; ok {
+			chains[idx].actions = append(chains[idx].actions, a)
+		} else {
+			chainIdx[a.EntityID] = len(chains)
+			chains = append(chains, actionChain{entityID: a.EntityID, actions: []Action{a}})
+		}
 	}
 	allConfirmed := true
-	for _, a := range plan.Actions {
-		_, err := c.Tools.Call(ctx, "ha_call_service", map[string]any{"domain": a.Domain, "service": a.Service, "entity_id": a.EntityID, "data": a.Data, "wait": true})
-		if err != nil {
-			return "", fmt.Errorf("home action failed; no cloud retry: %w", err)
-		}
-		raw, err := c.Tools.Call(ctx, "ha_get_state", map[string]any{"entity_id": a.EntityID, "fields": []string{"entity_id", "state", "attributes"}})
-		if err != nil {
-			return "", err
-		}
-		var result struct {
-			Data struct {
-				State string `json:"state"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(raw, &result); err != nil {
-			return "", err
-		}
-		switch a.Service {
-		case "turn_on", "turn_off":
-			if a.Domain == "light" || a.Domain == "switch" || a.Domain == "fan" {
-				want := strings.TrimPrefix(a.Service, "turn_")
-				if a.Domain == "light" && a.Service == "turn_on" {
-					brightness := a.Data["brightness"]
-					// Match HA's normalization: zero brightness turns the light off.
-					if value, ok := brightness.(float64); ok {
-						brightness = min(255, max(0, math.Trunc(value)))
-					}
-					if pct, ok := a.Data["brightness_pct"].(float64); ok {
-						brightness = math.RoundToEven(255 * pct / 100)
-					}
-					if brightness == float64(0) {
-						want = "off"
-					}
-				}
-				if result.Data.State != want {
-					return "", errors.New("home action was not confirmed by device state")
-				}
-			} else {
-				allConfirmed = false
+	if len(chains) == 1 {
+		for _, a := range chains[0].actions {
+			confirmed, err := c.executeAction(ctx, a)
+			if err != nil {
+				return "", err
 			}
-		default:
-			allConfirmed = false
+			allConfirmed = allConfirmed && confirmed
+		}
+	} else {
+		chainConfirmed := make([]bool, len(chains))
+		chainErrs := make([]error, len(chains))
+		var actWG sync.WaitGroup
+		for i, ch := range chains {
+			actWG.Go(func() {
+				ok := true
+				for _, a := range ch.actions {
+					confirmed, err := c.executeAction(ctx, a)
+					if err != nil {
+						chainErrs[i] = err
+						return
+					}
+					ok = ok && confirmed
+				}
+				chainConfirmed[i] = ok
+			})
+		}
+		actWG.Wait()
+		for i, err := range chainErrs {
+			if err != nil {
+				return "", err
+			}
+			allConfirmed = allConfirmed && chainConfirmed[i]
 		}
 	}
 	if allConfirmed {
 		return "Готово: " + strings.Join(names, ", ") + ".", nil
 	}
 	return "Команда отправлена: " + strings.Join(names, ", ") + ".", nil
+}
+
+func (c *Controller) executeAction(ctx context.Context, a Action) (bool, error) {
+	_, err := c.Tools.Call(ctx, "ha_call_service", map[string]any{"domain": a.Domain, "service": a.Service, "entity_id": a.EntityID, "data": a.Data, "wait": true})
+	if err != nil {
+		return false, fmt.Errorf("home action failed; no cloud retry: %w", err)
+	}
+	needsConfirm := (a.Service == "turn_on" || a.Service == "turn_off") &&
+		(a.Domain == "light" || a.Domain == "switch" || a.Domain == "fan")
+	if !needsConfirm {
+		return false, nil
+	}
+	raw, err := c.Tools.Call(ctx, "ha_get_state", map[string]any{"entity_id": a.EntityID, "fields": []string{"entity_id", "state", "attributes"}})
+	if err != nil {
+		return false, err
+	}
+	var result struct {
+		Data struct {
+			State string `json:"state"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return false, err
+	}
+	want := strings.TrimPrefix(a.Service, "turn_")
+	if a.Domain == "light" && a.Service == "turn_on" {
+		brightness := a.Data["brightness"]
+		// Match HA's normalization: zero brightness turns the light off.
+		if value, ok := brightness.(float64); ok {
+			brightness = min(255, max(0, math.Trunc(value)))
+		}
+		if pct, ok := a.Data["brightness_pct"].(float64); ok {
+			brightness = math.RoundToEven(255 * pct / 100)
+		}
+		if brightness == float64(0) {
+			want = "off"
+		}
+	}
+	if result.Data.State != want {
+		return false, errors.New("home action was not confirmed by device state")
+	}
+	return true, nil
 }
 
 // climateStartup permits a setpoint after power-on for one individual device.
@@ -477,33 +589,43 @@ func (c *Controller) exposed(ctx context.Context, id string, cached bool) (bool,
 	return exposed, nil
 }
 
-func (c *Controller) guides(ctx context.Context) error {
-	c.guideMu.Lock()
-	defer c.guideMu.Unlock()
-	if c.guidesLoaded {
-		return nil
-	}
-	for _, args := range []map[string]any{{}, {"file": "references/device-control.md"}} {
-		if _, err := c.Tools.Call(ctx, "ha_get_skill_guide", args); err != nil {
-			return err
-		}
-	}
-	c.guidesLoaded = true
-	return nil
-}
-
 // Warm only reads inventory and exposure. It never calls the planner or services.
 func (c *Controller) Warm(ctx context.Context, area string) error {
-	if err := c.guides(ctx); err != nil {
-		return err
-	}
 	inventory := Controller{Tools: c.Tools, Domains: []string{"light", "switch"}}
 	entities, err := inventory.Entities(ctx)
 	if err != nil {
 		return err
 	}
-	for _, e := range scopeEntities(area, entities) {
-		if _, err := c.exposed(ctx, e.ID, false); err != nil {
+	scoped := scopeEntities(area, entities)
+	if len(scoped) == 0 {
+		return nil
+	}
+	warmCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make([]error, len(scoped))
+	sem := make(chan struct{}, min(len(scoped), 8))
+	var wg sync.WaitGroup
+	for i, e := range scoped {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+			case <-warmCtx.Done():
+				errs[i] = warmCtx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			if _, err := c.exposed(warmCtx, e.ID, false); err != nil {
+				errs[i] = err
+				cancel()
+			}
+		})
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}

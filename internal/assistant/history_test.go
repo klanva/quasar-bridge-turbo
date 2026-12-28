@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"encoding/json/v2"
+	"fmt"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	"os"
 	"path/filepath"
@@ -108,5 +109,50 @@ func TestHistorySearchKeepsStreamedTurnsAndSkipsServiceResponses(t *testing.T) {
 	}
 	if item := byQuery["Неотправленный ответ"]; item.Answer != "" || item.Status != "incomplete" {
 		t.Errorf("suppressed answer leaked: %+v", item)
+	}
+}
+
+func TestHistorySearchBackwardChunkScanStopsEarly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "turns.jsonl")
+	cfg := journal.DefaultConfig()
+	cfg.Path = path
+	cfg.MaxBackups = 1
+	// Put malformed JSON in backup .1: if backward scan stops early on the newest file,
+	// it will never read .1 and Partial will stay false.
+	if err := os.WriteFile(path+".1", []byte("{corrupt-backup\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	var b strings.Builder
+	pad := strings.Repeat("x", 600)
+	const totalTurns = 300 // > 200 KiB, spanning multiple 64 KiB chunks.
+	for i := range totalTurns {
+		ts := stamp.Add(time.Duration(i) * time.Second)
+		req := fmt.Sprintf("r-%03d", i)
+		e1, _ := json.Marshal(journal.Event{Time: ts, Session: "s", Request: req, Event: "request", Text: fmt.Sprintf("Вопрос %d %s", i, pad)})
+		e2, _ := json.Marshal(journal.Event{Time: ts.Add(100 * time.Millisecond), Session: "s", Request: req, Event: "response", Text: fmt.Sprintf("Ответ %d", i), Delivered: true})
+		b.Write(e1)
+		b.WriteByte('\n')
+		b.Write(e2)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := SearchHistory(t.Context(), cfg, HistoryQuery{Limit: 3}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Partial {
+		t.Fatalf("expected early stop without reading corrupt backup, got Partial=true")
+	}
+	if len(got.Items) != 3 {
+		t.Fatalf("got %d items, want 3", len(got.Items))
+	}
+	for i, wantIdx := range []int{299, 298, 297} {
+		wantAns := fmt.Sprintf("Ответ %d", wantIdx)
+		if got.Items[i].Answer != wantAns {
+			t.Fatalf("item %d answer=%q want %q", i, got.Items[i].Answer, wantAns)
+		}
 	}
 }

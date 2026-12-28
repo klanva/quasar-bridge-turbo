@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/skrashevich/quasar-bridge/internal/localfile"
+	"github.com/skrashevich/quasar-bridge/internal/netproxy"
+	"github.com/skrashevich/quasar-bridge/internal/reply"
 )
 
 // Version is set by the release build; unversioned binaries remain development builds.
@@ -63,15 +65,15 @@ func New(configPath string) *Updater {
 	executable, _ := os.Executable()
 	executable, _ = filepath.EvalSymlinks(executable)
 	configPath, _ = filepath.Abs(configPath)
-	u := &Updater{currentVersion: Version, executable: executable, configPath: configPath, client: &http.Client{
-		Timeout: 40 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 || req.URL.Scheme != "https" || req.URL.User != nil {
-				return errors.New("unsafe or excessive release redirect")
-			}
-			return nil
-		},
-	}}
+	client := netproxy.DefaultHTTPClient()
+	client.Timeout = 40 * time.Second
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || req.URL.Scheme != "https" || req.URL.User != nil {
+			return errors.New("unsafe or excessive release redirect")
+		}
+		return nil
+	}
+	u := &Updater{currentVersion: Version, executable: executable, configPath: configPath, client: client}
 	// Older releases already ship VERSION next to the launcher scripts.
 	if u.currentVersion == "dev" && filepath.Base(filepath.Dir(executable)) == "bin" {
 		if data, _, err := localfile.Read(filepath.Join(filepath.Dir(filepath.Dir(executable)), "VERSION"), localfile.NoFollow, 4096); err == nil {
@@ -402,8 +404,9 @@ func extractTar(inflated io.Reader, dest string, streamLimit int64) error {
 	}
 }
 
-// The installer stops this process. Run it in its own session, with no inherited
-// pipes, and let it own cleanup; request cancellation must not kill it afterwards.
+// The installer stops this process. Run it in its own session, with a pipe
+// handoff tied to reply delivery, and let it own cleanup; request cancellation
+// must not kill it afterwards.
 func launchInstall(ctx context.Context, stage, state, lock string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -413,21 +416,43 @@ func launchInstall(ctx context.Context, stage, state, lock string) error {
 		return err
 	}
 	defer log.Close()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
 	const script = `trap 'rm -rf "$1"; rmdir "$3"' EXIT
 trap 'exit 1' HUP INT TERM
-# Give the current voice reply time to leave the bridge before restarting.
-sleep 5
+read -r ready <&3 || :
+exec 3<&-
+# Allow one second for buffered voice playback after delivery before restarting.
+sleep 1
 if QUASAR_DATA_DIR="$2" sh "$1/package/install.sh"; then result=0; else result=$?; fi
 printf '\nUpdate installer exit status: %s\n' "$result"
 exit "$result"
 `
 	cmd := exec.Command("sh", "-c", script, "quasar-bridge-update", stage, state, lock)
 	detachProcess(cmd)
+	cmd.ExtraFiles = []*os.File{reader}
 	cmd.Stdout = log
 	cmd.Stderr = log
 	if err := cmd.Start(); err != nil {
+		_ = writer.Close()
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
+	delivery := reply.DeliveryContext(ctx)
+	var stop func() bool
+	if delivery != ctx {
+		stop = context.AfterFunc(delivery, func() { _ = writer.Close() })
+	} else {
+		_ = writer.Close()
+	}
+	go func() {
+		_ = cmd.Wait()
+		if stop != nil {
+			stop()
+		}
+		_ = writer.Close()
+	}()
 	return nil
 }

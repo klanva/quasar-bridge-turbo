@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,12 +31,24 @@ type WebReader struct {
 }
 
 var (
-	errWebURL        = errors.New("web URL must be HTTP/HTTPS without credentials")
-	errWebPrivate    = errors.New("web private addresses are blocked")
-	errWebPrivateDNS = errors.New("web DNS resolved to a private or reserved address")
-	errWebDNS        = errors.New("web DNS lookup failed")
-	errWebConnection = errors.New("web connection failed")
-	errWebRedirects  = errors.New("web redirect limit exceeded")
+	errWebURL           = errors.New("web URL must be HTTP/HTTPS without credentials")
+	errWebPrivate       = errors.New("web private addresses are blocked")
+	errWebPrivateDNS    = errors.New("web DNS resolved to a private or reserved address")
+	errWebDNS           = errors.New("web DNS lookup failed")
+	errWebConnection    = errors.New("web connection failed")
+	errWebRedirects     = errors.New("web redirect limit exceeded")
+	reservedWebPrefixes = [...]netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("2001::/32"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+	}
 )
 
 func NewWebReader(c Config) *WebReader {
@@ -43,8 +56,8 @@ func NewWebReader(c Config) *WebReader {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil // DNS validation must not be bypassed by a proxy from the environment.
 	transport.DialContext = w.dial
-	transport.MaxIdleConns = 2
-	transport.MaxIdleConnsPerHost = 1
+	transport.MaxIdleConns = 12
+	transport.MaxIdleConnsPerHost = 6
 	transport.IdleConnTimeout = 15 * time.Second
 	transport.ResponseHeaderTimeout = time.Duration(c.WebTimeoutMS) * time.Millisecond
 	w.http = &http.Client{Transport: transport, Timeout: time.Duration(c.WebTimeoutMS) * time.Millisecond, CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -60,8 +73,8 @@ func publicIP(ip netip.Addr) bool {
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 		return false
 	}
-	for _, prefix := range []string{"100.64.0.0/10", "198.18.0.0/15", "192.0.0.0/24", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32", "2002::/16", "2001::/32", "64:ff9b::/96"} {
-		if netip.MustParsePrefix(prefix).Contains(ip) {
+	for _, prefix := range reservedWebPrefixes {
+		if prefix.Contains(ip) {
 			return false
 		}
 	}
@@ -88,15 +101,27 @@ func (w *WebReader) dial(ctx context.Context, network, address string) (net.Conn
 	if err != nil || len(ips) == 0 {
 		return nil, errWebDNS
 	}
+	addrs := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
 		a, ok := netip.AddrFromSlice(ip.IP)
 		if !ok || ip.Zone != "" || !publicIP(a) {
 			return nil, errWebPrivateDNS
 		}
+		addrs = append(addrs, a.Unmap())
 	}
-	dialer := net.Dialer{Timeout: 5 * time.Second}
-	for _, ip := range ips {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+	slices.SortStableFunc(addrs, func(a, b netip.Addr) int {
+		a4, b4 := a.Is4(), b.Is4()
+		if a4 != b4 {
+			if a4 {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	for _, addr := range addrs {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
 		if err == nil {
 			return conn, nil
 		}

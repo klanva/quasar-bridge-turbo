@@ -91,6 +91,7 @@ func (w *WebReader) readBody(ctx context.Context, raw string, origin *url.URL) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return webBody{}, fmt.Errorf("web page returned HTTP %d", resp.StatusCode)
 	}
 	typ, params, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))

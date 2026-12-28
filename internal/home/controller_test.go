@@ -7,7 +7,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/skrashevich/quasar-bridge/internal/llm"
 )
@@ -428,5 +430,178 @@ func TestHomeAnswerNamesDevicesWithoutEntityIDs(t *testing.T) {
 				t.Fatalf("answer=%q want=%q err=%v actions=%d", answer, tc.want, err, f.actions)
 			}
 		})
+	}
+}
+
+func TestEntitiesSearchesMultipleDomainsConcurrently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	arrived := make(chan string, 2)
+	release := make(chan struct{})
+	c := Controller{
+		Domains: []string{"light", "switch"},
+		Tools: toolFunc(func(ctx context.Context, name string, args map[string]any) (jsontext.Value, error) {
+			if name != "ha_search" {
+				t.Fatalf("unexpected tool %q", name)
+			}
+			domain := args["domain_filter"].(string)
+			arrived <- domain
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return json.Marshal(map[string]any{
+				"entities": []Entity{{ID: domain + ".one", Name: domain, State: "off"}},
+				"has_more": false,
+			})
+		}),
+	}
+	done := make(chan []Entity, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		entities, err := c.Entities(ctx)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- entities
+	}()
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			close(release)
+			t.Fatal("domain searches were serialized")
+		}
+	}
+	close(release)
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	case entities := <-done:
+		if len(entities) != 2 || entities[0].ID != "light.one" || entities[1].ID != "switch.one" {
+			t.Fatalf("unexpected entity order: %+v", entities)
+		}
+	}
+}
+
+func TestHomeExecutesIndependentActionsConcurrentlyAndSkipsNonToggleGetState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	serviceArrived := make(chan string, 2)
+	serviceRelease := make(chan struct{})
+	var getStateCalls atomic.Int32
+	c := Controller{
+		Domains: []string{"cover"},
+		Tools: toolFunc(func(ctx context.Context, name string, args map[string]any) (jsontext.Value, error) {
+			switch name {
+			case "ha_search":
+				return json.Marshal(map[string]any{
+					"entities": []Entity{
+						{ID: "cover.left", Name: "Левая штора", State: "closed", Area: "Кабинет"},
+						{ID: "cover.right", Name: "Правая штора", State: "closed", Area: "Кабинет"},
+					},
+					"has_more": false,
+				})
+			case "ha_get_entity_exposure":
+				return jsontext.Value(`{"exposed_to":{"conversation":true}}`), nil
+			case "ha_call_service":
+				serviceArrived <- args["entity_id"].(string)
+				select {
+				case <-serviceRelease:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return jsontext.Value(`{"success":true}`), nil
+			case "ha_get_state":
+				getStateCalls.Add(1)
+				return jsontext.Value(`{"data":{"state":"open"}}`), nil
+			default:
+				t.Fatalf("unexpected tool %q", name)
+				return nil, nil
+			}
+		}),
+		Planner: plannerFunc(func(context.Context, []llm.Message, bool) (string, error) {
+			return `{"answer":"","actions":[{"domain":"cover","service":"open_cover","entity_id":"cover.left","data":{}},{"domain":"cover","service":"open_cover","entity_id":"cover.right","data":{}}]}`, nil
+		}),
+	}
+	resCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		ans, err := c.Handle(ctx, "Открой шторы в кабинете")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		resCh <- ans
+	}()
+	for range 2 {
+		select {
+		case <-serviceArrived:
+		case <-ctx.Done():
+			close(serviceRelease)
+			t.Fatal("independent cover actions were serialized")
+		}
+	}
+	close(serviceRelease)
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	case ans := <-resCh:
+		if ans != "Команда отправлена: Левая штора, Правая штора." {
+			t.Fatalf("unexpected answer: %q", ans)
+		}
+	}
+	if getStateCalls.Load() != 0 {
+		t.Fatalf("expected 0 ha_get_state calls for cover.open_cover, got %d", getStateCalls.Load())
+	}
+}
+
+func TestHomeWarmChecksExposureConcurrently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	arrived := make(chan string, 2)
+	release := make(chan struct{})
+	c := Controller{
+		Tools: toolFunc(func(ctx context.Context, name string, args map[string]any) (jsontext.Value, error) {
+			switch name {
+			case "ha_search":
+				if args["domain_filter"] == "light" {
+					return json.Marshal(map[string]any{
+						"entities": []Entity{
+							{ID: "light.a", Name: "Лампа 1", State: "off", Area: "Кабинет"},
+							{ID: "light.b", Name: "Лампа 2", State: "off", Area: "Кабинет"},
+						},
+					})
+				}
+				return jsontext.Value(`{"entities":[]}`), nil
+			case "ha_get_entity_exposure":
+				arrived <- args["entity_id"].(string)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return jsontext.Value(`{"exposed_to":{"conversation":true}}`), nil
+			default:
+				t.Fatalf("unexpected tool %q", name)
+				return nil, nil
+			}
+		}),
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- c.Warm(ctx, "Кабинет") }()
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			close(release)
+			t.Fatal("Warm exposure checks were serialized")
+		}
+	}
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
 	}
 }

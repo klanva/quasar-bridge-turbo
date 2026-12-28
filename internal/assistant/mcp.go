@@ -45,6 +45,7 @@ type mcpTool struct {
 	function   mcpFunction
 }
 type mcpCachedCall struct {
+	done   chan struct{}
 	result any
 	err    error
 }
@@ -54,7 +55,7 @@ type mcpRequestTools struct {
 	definitions []llm.Tool
 	tools       map[string]mcpTool
 	mu          sync.Mutex
-	calls       map[string]mcpCachedCall
+	calls       map[string]*mcpCachedCall
 }
 
 var getMCPAliasChars = sync.OnceValue(func() *regexp.Regexp {
@@ -74,7 +75,7 @@ func (t *Tools) ForRequest(ctx context.Context) (Toolset, func()) {
 	if len(t.Config.MCPServers) == 0 {
 		return t, func() {}
 	}
-	r := &mcpRequestTools{Tools: t, tools: map[string]mcpTool{}, calls: map[string]mcpCachedCall{}, definitions: t.Definitions()}
+	r := &mcpRequestTools{Tools: t, tools: map[string]mcpTool{}, calls: map[string]*mcpCachedCall{}, definitions: t.Definitions()}
 	r.connections = make([]*mcpConnection, len(t.Config.MCPServers))
 	var wg sync.WaitGroup
 	for i, cfg := range t.Config.MCPServers {
@@ -212,6 +213,12 @@ func discoverMCP(ctx context.Context, cfg MCPServerConfig) *mcpConnection {
 }
 
 func (t *mcpRequestTools) Definitions() []llm.Tool { return t.definitions }
+func (t *mcpRequestTools) IsReadOnlyTool(name string) bool {
+	if tool, ok := t.tools[name]; ok {
+		return tool.function.readOnly
+	}
+	return t.Tools.IsReadOnlyTool(name)
+}
 func (t *mcpRequestTools) AllowedAfterHistory(name string) bool {
 	if tool, ok := t.tools[name]; ok {
 		return tool.connection.config.AllowPrivateHistory
@@ -245,16 +252,27 @@ func (t *mcpRequestTools) Call(ctx context.Context, name, args string) (any, err
 	if json.Unmarshal([]byte(args), &arguments) != nil || arguments == nil {
 		return nil, errors.New("MCP arguments must be a JSON object")
 	}
-	canonical, _ := json.Marshal(arguments, json.Deterministic(true), jsontext.ReorderRawObjects(true))
-	key := name + "\x00" + string(canonical)
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if previous, ok := t.calls[key]; ok && !tool.function.readOnly {
-		return previous.result, previous.err
+	var entry *mcpCachedCall
+	if !tool.function.readOnly {
+		canonical, _ := json.Marshal(arguments, json.Deterministic(true), jsontext.ReorderRawObjects(true))
+		key := name + "\x00" + string(canonical)
+		t.mu.Lock()
+		if previous, exists := t.calls[key]; exists {
+			t.mu.Unlock()
+			select {
+			case <-previous.done:
+				return previous.result, previous.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		entry = &mcpCachedCall{done: make(chan struct{})}
+		t.calls[key] = entry
+		t.mu.Unlock()
 	}
-	ctx, cancel := context.WithTimeout(ctx, tool.connection.config.timeout())
+	callCtx, cancel := context.WithTimeout(ctx, tool.connection.config.timeout())
 	defer cancel()
-	result, err := tool.connection.session.CallTool(ctx, &mcp.CallToolParams{Name: tool.function.original, Arguments: jsonv1.RawMessage(args)})
+	result, err := tool.connection.session.CallTool(callCtx, &mcp.CallToolParams{Name: tool.function.original, Arguments: jsonv1.RawMessage(args)})
 	var value any
 	if err != nil {
 		err = errors.New("MCP tool call failed or timed out; completion is unknown")
@@ -293,8 +311,10 @@ func (t *mcpRequestTools) Call(ctx context.Context, name, args string) (any, err
 			}
 		}
 	}
-	if !tool.function.readOnly {
-		t.calls[key] = mcpCachedCall{result: value, err: err}
+	if entry != nil {
+		entry.result = value
+		entry.err = err
+		close(entry.done)
 	}
 	return value, err
 }

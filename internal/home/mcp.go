@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/skrashevich/quasar-bridge/internal/netproxy"
 )
 
 // URL may contain a capability token: never include it in an error or log.
@@ -22,9 +25,81 @@ type MCP struct {
 	HTTP        *http.Client
 	mu          sync.Mutex
 	initialized bool
+	initEpoch   uint64
 	sequence    atomic.Int64
 	sessionMu   sync.RWMutex
 	session     string
+}
+
+var defaultHomeHTTPClient = sync.OnceValue(func() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:       5 * time.Second,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: -1,
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			DialContext:         netproxy.NewCachingDialer(dialer, 5*time.Minute),
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 16,
+			MaxConnsPerHost:     16,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 8 * time.Second,
+		},
+	}
+})
+
+func (c *MCP) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return defaultHomeHTTPClient()
+}
+
+type mcpHTTPError struct {
+	status int
+}
+
+func (e *mcpHTTPError) Error() string {
+	return fmt.Sprintf("Home Assistant HTTP %d", e.status)
+}
+
+func isSessionInvalidHTTP(err error) bool {
+	var httpErr *mcpHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	return httpErr.status == http.StatusBadRequest ||
+		httpErr.status == http.StatusUnauthorized ||
+		httpErr.status == http.StatusNotFound
+}
+
+func (c *MCP) ensureInitialized(ctx context.Context) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized {
+		c.sessionMu.Lock()
+		c.session = ""
+		c.sessionMu.Unlock()
+		if _, err := c.request(ctx, "initialize", map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "quasar-bridge", "version": "0.1"}}); err != nil {
+			return 0, err
+		}
+		c.initialized = true
+		c.initEpoch++
+	}
+	return c.initEpoch, nil
+}
+
+func (c *MCP) resetSession(failedEpoch uint64) {
+	c.mu.Lock()
+	if c.initEpoch == failedEpoch {
+		c.initialized = false
+		c.sessionMu.Lock()
+		c.session = ""
+		c.sessionMu.Unlock()
+	}
+	c.mu.Unlock()
 }
 type rpcResponse struct {
 	ID     int64          `json:"id"`
@@ -37,16 +112,18 @@ type rpcResponse struct {
 func (c *MCP) Call(ctx context.Context, name string, args map[string]any) (jsontext.Value, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	c.mu.Lock()
-	if !c.initialized {
-		if _, err := c.request(ctx, "initialize", map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "quasar-bridge", "version": "0.1"}}); err != nil {
-			c.mu.Unlock()
-			return nil, err
-		}
-		c.initialized = true
+	epoch, err := c.ensureInitialized(ctx)
+	if err != nil {
+		return nil, err
 	}
-	c.mu.Unlock()
 	raw, err := c.request(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
+	if err != nil && isSessionInvalidHTTP(err) {
+		c.resetSession(epoch)
+		if _, initErr := c.ensureInitialized(ctx); initErr != nil {
+			return nil, initErr
+		}
+		raw, err = c.request(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -104,10 +181,7 @@ func (c *MCP) request(ctx context.Context, method string, params any) (jsontext.
 	if session != "" {
 		req.Header.Set("Mcp-Session-Id", session)
 	}
-	hc := c.HTTP
-	if hc == nil {
-		hc = http.DefaultClient
-	}
+	hc := c.httpClient()
 	resp, err := hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -115,9 +189,12 @@ func (c *MCP) request(ctx context.Context, method string, params any) (jsontext.
 		}
 		return nil, errors.New("Home Assistant transport failed")
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Home Assistant HTTP %d", resp.StatusCode)
+		return nil, &mcpHTTPError{status: resp.StatusCode}
 	}
 	if session := resp.Header.Get("Mcp-Session-Id"); session != "" {
 		c.sessionMu.Lock()

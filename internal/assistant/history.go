@@ -1,7 +1,7 @@
 package assistant
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -14,6 +14,11 @@ import (
 
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	"github.com/skrashevich/quasar-bridge/internal/localfile"
+)
+
+const (
+	historyChunkSize    = 64 << 10
+	historyMaxLineBytes = 1 << 20
 )
 
 type HistoryQuery struct {
@@ -35,14 +40,14 @@ type HistoryResult struct {
 	Partial   bool          `json:"partial,omitzero"`
 	Recording bool          `json:"recording"`
 }
-type historyFile struct {
-	file         *os.File
-	offset, size int64
-}
 
 type historyTurn struct {
 	HistoryItem
 	final, interrupted bool
+}
+
+type pendingHistoryTurn struct {
+	events []journal.Event
 }
 
 func SearchHistory(ctx context.Context, c journal.Config, q HistoryQuery, maxScanMB int) (HistoryResult, error) {
@@ -73,43 +78,9 @@ func SearchHistory(ctx context.Context, c journal.Config, q HistoryQuery, maxSca
 		return result, errors.New("history is not configured")
 	}
 	budget := int64(maxScanMB) << 20
-	var files []historyFile
-	defer func() {
-		for _, f := range files {
-			f.file.Close()
-		}
-	}()
-	// Reserve bytes for newest files first, then read them in chronological order.
-	for i := 0; i <= c.MaxBackups; i++ {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		path := c.Path
-		if i > 0 {
-			path = fmt.Sprintf("%s.%d", c.Path, i)
-		}
-		f, info, err := localfile.Open(path, localfile.NoFollow)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return result, errors.New("cannot open history file")
-		}
-		if budget <= 0 {
-			f.Close()
-			result.Partial = true
-			break
-		}
-		size := min(info.Size(), budget)
-		offset := info.Size() - size
-		if offset > 0 {
-			result.Partial = true
-		}
-		files = append(files, historyFile{file: f, offset: offset, size: size})
-		budget -= size
-	}
-	pending := map[string]historyTurn{}
+	pending := map[string]*pendingHistoryTurn{}
 	hits := map[string]HistoryItem{}
+	var minHitTime time.Time
 	normalize := func(s string) string { return strings.ReplaceAll(strings.ToLower(s), "ё", "е") }
 	keywords := strings.Fields(normalize(q.Query))
 	trim := func(s string) string {
@@ -118,6 +89,14 @@ func SearchHistory(ctx context.Context, c journal.Config, q HistoryQuery, maxSca
 			return string(r[:1200]) + "…"
 		}
 		return s
+	}
+	recomputeMinHit := func() {
+		minHitTime = time.Time{}
+		for _, v := range hits {
+			if minHitTime.IsZero() || v.Time.Before(minHitTime) {
+				minHitTime = v.Time
+			}
+		}
 	}
 	add := func(key string, item HistoryItem) {
 		// Replies to internal device events are not user conversations.
@@ -145,48 +124,14 @@ func SearchHistory(ctx context.Context, c journal.Config, q HistoryQuery, maxSca
 			}
 			delete(hits, oldest)
 		}
+		if len(hits) >= q.Limit {
+			recomputeMinHit()
+		}
 	}
-	finish := func(key string, p historyTurn) {
-		// Exclude the question currently waiting for its own history tool result.
-		if !p.final && !p.interrupted && time.Since(p.Time) <= 90*time.Second {
-			return
-		}
-		switch {
-		case p.interrupted:
-			p.Status = "interrupted"
-		case !p.final:
-			p.Status = "incomplete"
-		case p.Answer == "":
-			p.Status = "no_answer"
-		}
-		add(key, p.HistoryItem)
-	}
-	for i := len(files) - 1; i >= 0; i-- {
-		f := files[i]
-		if _, err := f.file.Seek(f.offset, io.SeekStart); err != nil {
-			return result, errors.New("cannot seek history file")
-		}
-		scanner := bufio.NewScanner(io.LimitReader(f.file, f.size))
-		scanner.Buffer(make([]byte, 4096), 1<<20)
-		skip := f.offset > 0
-		for scanner.Scan() {
-			if err := ctx.Err(); err != nil {
-				return result, err
-			}
-			if skip {
-				skip = false
-				continue
-			}
-			var e journal.Event
-			if json.Unmarshal(scanner.Bytes(), &e) != nil {
-				result.Partial = true
-				continue
-			}
-			if e.Request == "" || e.Session == "" {
-				continue
-			}
-			key := e.Session + ":" + e.Request
-			p := pending[key]
+	foldTurn := func(events []journal.Event) historyTurn {
+		var p historyTurn
+		for i := len(events) - 1; i >= 0; i-- {
+			e := events[i]
 			if p.Time.IsZero() {
 				p.Time = e.Time
 			}
@@ -224,29 +169,198 @@ func SearchHistory(ctx context.Context, c journal.Config, q HistoryQuery, maxSca
 			case "cancel":
 				p.interrupted = !p.final
 			case "route":
-			default:
-				continue
-			}
-			// Keep completed turns too: trailing empty replies and late ASR frames
-			// belong to the same turn and must not replace it with an orphan reply.
-			pending[key] = p
-			if len(pending) > 256 {
-				oldest := ""
-				for k, v := range pending {
-					if oldest == "" || v.Time.Before(pending[oldest].Time) {
-						oldest = k
-					}
-				}
-				finish(oldest, pending[oldest])
-				delete(pending, oldest)
 			}
 		}
-		if scanner.Err() != nil {
+		return p
+	}
+	finish := func(key string, p historyTurn) {
+		// Exclude the question currently waiting for its own history tool result.
+		if !p.final && !p.interrupted && time.Since(p.Time) <= 90*time.Second {
+			return
+		}
+		switch {
+		case p.interrupted:
+			p.Status = "interrupted"
+		case !p.final:
+			p.Status = "incomplete"
+		case p.Answer == "":
+			p.Status = "no_answer"
+		}
+		add(key, p.HistoryItem)
+	}
+
+	stopped := false
+	processLine := func(line []byte) bool {
+		var e journal.Event
+		if json.Unmarshal(line, &e) != nil {
 			result.Partial = true
+			return false
+		}
+		if e.Request == "" || e.Session == "" {
+			return false
+		}
+		if len(hits) >= q.Limit && !minHitTime.IsZero() && e.Time.Before(minHitTime) {
+			stopped = true
+			return true
+		}
+		switch e.Event {
+		case "request", "transcript", "cancel", "route":
+		case "progress", "response":
+			if !e.Delivered {
+				return false
+			}
+		default:
+			return false
+		}
+		key := e.Session + ":" + e.Request
+		pt := pending[key]
+		if pt == nil {
+			pt = &pendingHistoryTurn{}
+			pending[key] = pt
+		}
+		pt.events = append(pt.events, e)
+		if e.Event == "request" {
+			finish(key, foldTurn(pt.events))
+			delete(pending, key)
+			if len(hits) >= q.Limit && len(pending) == 0 {
+				stopped = true
+				return true
+			}
+		} else if len(pending) > 256 {
+			// Evict the newest (earliest-seen during backward scan) orphan turn.
+			evictKey := ""
+			var evictTime time.Time
+			for k, v := range pending {
+				t := v.events[0].Time
+				if evictKey == "" || t.After(evictTime) {
+					evictKey = k
+					evictTime = t
+				}
+			}
+			finish(evictKey, foldTurn(pending[evictKey].events))
+			delete(pending, evictKey)
+		}
+		return false
+	}
+
+	chunkBuf := make([]byte, historyChunkSize)
+	// Scan newest journal files first, backwards in 64 KiB chunks, stopping once
+	// q.Limit completed matching turns are collected.
+	for i := 0; i <= c.MaxBackups && !stopped; i++ {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		path := c.Path
+		if i > 0 {
+			path = fmt.Sprintf("%s.%d", c.Path, i)
+		}
+		f, info, err := localfile.Open(path, localfile.NoFollow)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return result, errors.New("cannot open history file")
+		}
+		if budget <= 0 {
+			f.Close()
+			result.Partial = true
+			break
+		}
+		fileSize := info.Size()
+		size := min(fileSize, budget)
+		offset := fileSize - size
+		budget -= size
+
+		pos := fileSize
+		var tail []byte
+		oversized := false
+		atEOF := true
+
+		emit := func(seg []byte) bool {
+			if oversized {
+				oversized = false
+				tail = nil
+				return false
+			}
+			var line []byte
+			if len(tail) == 0 {
+				line = seg
+			} else if len(seg) == 0 {
+				line = tail
+			} else {
+				if len(seg)+len(tail) > historyMaxLineBytes {
+					result.Partial = true
+					tail = nil
+					return false
+				}
+				line = make([]byte, len(seg)+len(tail))
+				copy(line, seg)
+				copy(line[len(seg):], tail)
+			}
+			tail = nil
+			line = bytes.TrimSuffix(line, []byte{'\r'})
+			return processLine(line)
+		}
+
+		for pos > offset && !stopped {
+			if err := ctx.Err(); err != nil {
+				f.Close()
+				return result, err
+			}
+			chunkStart := max(offset, pos-historyChunkSize)
+			chunkLen := int(pos - chunkStart)
+			n, readErr := f.ReadAt(chunkBuf[:chunkLen], chunkStart)
+			if readErr != nil && !(errors.Is(readErr, io.EOF) && n == chunkLen) {
+				f.Close()
+				return result, errors.New("cannot read history file")
+			}
+			pos = chunkStart
+			chunk := chunkBuf[:n]
+			endIdx := len(chunk)
+			for endIdx > 0 && !stopped {
+				nl := bytes.LastIndexByte(chunk[:endIdx], '\n')
+				if nl < 0 {
+					rem := chunk[:endIdx]
+					if !oversized {
+						if len(rem)+len(tail) > historyMaxLineBytes {
+							result.Partial = true
+							oversized = true
+							tail = nil
+						} else {
+							nextTail := make([]byte, len(rem)+len(tail))
+							copy(nextTail, rem)
+							copy(nextTail[len(rem):], tail)
+							tail = nextTail
+						}
+					}
+					atEOF = false
+					break
+				}
+				seg := chunk[nl+1 : endIdx]
+				endIdx = nl
+				if atEOF && len(seg) == 0 && len(tail) == 0 {
+					atEOF = false
+					continue
+				}
+				atEOF = false
+				if emit(seg) {
+					break
+				}
+			}
+		}
+		f.Close()
+		if !stopped {
+			if offset > 0 {
+				result.Partial = true
+			} else if len(tail) > 0 || oversized {
+				emit(nil)
+			}
 		}
 	}
-	for key, p := range pending {
-		finish(key, p)
+	if !stopped {
+		for key, pt := range pending {
+			finish(key, foldTurn(pt.events))
+		}
 	}
 	for _, p := range hits {
 		result.Items = append(result.Items, p)

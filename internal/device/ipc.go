@@ -27,9 +27,11 @@ const (
 
 	fieldEnvelopePayload = 252
 	fieldEnvelopeID      = 253
-	ipcMaxPayload        = 1 << 22
-	ipcReadBufSize       = 4096
-	vocalizeAckTimeout   = 400 * time.Millisecond
+	ipcMaxPayload      = 1 << 22
+	ipcReadBufSize     = 4096
+	ipcDialTimeout     = 500 * time.Millisecond
+	vocalizeAckTimeout = 400 * time.Millisecond
+	readVolumeTimeout  = 500 * time.Millisecond
 )
 
 // Frame is a Quasar IPC bus message compatible with github.com/skrashevich/quasarc/protocol.Frame.
@@ -583,7 +585,7 @@ func Vocalize(ctx context.Context, addr, text string, interrupt bool) error {
 	}
 	addr = resolveServiceAddr(addr, "aliced", DefaultAliceIPCAddr)
 
-	var d net.Dialer
+	d := net.Dialer{Timeout: ipcDialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("connect alice ipc %s: %w", addr, err)
@@ -731,7 +733,7 @@ func SetVolumeSilent(ctx context.Context, addr string, percent int) error {
 	if addr == "" {
 		addr = DefaultIOHubAddr
 	}
-	var d net.Dialer
+	d := net.Dialer{Timeout: ipcDialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("connect iohub %s: %w", addr, err)
@@ -823,7 +825,7 @@ func ReadVolume(ctx context.Context, addr string) (int, bool, error) {
 			addr = DefaultStereoPairAddr
 		}
 	}
-	var d net.Dialer
+	d := net.Dialer{Timeout: ipcDialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return 0, false, fmt.Errorf("connect stereo_pair %s: %w", addr, err)
@@ -831,7 +833,7 @@ func ReadVolume(ctx context.Context, addr string) (int, bool, error) {
 	defer conn.Close()
 	defer watchContextClose(ctx, conn)()
 
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	deadline := time.Now().Add(readVolumeTimeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
@@ -839,7 +841,7 @@ func ReadVolume(ctx context.Context, addr string) (int, bool, error) {
 
 	ir := acquireIPCReader(conn)
 	defer releaseIPCReader(ir)
-	for range 16 {
+	for {
 		f, err := ir.readEnvelopeFrame()
 		if err != nil {
 			return 0, false, fmt.Errorf("read volume state: %w", err)
@@ -848,12 +850,11 @@ func ReadVolume(ctx context.Context, addr string) (int, bool, error) {
 			return pct, muted, nil
 		}
 	}
-	return 0, false, errors.New("volume state not received")
 }
 
 // maxVolume reads or sets Alice volume on Station Max (volume_setd, Direct framing).
 func maxVolume(ctx context.Context, addr string, target *int) (float64, error) {
-	var d net.Dialer
+	d := net.Dialer{Timeout: ipcDialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return 0, err

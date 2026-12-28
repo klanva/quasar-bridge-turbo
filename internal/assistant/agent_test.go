@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/skrashevich/quasar-bridge/internal/llm"
 )
@@ -157,5 +159,93 @@ func TestPrivateHistoryBarrierSurvivesNextDialogueTurn(t *testing.T) {
 	_, private, err = a.CompleteDialogue(t.Context(), []llm.Message{{Role: "user", Content: "history"}, {Role: "assistant", Content: "private answer"}, {Role: "user", Content: "открой сайт"}}, private)
 	if err != nil || !private || len(tools.calls) != 1 || tools.calls[0] != "search_history" {
 		t.Fatalf("private data could reach webpage: calls=%v err=%v", tools.calls, err)
+	}
+}
+
+type parallelReadOnlyTools struct {
+	defsCalls atomic.Int32
+	arrived   chan string
+	release   chan struct{}
+}
+
+func (t *parallelReadOnlyTools) Definitions() []llm.Tool {
+	t.defsCalls.Add(1)
+	return []llm.Tool{
+		{Type: "function", Function: llm.Function{Name: "read_webpage"}},
+		{Type: "function", Function: llm.Function{Name: "current_time"}},
+	}
+}
+
+func (t *parallelReadOnlyTools) Call(ctx context.Context, name, args string) (any, error) {
+	t.arrived <- name + ":" + args
+	select {
+	case <-t.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return map[string]string{"tool": name, "args": args}, nil
+}
+
+func TestAgentRunsReadOnlyToolCallsConcurrentlyAndCachesDefinitions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	tools := &parallelReadOnlyTools{
+		arrived: make(chan string, 2),
+		release: make(chan struct{}),
+	}
+	round := 0
+	var toolOrder []string
+	a := Agent{
+		Tools:     tools,
+		MaxRounds: 2,
+		MaxCalls:  4,
+		Client: chatFunc(func(_ context.Context, m []llm.Message, _ []llm.Tool) (llm.Message, error) {
+			round++
+			if round == 1 {
+				return llm.Message{ToolCalls: []llm.ToolCall{
+					{ID: "first", Type: "function", Function: llm.FunctionCall{Name: "read_webpage", Arguments: `{"url":"https://a.example"}`}},
+					{ID: "second", Type: "function", Function: llm.FunctionCall{Name: "current_time", Arguments: `{}`}},
+				}}, nil
+			}
+			for _, msg := range m {
+				if msg.Role == "tool" {
+					toolOrder = append(toolOrder, msg.ToolCallID)
+				}
+			}
+			return llm.Message{Content: "done"}, nil
+		}),
+	}
+	ansCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		ans, err := a.Complete(ctx, []llm.Message{{Role: "user", Content: "check both"}}, false)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		ansCh <- ans
+	}()
+	for range 2 {
+		select {
+		case <-tools.arrived:
+		case <-ctx.Done():
+			close(tools.release)
+			t.Fatal("read-only tool calls were serialized")
+		}
+	}
+	close(tools.release)
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	case ans := <-ansCh:
+		if ans != "done" {
+			t.Fatalf("unexpected answer: %q", ans)
+		}
+	}
+	if len(toolOrder) != 2 || toolOrder[0] != "first" || toolOrder[1] != "second" {
+		t.Fatalf("tool result order not preserved: %v", toolOrder)
+	}
+	if tools.defsCalls.Load() != 1 {
+		t.Fatalf("Definitions() called %d times, want 1", tools.defsCalls.Load())
 	}
 }

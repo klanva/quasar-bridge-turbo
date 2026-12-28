@@ -289,11 +289,16 @@ start)
   grep -q '/dev/zram0' /proc/swaps && exit 0
   cur=$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)
   if [ "$cur" = "0" ]; then
-    echo lzo > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    if grep -qw 'lz4' /sys/block/zram0/comp_algorithm 2>/dev/null; then
+      echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    else
+      echo lzo > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    fi
     echo 134217728 > /sys/block/zram0/disksize 2>/dev/null || exit 0
   fi
   /sbin/mkswap /dev/zram0 >/dev/null 2>&1 && /sbin/swapon /dev/zram0 >/dev/null 2>&1 || true
-  /sbin/sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+  /sbin/sysctl -w vm.swappiness=80 >/dev/null 2>&1 || true
+  /sbin/sysctl -w vm.page-cluster=0 >/dev/null 2>&1 || true
   ;;
 stop)
   /sbin/swapoff /dev/zram0 2>/dev/null || true
@@ -467,29 +472,6 @@ case "$1" in
 esac
 EOF
 
-  write_script /etc/init.d/S45tas58xx 755 <<'EOF'
-#!/bin/sh
-case "$1" in
-start)
-  if [ -d /sys/bus/i2c/drivers/tas5825m ] && ls /sys/bus/i2c/drivers/tas5825m/*-* >/dev/null 2>&1; then
-    /usr/bin/aplay -t raw -f S16_LE -c 2 -r 48000 -d 3 /dev/zero
-  fi
-  cur_hp=""
-  [ -r /sys/module/card/parameters/suppress_hp_det ] && read -r cur_hp < /sys/module/card/parameters/suppress_hp_det
-  if [ "$cur_hp" != "0" ]; then
-    if [ "$(fw_printenv factory_mode)" = "factory_mode=0" ]; then
-      echo 0 > /sys/module/card/parameters/suppress_hp_det
-    else
-      echo 1 > /sys/module/card/parameters/suppress_hp_det
-    fi
-  fi
-  ;;
-stop) ;;
-restart|reload) "$0" stop; "$0" start ;;
-*) exit 1 ;;
-esac
-EOF
-
   write_script /etc/init.d/S40wifi 755 <<'EOF'
 #!/bin/sh
 DAEMON=/usr/sbin/wpa_supplicant
@@ -527,14 +509,23 @@ start)
       done
     fi
     ;;
-  "NXP") modprobe moal ;;
-  "Amlogic") modprobe vlsicomm ;;
+  "NXP")
+    modprobe moal
+    i=0
+    while [ ! -e /sys/class/net/wlan0 ] && [ "$i" -lt 500 ]; do
+      usleep 10000
+      i=$((i+1))
+    done
+    ;;
+  "Amlogic")
+    modprobe vlsicomm
+    i=0
+    while [ ! -e /sys/class/net/wlan0 ] && [ "$i" -lt 500 ]; do
+      usleep 10000
+      i=$((i+1))
+    done
+    ;;
   esac
-  i=0
-  while [ ! -e /sys/class/net/wlan0 ] && [ "$i" -lt 500 ]; do
-    usleep 10000
-    i=$((i+1))
-  done
   EXTRA_CFG=""
   if [ -s /data/opt/last_wifi_freq ]; then
     LAST_FREQ=$(tr -cd '0-9 ' < /data/opt/last_wifi_freq 2>/dev/null || true)
@@ -660,7 +651,19 @@ EOF
 
   # Ensure S70dac-init primes ALSA clock cleanly and S61leds_brightness exits fast if no clock display.
   if [ -f /etc/init.d/S70dac-init ] && ! grep -q '/dev/zero' /etc/init.d/S70dac-init; then
-    sed -i 's|es8156_blob|es8156_blob\n  /usr/bin/aplay -q -D default -t raw -f S16_LE -c 2 -r 48000 -s 1 /dev/zero 2>/dev/null \|\| true|' /etc/init.d/S70dac-init 2>/dev/null || true
+    awk '
+      { print }
+      !done && /es8156_blob/ {
+        print "  /usr/bin/aplay -q -D default -t raw -f S16_LE -c 2 -r 48000 -s 1 /dev/zero 2>/dev/null || true"
+        done = 1
+      }
+    ' /etc/init.d/S70dac-init > /etc/init.d/S70dac-init.new
+    if sh -n /etc/init.d/S70dac-init.new 2>/dev/null; then
+      chmod 755 /etc/init.d/S70dac-init.new
+      mv -f /etc/init.d/S70dac-init.new /etc/init.d/S70dac-init
+    else
+      rm -f /etc/init.d/S70dac-init.new
+    fi
   fi
 
   # Remove redundant 4th maind fork from onboot.sh while preserving the rest of firmware onboot.sh.
@@ -677,6 +680,8 @@ EOF
   write_script /etc/init.d/rcS 755 <<'EOF'
 #!/bin/sh
 
+# Apply base sysctl defaults before S00cpufreq TCP tuning and S02zram VM tuning.
+[ -x /etc/init.d/S02sysctl ] && /etc/init.d/S02sysctl start >/dev/null 2>&1
 [ -x /etc/init.d/S00cpufreq ] && /etc/init.d/S00cpufreq start
 [ -x /etc/init.d/S00hostname ] && /etc/init.d/S00hostname start
 [ -x /etc/init.d/S01rw-dirs ] && /etc/init.d/S01rw-dirs start
@@ -693,7 +698,6 @@ EOF
 [ -x /etc/init.d/S70unbound ] && /etc/init.d/S70unbound start >/dev/null 2>&1 &
 [ -x /etc/init.d/S30dbus ] && /etc/init.d/S30dbus start >/dev/null 2>&1 &
 [ -x /etc/init.d/S01watchdog ] && /etc/init.d/S01watchdog start >/dev/null 2>&1 &
-[ -x /etc/init.d/S02sysctl ] && /etc/init.d/S02sysctl start >/dev/null 2>&1 &
 [ -x /etc/init.d/S49chrony ] && /etc/init.d/S49chrony start >/dev/null 2>&1 &
 [ -x /etc/init.d/S01syslogd ] && /etc/init.d/S01syslogd start >/dev/null 2>&1 &
 [ -x /etc/init.d/S02klogd ] && /etc/init.d/S02klogd start >/dev/null 2>&1 &
@@ -716,11 +720,8 @@ EOF
   [ -x /etc/init.d/S51bluetoothd ] && /etc/init.d/S51bluetoothd start
 ) >/dev/null 2>&1 &
 
-# Track D: quasar-bridge early start
-(
-  sleep 1.2
-  [ -x /etc/init.d/S96quasar-bridge ] && /etc/init.d/S96quasar-bridge start
-) >/dev/null 2>&1 &
+# Track D: quasar-bridge early start (S01rw-dirs and S40net.lo are already up)
+[ -x /etc/init.d/S96quasar-bridge ] && /etc/init.d/S96quasar-bridge start >/dev/null 2>&1 &
 
 # Track E (CRITICAL PATH): mdev -> parallel(hardvold, teeinit, dac-init) -> Quasar
 [ -x /etc/init.d/S10mdev ] && /etc/init.d/S10mdev start
@@ -734,7 +735,14 @@ wait "$P1" "$P2" "$P3" 2>/dev/null || true
 
 [ -x /etc/init.d/S99quasar ] && /etc/init.d/S99quasar start
 
-# Track F: Deferred low-priority services
+# Track F1: Buttons and SSH quickly after Quasar starts
+(
+  sleep 1
+  [ -x /etc/init.d/S99input-event-daemon ] && nice -n 10 /etc/init.d/S99input-event-daemon start
+  [ -x /etc/init.d/S99zdropbear ] && nice -n 10 /etc/init.d/S99zdropbear start
+) >/dev/null 2>&1 &
+
+# Track F2: Deferred low-priority Bluetooth audio and pstore cleanup
 (
   sleep 6
   w=0
@@ -747,8 +755,6 @@ wait "$P1" "$P2" "$P3" 2>/dev/null || true
   [ -x /etc/init.d/S53bluealsa-aplay ] && nice -n 15 /etc/init.d/S53bluealsa-aplay start
   [ -x /etc/init.d/S54default-bluez-agent ] && nice -n 15 /etc/init.d/S54default-bluez-agent start
   [ -x /etc/init.d/S98pstore-clear ] && nice -n 15 /etc/init.d/S98pstore-clear start
-  [ -x /etc/init.d/S99input-event-daemon ] && nice -n 15 /etc/init.d/S99input-event-daemon start
-  [ -x /etc/init.d/S99zdropbear ] && nice -n 15 /etc/init.d/S99zdropbear start
 ) >/dev/null 2>&1 &
 EOF
 

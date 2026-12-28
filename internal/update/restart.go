@@ -113,12 +113,12 @@ func launchServiceAction(ctx context.Context, state, lock, action string) (<-cha
 	}
 	defer reader.Close()
 	// Wait for final speech delivery (or the bounded native request's end), then
-	// allow another five seconds for buffered playback before stopping Bridge.
+	// allow one second for buffered playback before stopping Bridge.
 	const script = `trap 'rmdir "$2"' EXIT
 trap 'exit 1' HUP INT TERM
 read -r ready <&3 || :
 exec 3<&-
-sleep 5
+sleep 1
 export QUASAR_DATA_DIR="$1"
 case "$3" in
 restart) sh "$1/app/control.sh" restart ;;

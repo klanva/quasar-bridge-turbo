@@ -196,3 +196,38 @@ func TestWebReaderRedirectToHostnameStillUsesDNSGuard(t *testing.T) {
 		t.Fatalf("redirect bypassed private DNS guard: calls=%d err=%v", calls, err)
 	}
 }
+
+type trackingReadCloser struct {
+	r      io.Reader
+	readN  int
+	closed bool
+}
+
+func (c *trackingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.readN += n
+	return n, err
+}
+
+func (c *trackingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestWebReaderPoolTuningAndDrainsNon2xxBody(t *testing.T) {
+	reader := NewWebReader(DefaultConfig())
+	tr := reader.http.Transport.(*http.Transport)
+	if tr.MaxIdleConnsPerHost != 6 {
+		t.Fatalf("MaxIdleConnsPerHost=%d, want 6", tr.MaxIdleConnsPerHost)
+	}
+	body := &trackingReadCloser{r: strings.NewReader("error response payload")}
+	reader.http.Transport = roundTripper(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: body}, nil
+	})
+	if _, err := reader.Read(t.Context(), "https://example.org/missing"); err == nil {
+		t.Fatal("expected HTTP 404 error")
+	}
+	if !body.closed || body.readN != len("error response payload") {
+		t.Fatalf("non-2xx body not drained and closed: readN=%d closed=%v", body.readN, body.closed)
+	}
+}

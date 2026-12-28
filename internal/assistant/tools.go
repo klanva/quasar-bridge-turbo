@@ -34,6 +34,21 @@ type Tools struct {
 	Now           func() time.Time
 }
 
+func isBuiltinReadOnlyTool(name string) bool {
+	switch name {
+	case "current_time", "search_tts_catalog", "read_webpage", "check_quasar_bridge_update",
+		"get_quasar_bridge_config", "get_quasar_bridge_routing", "test_quasar_bridge_routing",
+		"get_airplay_status":
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *Tools) IsReadOnlyTool(name string) bool {
+	return isBuiltinReadOnlyTool(name)
+}
+
 func definition(name, description string, properties map[string]any, required []string) llm.Tool {
 	return llm.Tool{Type: "function", Function: llm.Function{Name: name, Description: description, Parameters: map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}}}
 }

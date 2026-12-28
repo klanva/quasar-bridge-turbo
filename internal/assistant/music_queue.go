@@ -23,6 +23,13 @@ const musicTrackLimit int64 = 64 << 20
 const musicQueueLimit int64 = 512 << 20
 const musicBufferSize = 32 << 10
 
+var musicCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, musicBufferSize)
+		return &b
+	},
+}
+
 type musicQueueEntry struct {
 	tracks   []WebLink
 	expires  time.Time
@@ -221,6 +228,7 @@ func (q *MusicQueue) streamTrack(ctx context.Context, w http.ResponseWriter, out
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
 		return 0, errors.New("music track returned an unsuccessful HTTP status")
 	}
 	limit := min(musicTrackLimit, remaining)
@@ -251,7 +259,10 @@ func (q *MusicQueue) streamTrack(ctx context.Context, w http.ResponseWriter, out
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-	if _, err := io.CopyBuffer(framed, io.LimitReader(input, limit-consumed), make([]byte, musicBufferSize)); err != nil {
+	bufPtr := musicCopyBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(framed, io.LimitReader(input, limit-consumed), *bufPtr)
+	musicCopyBufPool.Put(bufPtr)
+	if copyErr != nil {
 		return used(), errors.New("music audio transfer failed")
 	}
 	var probe [1]byte

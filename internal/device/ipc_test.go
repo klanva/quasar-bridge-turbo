@@ -250,3 +250,56 @@ func TestVocalizeClampsDeadlineAndHonorsCancel(t *testing.T) {
 		t.Fatalf("Vocalize overran ctx deadline: took %v", elapsed)
 	}
 }
+
+func TestReadVolumeHandlesBurstBeyond16FramesAndTightDeadline(t *testing.T) {
+	t.Run("burst_25_frames", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			bus := protocol.NewBus(conn, protocol.Envelope, protocol.Envelope)
+			for range 25 {
+				_ = bus.WriteFrame(protocol.Frame{ID: 77, WT: 2, Payload: []byte{8, 1}})
+			}
+			vol := append(protoFixed32(6, math.Float32bits(73.0)), protoVarint(3, 0)...)
+			sp := protoBytes(1, protoBytes(11, vol))
+			_ = bus.WriteFrame(protocol.Frame{ID: 198, WT: 2, Payload: sp})
+		}()
+		pct, muted, err := ReadVolume(t.Context(), ln.Addr().String())
+		if err != nil || muted || pct != 73 {
+			t.Fatalf("ReadVolume = (%d, %v, %v), want (73, false, nil)", pct, muted, err)
+		}
+	})
+
+	t.Run("tight_500ms_deadline", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			<-done
+		}()
+		start := time.Now()
+		if _, _, err := ReadVolume(t.Context(), ln.Addr().String()); err == nil {
+			t.Fatal("expected deadline error")
+		}
+		if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+			t.Fatalf("ReadVolume took %v, expected <= ~500ms deadline", elapsed)
+		}
+	})
+}

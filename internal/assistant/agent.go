@@ -67,6 +67,13 @@ func (a *Agent) complete(ctx context.Context, messages []llm.Message, structured
 		defer close()
 		a.Tools = tools
 	}
+	allDefs := a.Tools.Definitions()
+	defNames := make(map[string]struct{}, len(allDefs))
+	for _, def := range allDefs {
+		defNames[def.Function.Name] = struct{}{}
+	}
+	var filteredDefs []llm.Tool
+	filteredReady := false
 	// Qwen chat templates require exactly one initial system message.
 	system := a.SystemPrompt
 	if strings.TrimSpace(system) == "" {
@@ -112,7 +119,7 @@ func (a *Agent) complete(ctx context.Context, messages []llm.Message, structured
 		for _, function := range planned {
 			call := llm.ToolCall{ID: "context-" + uuid.NewV4().String(), Type: "function", Function: function}
 			seen[call.ID] = true
-			result, err := a.execute(ctx, call, historyRead, "context")
+			result, err := a.execute(ctx, call, historyRead, "context", defNames)
 			if err != nil {
 				return "", err
 			}
@@ -126,15 +133,18 @@ func (a *Agent) complete(ctx context.Context, messages []llm.Message, structured
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		tools := a.Tools.Definitions()
+		tools := allDefs
 		if *historyRead {
-			filtered := make([]llm.Tool, 0, len(tools))
-			for _, def := range tools {
-				if a.allowedAfterHistory(def.Function.Name) {
-					filtered = append(filtered, def)
+			if !filteredReady {
+				filteredDefs = make([]llm.Tool, 0, len(allDefs))
+				for _, def := range allDefs {
+					if a.allowedAfterHistory(def.Function.Name) {
+						filteredDefs = append(filteredDefs, def)
+					}
 				}
+				filteredReady = true
 			}
-			tools = filtered
+			tools = filteredDefs
 		}
 		if round == a.MaxRounds || count >= a.MaxCalls {
 			tools = nil
@@ -165,22 +175,70 @@ func (a *Agent) complete(ctx context.Context, messages []llm.Message, structured
 			seen[call.ID] = true
 		}
 		messages = append(messages, msg)
-		for _, call := range msg.ToolCalls {
+		for i := 0; i < len(msg.ToolCalls); {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			result, err := a.execute(ctx, call, historyRead, "model")
-			if err != nil {
-				return "", err
+			if !a.isParallelReadOnly(msg.ToolCalls[i].Function.Name) {
+				result, err := a.execute(ctx, msg.ToolCalls[i], historyRead, "model", defNames)
+				if err != nil {
+					return "", err
+				}
+				messages = append(messages, result)
+				count++
+				i++
+				continue
 			}
-			messages = append(messages, result)
-			count++
+			j := i + 1
+			for j < len(msg.ToolCalls) && a.isParallelReadOnly(msg.ToolCalls[j].Function.Name) {
+				j++
+			}
+			if j-i == 1 {
+				result, err := a.execute(ctx, msg.ToolCalls[i], historyRead, "model", defNames)
+				if err != nil {
+					return "", err
+				}
+				messages = append(messages, result)
+				count++
+				i = j
+				continue
+			}
+			batch := msg.ToolCalls[i:j]
+			results := make([]llm.Message, len(batch))
+			errs := make([]error, len(batch))
+			historySnapshot := *historyRead
+			var wg sync.WaitGroup
+			for k, call := range batch {
+				wg.Go(func() {
+					h := historySnapshot
+					results[k], errs[k] = a.execute(ctx, call, &h, "model", defNames)
+				})
+			}
+			wg.Wait()
+			for k, err := range errs {
+				if err != nil {
+					return "", err
+				}
+				messages = append(messages, results[k])
+				count++
+			}
+			i = j
 		}
 	}
 	return "", errors.New("assistant tool round budget exceeded")
 }
 
-func (a *Agent) execute(ctx context.Context, call llm.ToolCall, historyRead *bool, phase string) (llm.Message, error) {
+func (a *Agent) isParallelReadOnly(name string) bool {
+	if name == "search_history" {
+		return false
+	}
+	if policy, ok := a.Tools.(interface{ IsReadOnlyTool(string) bool }); ok {
+		return policy.IsReadOnlyTool(name)
+	}
+	return isBuiltinReadOnlyTool(name)
+}
+
+func (a *Agent) execute(ctx context.Context, call llm.ToolCall, historyRead *bool, phase string, defNames map[string]struct{}) (llm.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return llm.Message{}, err
 	}
@@ -203,10 +261,8 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall, historyRead *boo
 		return llm.Message{}, errors.New("cannot encode tool result")
 	}
 	name := "unknown"
-	for _, def := range a.Tools.Definitions() {
-		if def.Function.Name == call.Function.Name {
-			name = call.Function.Name
-		}
+	if _, ok := defNames[call.Function.Name]; ok {
+		name = call.Function.Name
 	}
 	slog.Info("assistant_tool", "tool", name, "phase", phase, "ok", err == nil, "elapsed_ms", time.Since(start).Milliseconds())
 	return llm.Message{Role: "tool", ToolCallID: call.ID, Content: string(raw)}, nil

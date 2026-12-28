@@ -9,6 +9,20 @@ pidfile=$state/bridge.pid
 lock=/tmp/quasar-bridge-service.lock
 health=http://127.0.0.1:8443/healthz
 fail() { echo "$*" >&2; exit 1; }
+if command -v usleep >/dev/null 2>&1; then
+ nap() { usleep 50000; }
+ poll_max=300
+else
+ nap() { sleep 1; }
+ poll_max=15
+fi
+port_in_use() {
+ if [ -r /proc/net/tcp ]; then
+  grep -q ':20FB ' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+  return $?
+ fi
+ return 0
+}
 healthy() { wget -q -T 2 -t 1 -O /dev/null "$health" 2>/dev/null; }
 running() {
  test -s "$pidfile" || return 1
@@ -20,18 +34,18 @@ running() {
 }
 start() {
  if running; then healthy; return; fi
- if healthy; then fail 'Port 8443 already serves another bridge; stop its old launcher first.'; fi
- sh "$package/start.sh" -check-config
+ if port_in_use && healthy; then fail 'Port 8443 already serves another bridge; stop its old launcher first.'; fi
  if [ -f "$state/service.log" ] && [ "$(wc -c < "$state/service.log")" -gt 1048576 ]; then
   mv -f "$state/service.log" "$state/service.log.1"
  fi
  nohup "$package/start.sh" >> "$state/service.log" 2>&1 < /dev/null &
- echo "$!" > "$pidfile"
+ spid=$!
+ echo "$spid" > "$pidfile"
  i=0
- while [ "$i" -lt 15 ]; do
-  sleep 1
-  if running && healthy; then echo 'Bridge started and healthy'; return; fi
-  kill -0 "$(cat "$pidfile")" 2>/dev/null || break
+ while [ "$i" -lt "$poll_max" ]; do
+  if running && port_in_use && healthy; then echo 'Bridge started and healthy'; return; fi
+  kill -0 "$spid" 2>/dev/null || break
+  nap
   i=$((i+1))
  done
  stop
@@ -42,8 +56,8 @@ stop() {
   kill "$pid"
   i=0
   while running; do
-   i=$((i+1)); test "$i" -lt 15 || fail 'Bridge did not stop; keeping PID file.'
-   sleep 1
+   i=$((i+1)); test "$i" -lt "$poll_max" || fail 'Bridge did not stop; keeping PID file.'
+   nap
   done
  fi
  rm -f "$pidfile"

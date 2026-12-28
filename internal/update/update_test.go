@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/skrashevich/quasar-bridge/internal/reply"
 )
 
 type githubTransport struct{ base string }
@@ -414,4 +416,63 @@ func TestOperationLogReplacesLinkWithoutChangingTarget(t *testing.T) {
 			t.Fatalf("%s = %q, %v", name, data, err)
 		}
 	}
+}
+
+func TestNewUsesNetproxyClientAndEnforcesHTTPSRedirects(t *testing.T) {
+	u := New(filepath.Join(t.TempDir(), "config.json"))
+	if u.client == nil || u.client.Transport == nil {
+		t.Fatal("New() must initialize a tuned netproxy HTTP client")
+	}
+	if u.client.Timeout != 40*time.Second {
+		t.Fatalf("Timeout=%v, want 40s", u.client.Timeout)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://example.invalid/release.tar.gz", nil)
+	if err := u.client.CheckRedirect(req, nil); err == nil {
+		t.Fatal("non-HTTPS redirect accepted")
+	}
+}
+
+func TestInstallWaitsForDeliveryContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("detached shell installer requires POSIX sh and ExtraFiles; verified on Linux/ARM64")
+	}
+	state := t.TempDir()
+	stage, err := os.MkdirTemp("", "quasar-install-delivery-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(stage)
+	lock := filepath.Join(state, "lock")
+	if err := os.Mkdir(lock, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(stage, "package"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "package", "install.sh"), []byte("#!/bin/sh\nprintf installed > \"$QUASAR_DATA_DIR/result\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	delivery := reply.WithPolicy(t.Context())
+	ctx, cancel := context.WithCancel(delivery)
+	defer cancel()
+	if err := launchInstall(ctx, stage, state, lock); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(state, "result")); !os.IsNotExist(err) {
+		t.Fatal("installer ran before reply delivery")
+	}
+	reply.Delivered(delivery)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		body, _ := os.ReadFile(filepath.Join(state, "result"))
+		if string(body) == "installed" {
+			if _, err := os.Stat(lock); os.IsNotExist(err) {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("installer did not run or release lock after delivery")
 }

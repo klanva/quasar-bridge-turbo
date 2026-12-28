@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -295,5 +296,57 @@ func TestMCPAgentRoutesToolResultToModel(t *testing.T) {
 	answer, err := a.Complete(t.Context(), []llm.Message{{Role: "user", Content: "спроси нейросеть"}}, false)
 	if err != nil || answer != "Готовый голосовой ответ" || calls.Load() != 1 {
 		t.Fatal(answer, err, calls.Load())
+	}
+}
+
+func TestMCPAllowsConcurrentReadOnlyToolCalls(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	s := mcp.NewServer(&mcp.Implementation{Name: "concurrent", Version: "1"}, nil)
+	s.AddTool(&mcp.Tool{
+		Name:        "read_metric",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"k": map[string]any{"type": "string"}}},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(req.Params.Arguments)}}}, nil
+	})
+	server := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true}))
+	defer server.Close()
+	cfg := DefaultConfig()
+	cfg.Web, cfg.Time, cfg.History = false, false, false
+	cfg.MCPServers = []MCPServerConfig{{Name: "srv", URL: server.URL, AllowedTools: []string{"read_metric"}}}
+	tools, closeTools := (&Tools{Config: cfg}).ForRequest(ctx)
+	defer closeTools()
+	alias := mcpAlias("srv", "read_metric")
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Go(func() {
+			_, errs[i] = tools.Call(ctx, alias, fmt.Sprintf(`{"k":"%d"}`, i))
+		})
+	}
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			close(release)
+			wg.Wait()
+			t.Fatal("read-only MCP calls were serialized by mutex")
+		}
+	}
+	close(release)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("call %d failed: %v", i, err)
+		}
 	}
 }
