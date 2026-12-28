@@ -117,6 +117,14 @@ func TestProxyForwardsPrivateSpeechWithoutPublishingIt(t *testing.T) {
 			}
 		}
 	}
+	// Close the WebSocket and proxy before draining the async journal so all
+	// queued server/client events are flushed to disk with zero races.
+	_ = c.CloseNow()
+	proxy.Close()
+	up.Close()
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
 	want := []string{string(public)}
 	for _, reply := range publicReplies {
 		want = append(want, string(reply))
