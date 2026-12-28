@@ -3,9 +3,6 @@ package bridge
 import (
 	"context"
 	"crypto/tls"
-	"github.com/skrashevich/quasar-bridge/internal/journal"
-	"github.com/skrashevich/quasar-bridge/internal/netproxy"
-	"github.com/skrashevich/quasar-bridge/internal/wire"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +11,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/skrashevich/quasar-bridge/internal/journal"
+	"github.com/skrashevich/quasar-bridge/internal/netproxy"
+	"github.com/skrashevich/quasar-bridge/internal/wire"
 )
 
 type Proxy struct {
@@ -119,6 +119,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var session Session
 	var nativeSession *Native
+	var private privatePrompts
 	var trace *conversation
 	downSend := Sender(down.Write)
 	if p.Journal != nil {
@@ -131,7 +132,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err := down.Write(ctx, k, data); err != nil {
 				return err
 			}
-			if !isRawOggAudioFrame(k, data) {
+			if !isRawOggAudioFrame(k, data) && !private.hidden(data, wire.ServerToClient) {
 				trace.server(data, true)
 			}
 			return nil
@@ -198,6 +199,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Decode non-audio protobuf frames ONCE and share across journal, observer,
 			// subscription monitor, and native session (cuts ARM64 decode CPU ~3.5x).
 			decoded := wire.Decode(data, dir)
+			// Register/check private confirmation speech BEFORE forwarding so upstream
+			// replies cannot race registration; costs 1 atomic load when inactive.
+			hidden := private.hiddenFrame(data, dir, decoded)
+			if !hidden {
+				if trace != nil {
+					if direction == "client" {
+						trace.clientFrame(decoded)
+					} else {
+						trace.serverFrame(decoded, false)
+					}
+				}
+				if p.Observer != nil && p.FrameObserver == nil {
+					p.Observer(direction, kind, data)
+				}
+			}
 			if session != nil {
 				if fastSession != nil {
 					if direction == "client" {
@@ -217,19 +233,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				err = send(ctx, kind, data)
 			}
-			// Run diagnostic journal & frame observer AFTER forwarding so packet cloning
-			// and stderr slog writes never add latency before the frame leaves the socket.
-			if trace != nil {
-				if direction == "client" {
-					trace.clientFrame(decoded)
-				} else {
-					trace.serverFrame(decoded, false)
-				}
-			}
-			if p.FrameObserver != nil {
+			// Run heavy FrameObserver (packet cloning + stderr slog) AFTER forwarding
+			// so logging never adds latency before the frame leaves the socket.
+			if !hidden && p.FrameObserver != nil {
 				p.FrameObserver(direction, kind, data, decoded)
-			} else if p.Observer != nil {
-				p.Observer(direction, kind, data)
 			}
 			if err != nil {
 				return
