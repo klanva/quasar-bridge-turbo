@@ -4,7 +4,7 @@ SLIM_TAGS := noairplay,nomcp
 DIST := dist
 PKG ?= ./internal/bridge
 
-.PHONY: all build build-arm64 build-armv7 build-slim-arm64 build-slim-armv7 build-amd64 build-darwin build-windows build-all fast-ntp test test-device check clean
+.PHONY: all build build-arm64 build-armv7 build-slim-arm64 build-slim-armv7 build-amd64 build-darwin build-windows fast-ntp qb-fastpath build-all test test-device check clean
 
 all: build
 
@@ -36,7 +36,11 @@ fast-ntp:
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(DIST)/fast-ntp-linux-arm64 ./cmd/fast-ntp
 	GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(DIST)/fast-ntp-linux-armv7 ./cmd/fast-ntp
 
-build-all: build-arm64 build-armv7 build-slim-arm64 build-slim-armv7 build-amd64 build-darwin build-windows fast-ntp
+qb-fastpath:
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(DIST)/qb-fastpath-linux-arm64 ./cmd/qb-fastpath
+	GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(DIST)/qb-fastpath-linux-armv7 ./cmd/qb-fastpath
+
+build-all: build-arm64 build-armv7 build-slim-arm64 build-slim-armv7 build-amd64 build-darwin build-windows fast-ntp qb-fastpath
 
 test:
 	go test -race ./... -count=1 -timeout=60s
