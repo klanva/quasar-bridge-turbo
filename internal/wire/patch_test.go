@@ -33,6 +33,28 @@ func TestGatePatchesOnlyApprovalAndPreservesDuplicateRequestFields(t *testing.T)
 	}
 }
 
+func TestEnableApprovalPreservesExistingOptionsAndMultipleMatches(t *testing.T) {
+	h, _ := proto.Marshal(&header.TEventHeader{MessageId: "patch-nested"})
+	opts := protowire.AppendVarint(protowire.AppendTag(nil, 2, protowire.VarintType), 7)
+	reqInner := fieldBytes(nil, 17, opts)
+	reqInner = fieldBytes(reqInner, 19, []byte("tail"))
+	voice := fieldBytes(fieldBytes(nil, 13, []byte("meta")), 3, reqInner)
+	event := fieldBytes(fieldBytes(nil, 1, h), 3, voice)
+	raw := append([]byte("AAPI"), fieldBytes(nil, 1, event)...)
+	f := Decode(raw, ClientToServer)
+	got, err := EnableApproval(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(got, []byte("tail")) || !bytes.Contains(got, []byte("meta")) {
+		t.Fatal("unrelated fields were lost or corrupted")
+	}
+	parsed := Decode(got, ClientToServer)
+	if !parsed.Client.GetEvent().GetVoiceInput().GetRequest().GetUniproxyOptions().GetWaitClientApproval() {
+		t.Fatal("approval flag not enabled on nested VoiceInput")
+	}
+}
+
 func BenchmarkEnableApproval16KB(b *testing.B) {
 	h, _ := proto.Marshal(&header.TEventHeader{MessageId: "bench-patch"})
 	req := fieldBytes(nil, 13, make([]byte, 8192))

@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+
+	device "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/common/device_state"
+	request "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_request"
 
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
@@ -97,5 +101,82 @@ func TestUnmanagedPlaybackKeepsYandexControls(t *testing.T) {
 	}
 	if p.action != "" {
 		t.Fatal("controlled foreign player")
+	}
+}
+
+func TestNativeMusicPlayingPausedTrackWindow(t *testing.T) {
+	now := time.Unix(1700000100, 0)
+	cur := &device.TDeviceState_TAudioPlayer_TCurrentlyPlaying{StreamId: new("track-1")}
+	cases := []struct {
+		name  string
+		state *device.TDeviceState
+		want  bool
+	}{
+		{
+			name: "paused_track_playing_90s_ducked_by_wakeword",
+			state: &device.TDeviceState{AudioPlayer: &device.TDeviceState_TAudioPlayer{
+				PlayerState:       device.TDeviceState_TAudioPlayer_Paused.Enum(),
+				CurrentlyPlaying:  cur,
+				LastPlayTimestamp: new(float64(now.Add(-90 * time.Second).UnixMilli())),
+				LastStopTimestamp: new(float64(now.Add(-180 * time.Second).UnixMilli())),
+			}},
+			want: true,
+		},
+		{
+			name: "paused_long_track_within_2h",
+			state: &device.TDeviceState{AudioPlayer: &device.TDeviceState_TAudioPlayer{
+				PlayerState:       device.TDeviceState_TAudioPlayer_Paused.Enum(),
+				CurrentlyPlaying:  cur,
+				LastPlayTimestamp: new(float64(now.Add(-45 * time.Minute).UnixMilli())),
+			}},
+			want: true,
+		},
+		{
+			name: "paused_firmware_updated_last_stop_on_duck",
+			state: &device.TDeviceState{AudioPlayer: &device.TDeviceState_TAudioPlayer{
+				PlayerState:       device.TDeviceState_TAudioPlayer_Paused.Enum(),
+				CurrentlyPlaying:  cur,
+				LastPlayTimestamp: new(float64(now.Add(-90 * time.Second).UnixMilli())),
+				LastStopTimestamp: new(float64(now.Add(-2 * time.Second).UnixMilli())),
+			}},
+			want: true,
+		},
+		{
+			name: "paused_long_ago_stopped_by_user",
+			state: &device.TDeviceState{AudioPlayer: &device.TDeviceState_TAudioPlayer{
+				PlayerState:       device.TDeviceState_TAudioPlayer_Paused.Enum(),
+				CurrentlyPlaying:  cur,
+				LastPlayTimestamp: new(float64(now.Add(-10 * time.Minute).UnixMilli())),
+				LastStopTimestamp: new(float64(now.Add(-2 * time.Minute).UnixMilli())),
+			}},
+			want: false,
+		},
+		{
+			name: "paused_stale_over_2h",
+			state: &device.TDeviceState{AudioPlayer: &device.TDeviceState_TAudioPlayer{
+				PlayerState:       device.TDeviceState_TAudioPlayer_Paused.Enum(),
+				CurrentlyPlaying:  cur,
+				LastPlayTimestamp: new(float64(now.Add(-3 * time.Hour).UnixMilli())),
+			}},
+			want: false,
+		},
+		{
+			name: "paused_without_currently_playing_stale",
+			state: &device.TDeviceState{AudioPlayer: &device.TDeviceState_TAudioPlayer{
+				PlayerState:       device.TDeviceState_TAudioPlayer_Paused.Enum(),
+				LastPlayTimestamp: new(float64(now.Add(-30 * time.Second).UnixMilli())),
+			}},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &request.TAliceRequestProto{Request: &request.TAliceRequestProto_TRequest{
+				DeviceStateType: &request.TAliceRequestProto_TRequest_DeviceState{DeviceState: tc.state},
+			}}
+			if got := nativeMusicPlayingAt(req, now); got != tc.want {
+				t.Fatalf("nativeMusicPlayingAt = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

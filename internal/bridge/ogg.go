@@ -17,6 +17,7 @@ type oggSpeech struct {
 	serial, sequence uint32
 	granule          uint64
 	head             []byte
+	tags             []byte
 	source           *oggSource
 	trim             uint64
 }
@@ -150,6 +151,9 @@ func (o *oggSpeech) feedTo(out []byte, streamID uint32, withPrefix bool, b []byt
 			case 1:
 				if !bytes.HasPrefix(packet, []byte("OpusTags")) {
 					return nil, errors.New("missing OpusTags")
+				}
+				if len(o.tags) == 0 {
+					o.tags = bytes.Clone(packet)
 				}
 				if o.sequence == 1 {
 					initOut()

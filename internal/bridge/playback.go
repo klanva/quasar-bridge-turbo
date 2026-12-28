@@ -59,9 +59,20 @@ func nativeMusicPlayingFrom(state *device.TDeviceState, now time.Time) bool {
 		case device.TDeviceState_TAudioPlayer_Paused:
 			lastPlay := p.GetLastPlayTimestamp()
 			lastStop := p.GetLastStopTimestamp()
+			hasCurrent := p.GetCurrentlyPlaying() != nil
 			if lastPlay > 0 && lastPlay > lastStop {
 				playTime := deviceTimestampToTime(lastPlay)
-				if delta := now.Sub(playTime); delta >= -2*time.Second && delta <= 5*time.Second {
+				maxWindow := 5 * time.Second
+				if hasCurrent {
+					maxWindow = 2 * time.Hour
+				}
+				if delta := now.Sub(playTime); delta >= -2*time.Second && delta <= maxWindow {
+					return true
+				}
+			}
+			if hasCurrent && lastStop > 0 {
+				stopTime := deviceTimestampToTime(lastStop)
+				if delta := now.Sub(stopTime); delta >= -2*time.Second && delta <= 5*time.Second {
 					return true
 				}
 			}

@@ -12,6 +12,7 @@ import (
 	subscription "github.com/skrashevich/quasar-go-genproto/proto/alice/megamind/protos/common/subscription_state"
 	device "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/common/device_state"
 	environment "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/common/environment_state"
+	request "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_request"
 	endpoint "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/endpoint"
 	alicepro "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/endpoint/capabilities/alice_pro"
 	brick "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/endpoint/capabilities/brick"
@@ -115,12 +116,13 @@ func (s *subscriptionSession) Client(ctx context.Context, kind websocket.Message
 
 func (s *subscriptionSession) ClientFrame(ctx context.Context, kind websocket.MessageType, data []byte, f wire.Frame) error {
 	var decodedDS *device.TDeviceState
+	var req *request.TAliceRequestProto
 	if e := f.Client.GetEvent(); e != nil {
 		if update := e.GetCapabilityUpdateState(); update != nil {
 			s.capability(update.GetEndpointId(), update.GetCapability(), update.GetAnyCapability())
 			s.aliceProCapability(update.GetEndpointId(), update.GetCapability(), update.GetAnyCapability())
 		}
-		req := e.GetVoiceInput()
+		req = e.GetVoiceInput()
 		if req == nil {
 			req = e.GetTextInput()
 		}
@@ -134,78 +136,90 @@ func (s *subscriptionSession) ClientFrame(ctx context.Context, kind websocket.Me
 				}
 			}
 			decodedDS = ds
-			deviceID := ds.GetDeviceId()
-			applicationID := req.GetApplication().GetDeviceId()
-			// Conflicting identities cannot establish ownership of account state.
-			identityMatches := deviceID == "" || applicationID == "" || deviceID == applicationID
-			if identityMatches {
-				deviceID = cmp.Or(deviceID, applicationID)
-				if deviceID != "" {
-					s.bindDevice(deviceID)
-				}
-			} else {
-				s.bindDevice("")
-			}
-			env := r.GetEnvironmentState()
-			if raw := r.GetEnvironmentStateRaw(); len(raw) > 0 {
-				env = new(environment.TEnvironmentState)
-				if proto.Unmarshal(raw, env) != nil {
-					env = nil
-				}
-			}
-			if identityMatches {
-				if deviceID != "" {
-					s.observeSpeaker(deviceID, req.GetApplication(), env.GetEndpoints())
-				}
-				sub := ds.GetDeviceSubscriptionState()
-				if sub == nil && deviceID != "" {
-					for _, info := range env.GetDevices() {
-						state := info.GetSpeakerDeviceState()
-						appID, stateID := info.GetApplication().GetDeviceId(), state.GetDeviceId()
-						if (appID != "" && appID != deviceID) || (stateID != "" && stateID != deviceID) {
-							continue
-						}
-						if appID == deviceID || stateID == deviceID {
-							sub = state.GetDeviceSubscriptionState()
-							if sub != nil {
-								break
-							}
-						}
-					}
-				}
-				if sub != nil {
-					s.deviceState(sub)
-				}
-			}
-			for _, ep := range env.GetEndpoints() {
-				for _, cap := range ep.GetCapabilities() {
-					s.capability(ep.GetId(), cap, nil)
-					if identityMatches && deviceID != "" {
-						s.aliceProCapability(ep.GetId(), cap, nil)
-					}
-				}
-				for _, cap := range ep.GetAnyCapabilities() {
-					s.capability(ep.GetId(), nil, cap)
-					if identityMatches && deviceID != "" {
-						s.aliceProCapability(ep.GetId(), nil, cap)
-					}
-				}
-			}
 		}
 	}
+	// Forward VoiceInput/TextInput immediately so heavy EnvironmentStateRaw
+	// parsing never delays sending the client frame upstream.
+	var err error
 	if s.delegate != nil {
 		if fastDS, ok := s.delegate.(deviceStateFrameSession); ok && decodedDS != nil {
-			return fastDS.ClientFrameWithState(ctx, kind, data, f, decodedDS)
+			err = fastDS.ClientFrameWithState(ctx, kind, data, f, decodedDS)
+		} else if fast, ok := s.delegate.(frameSession); ok {
+			err = fast.ClientFrame(ctx, kind, data, f)
+		} else {
+			err = s.delegate.Client(ctx, kind, data)
 		}
-		if fast, ok := s.delegate.(frameSession); ok {
-			return fast.ClientFrame(ctx, kind, data, f)
-		}
-		return s.delegate.Client(ctx, kind, data)
+	} else if s.up != nil {
+		err = s.up(ctx, kind, data)
 	}
-	if s.up != nil {
-		return s.up(ctx, kind, data)
+	if err != nil {
+		return err
+	}
+	if req != nil {
+		s.observeRequestState(req, decodedDS)
 	}
 	return nil
+}
+
+func (s *subscriptionSession) observeRequestState(req *request.TAliceRequestProto, ds *device.TDeviceState) {
+	r := req.GetRequest()
+	deviceID := ds.GetDeviceId()
+	applicationID := req.GetApplication().GetDeviceId()
+	// Conflicting identities cannot establish ownership of account state.
+	identityMatches := deviceID == "" || applicationID == "" || deviceID == applicationID
+	if identityMatches {
+		deviceID = cmp.Or(deviceID, applicationID)
+		if deviceID != "" {
+			s.bindDevice(deviceID)
+		}
+	} else {
+		s.bindDevice("")
+	}
+	env := r.GetEnvironmentState()
+	if raw := r.GetEnvironmentStateRaw(); len(raw) > 0 {
+		env = new(environment.TEnvironmentState)
+		if proto.Unmarshal(raw, env) != nil {
+			env = nil
+		}
+	}
+	if identityMatches {
+		if deviceID != "" {
+			s.observeSpeaker(deviceID, req.GetApplication(), env.GetEndpoints())
+		}
+		sub := ds.GetDeviceSubscriptionState()
+		if sub == nil && deviceID != "" {
+			for _, info := range env.GetDevices() {
+				state := info.GetSpeakerDeviceState()
+				appID, stateID := info.GetApplication().GetDeviceId(), state.GetDeviceId()
+				if (appID != "" && appID != deviceID) || (stateID != "" && stateID != deviceID) {
+					continue
+				}
+				if appID == deviceID || stateID == deviceID {
+					sub = state.GetDeviceSubscriptionState()
+					if sub != nil {
+						break
+					}
+				}
+			}
+		}
+		if sub != nil {
+			s.deviceState(sub)
+		}
+	}
+	for _, ep := range env.GetEndpoints() {
+		for _, cap := range ep.GetCapabilities() {
+			s.capability(ep.GetId(), cap, nil)
+			if identityMatches && deviceID != "" {
+				s.aliceProCapability(ep.GetId(), cap, nil)
+			}
+		}
+		for _, cap := range ep.GetAnyCapabilities() {
+			s.capability(ep.GetId(), nil, cap)
+			if identityMatches && deviceID != "" {
+				s.aliceProCapability(ep.GetId(), nil, cap)
+			}
+		}
+	}
 }
 
 func (s *subscriptionSession) observeSpeaker(id string, app *application.TClientInfoProto, endpoints []*endpoint.TEndpoint) {

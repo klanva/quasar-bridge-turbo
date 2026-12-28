@@ -1,9 +1,7 @@
 package bridge
 
 import (
-	"context"
 	"log/slog"
-	"time"
 
 	"github.com/coder/websocket"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
@@ -37,39 +35,49 @@ func (n *Native) revokeMediaListen(p *nativeRequest) error {
 		n.mu.Unlock()
 		return nil
 	}
-	base := &deferred.TDeferedAliceResponseProto_TBaseResponse{Directives: []*directive.TDirective{invalidateAutoListen()}}
-	if err := n.writeDeferredPart(p, base, "", false); err != nil {
-		n.mu.Unlock()
-		return err
-	}
 	n.disarmListenLocked()
 	n.mu.Unlock()
+	base := &deferred.TDeferedAliceResponseProto_TBaseResponse{Directives: []*directive.TDirective{invalidateAutoListen()}}
+	if err := n.writeDeferredPart(p, base, "", false); err != nil {
+		return err
+	}
 	n.captureDelivered(p, "", false, true, true)
 	return nil
 }
 
-// On abort IsLast may already have been sent while synthesis is still pending.
-// Send an independent directive correlated to this input, not another partial.
-// Hold mu through the send so a new turn cannot start between the owner check
-// and revocation. The deadline bounds the write, not the device's microphone.
-func (n *Native) abortListenLocked(p *nativeRequest) {
+// prepareAbortListenLocked disarms follow-up listening under n.mu and marshals
+// the independent revocation Push frame so callers can send it via sendAbortListen
+// immediately after releasing n.mu (never holding n.mu across n.down).
+func (n *Native) prepareAbortListenLocked(p *nativeRequest) []byte {
 	if n.listenTurn != p || n.stopListenAbort == nil {
-		return
+		return nil
 	}
 	n.disarmListenLocked()
-	if n.ctx.Err() != nil {
-		return
+	if n.ctx != nil && n.ctx.Err() != nil {
+		return nil
 	}
 	id := newID()
 	ev := &server.TServerMessage_TEvent{Header: &header.TEventHeader{MessageId: id, RefMessageId: p.id},
 		Event: &server.TServerMessage_TEvent_Push{Push: &push.TPush{PushIds: []string{id}, Directives: []*directive.TDirective{invalidateAutoListen()}}}}
 	b, err := (wire.Frame{Server: &server.TServerMessage{Message: &server.TServerMessage_Event{Event: ev}}, Prefix: []byte("AAPI")}).Marshal()
-	if err == nil {
-		ctx, cancel := context.WithTimeout(n.ctx, time.Second)
-		defer cancel()
-		err = n.down(ctx, websocket.MessageBinary, b)
-	}
 	if err != nil {
+		slog.Warn("native_listen_revoke_failed", "request", requestTag(p.id))
+		return nil
+	}
+	return b
+}
+
+// sendAbortListen transmits a previously prepared revocation Push frame using
+// the connection-scoped write context so coder/websocket never closes the shared
+// connection on a per-call timeout or turn cancellation.
+func (n *Native) sendAbortListen(p *nativeRequest, b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	if n.ctx != nil && n.ctx.Err() != nil {
+		return
+	}
+	if err := n.down(n.writeCtx(), websocket.MessageBinary, b); err != nil {
 		slog.Warn("native_listen_revoke_failed", "request", requestTag(p.id))
 	}
 }

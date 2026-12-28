@@ -324,10 +324,10 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		return result, err
 	case "fastpath":
 		if decision.hasFastPath {
-			return Resolution{Route: "llm", Answer: decision.fastPathAnswer}, nil
+			return Resolution{Route: "llm", Answer: decision.fastPathAnswer, fastPath: true}, nil
 		}
 		if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
-			return Resolution{Route: "llm", Answer: ans}, nil
+			return Resolution{Route: "llm", Answer: ans, fastPath: true}, nil
 		}
 		return e.fallbackWithState(ctx, text, snapshot, ticket, decision.ttsMarkupKnown, decision.ttsMarkupNeeded)
 	case "llm":
@@ -335,11 +335,11 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		if !decision.ttsMarkupKnown {
 			needMarkup = ShouldUsePerRequestTTSMarkup(text)
 		}
-		// If PreviewRoute already ran TryFastPath and returned "llm" (not "fastpath"),
+		// If PreviewRoute/Decide already ran TryFastPath and returned "llm" (not "fastpath"),
 		// skip running TryFastPath a second time.
 		if !needMarkup && !decision.ttsMarkupKnown {
 			if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
-				return Resolution{Route: "llm", Answer: ans}, nil
+				return Resolution{Route: "llm", Answer: ans, fastPath: true}, nil
 			}
 		}
 		return e.fallbackWithState(ctx, text, snapshot, ticket, true, needMarkup)
@@ -554,12 +554,31 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 		if d.Route == "llm" && e.Music != nil && e.Music.CanStartMusic(text) {
 			d.Route = "music"
 		}
+		if d.Route == "llm" {
+			needMarkup := ShouldUsePerRequestTTSMarkup(text)
+			d.ttsMarkupKnown = true
+			d.ttsMarkupNeeded = needMarkup
+			if !needMarkup {
+				if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+					return RouteDecision{Route: "fastpath", Source: "fastpath", fastPathAnswer: ans, hasFastPath: true, ttsMarkupKnown: true}
+				}
+			}
+		}
 		return d
 	}
 	if len(snapshot.Messages) > 0 && (awaitingHomeReply || dialogue.IsFollowup(text)) {
 		return RouteDecision{Route: snapshot.Route, Source: "dialogue"}
 	}
 	if !p.classifierEnabled {
+		if p.defaultRoute == "llm" {
+			needMarkup := ShouldUsePerRequestTTSMarkup(text)
+			if !needMarkup {
+				if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+					return RouteDecision{Route: "fastpath", Source: "fastpath", fastPathAnswer: ans, hasFastPath: true, ttsMarkupKnown: true}
+				}
+			}
+			return RouteDecision{Route: p.defaultRoute, Source: "default", ttsMarkupKnown: true, ttsMarkupNeeded: needMarkup}
+		}
 		return RouteDecision{Route: p.defaultRoute, Source: "default"}
 	}
 	failed := RouteDecision{Route: p.classifier.OnError, Source: "classifier_error"}
@@ -583,6 +602,15 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 		return failed
 	}
 	if directRoute(choice.Route) {
+		if choice.Route == "llm" {
+			needMarkup := ShouldUsePerRequestTTSMarkup(text)
+			if !needMarkup {
+				if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+					return RouteDecision{Route: "fastpath", Source: "fastpath", fastPathAnswer: ans, hasFastPath: true, ttsMarkupKnown: true}
+				}
+			}
+			return RouteDecision{Route: choice.Route, Source: "classifier", ttsMarkupKnown: true, ttsMarkupNeeded: needMarkup}
+		}
 		return RouteDecision{Route: choice.Route, Source: "classifier"}
 	}
 	var command struct {

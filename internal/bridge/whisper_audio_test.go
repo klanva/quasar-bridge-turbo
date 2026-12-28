@@ -485,4 +485,74 @@ func BenchmarkDetectWhisper(b *testing.B) {
 			_ = acousticWhisper(pcm)
 		}
 	})
+	b.Run("StreamingIncrementalEndOfUtt", func(b *testing.B) {
+		// Pre-feed all complete Ogg pages during speech; measure only EndOfUtt Finish().
+		ws := newWhisperStream()
+		for off := 0; off < len(voicedOgg); off += 333 {
+			end := min(off+333, len(voicedOgg))
+			ws.Enqueue(voicedOgg[off:end])
+			ws.Drain()
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := ws.Finish(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestWhisperStreamExactParityWithBatch(t *testing.T) {
+	voiced, err := os.ReadFile("testdata/whisper-voiced.ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aperiodic, err := os.ReadFile("testdata/whisper-aperiodic.ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chained := append(append([]byte(nil), voiced...), voiced...)
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"voiced", voiced},
+		{"aperiodic", aperiodic},
+		{"chained", chained},
+	} {
+		pcm, err := decodeWhisperOpus(tc.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := acousticWhisper(pcm)
+		for _, step := range []int{77, 333, 1024, len(tc.data)} {
+			ws := newWhisperStream()
+			for off := 0; off < len(tc.data); off += step {
+				end := min(off+step, len(tc.data))
+				ws.Enqueue(tc.data[off:end])
+				ws.Drain()
+			}
+			got, err := ws.Finish()
+			if err != nil {
+				t.Fatalf("%s step=%d Finish err=%v", tc.name, step, err)
+			}
+			if got != want {
+				t.Fatalf("%s step=%d mismatch:\ngot:  %+v\nwant: %+v", tc.name, step, got, want)
+			}
+		}
+	}
+
+	// SnapshotMetrics must evaluate completed CRC-verified pages even when trailing partial page is buffered.
+	wsPartial := newWhisperStream()
+	wsPartial.Enqueue(voiced)
+	wsPartial.Enqueue([]byte("OggS\x00\x00")) // incomplete trailing page
+	wsPartial.Drain()
+	if m, ok := wsPartial.SnapshotMetrics(); !ok || m.Active < 35 || m.Whisper {
+		t.Fatalf("SnapshotMetrics failed on partial trailing page: ok=%v m=%+v", ok, m)
+	}
+	if _, err := wsPartial.Finish(); err == nil {
+		t.Fatal("Finish must reject truncated trailing page just like decodeWhisperOpus")
+	}
 }

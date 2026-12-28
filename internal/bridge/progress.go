@@ -16,6 +16,7 @@ import (
 	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
 	deferred "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/streaming"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 // progress starts only after the executor is known. Stop joins the pump so no
@@ -44,9 +45,20 @@ func (n *Native) progress(p *nativeRequest) func() {
 		p.responseID = newID()
 		p.ttsID = newID()
 		p.progressTTS = p.ttsID
+		p.ttsInFlight = true
+		ready := make(chan struct{})
+		p.streamReady = ready
 		p.progressAudioDone = make(chan struct{})
 		n.tts[p.ttsID] = p
 		n.mu.Unlock()
+		readyClosed := false
+		closeReady := func() {
+			if !readyClosed {
+				readyClosed = true
+				close(ready)
+			}
+		}
+		defer closeReady()
 		if p.gated {
 			if n.sendCancel(p.ctx, p.id) != nil {
 				p.cancel()
@@ -58,7 +70,7 @@ func (n *Native) progress(p *nativeRequest) func() {
 				return
 			}
 		}
-		if n.beginDeferred(p) != nil {
+		if n.beginDeferred(p, closeReady) != nil {
 			p.cancel()
 			return
 		}
@@ -96,15 +108,161 @@ func (p *nativeRequest) applicationID() string {
 	}
 	return p.id
 }
-func (n *Native) beginDeferred(p *nativeRequest) error {
+func (n *Native) closeProgressAudioDoneLocked(p *nativeRequest) {
+	if p.progressAudioDone != nil && !p.progressAudioClosed {
+		p.progressAudioClosed = true
+		close(p.progressAudioDone)
+	}
+}
+
+func (n *Native) beginDeferred(p *nativeRequest, closeReady func()) error {
 	if err := n.sendDeferredStart(p); err != nil {
 		return err
 	}
 	if err := n.deferredPart(p, "", "", false); err != nil {
 		return err
 	}
-	// Obtain the provider's actual Opus headers; its speech payload is discarded.
+	if closeReady != nil {
+		closeReady()
+	}
+	if primer := n.getOpusPrimer(); primer != nil {
+		return n.primeDeferredLocal(p, primer)
+	}
+	// Cold first turn: obtain the provider's actual Opus headers; its speech payload is discarded.
 	return n.synthesize(p, "а")
+}
+
+// primeDeferredLocal opens the Station's Ogg Opus stream locally in <1ms (0 WAN RTT)
+// using the OpusHead/OpusTags template captured from a prior Yandex TTS response.
+func (n *Native) primeDeferredLocal(p *nativeRequest, primer *cachedOpusPrimer) error {
+	n.serverMu.Lock()
+	defer n.serverMu.Unlock()
+	n.mu.Lock()
+	if p.canceled || p.ctx.Err() != nil {
+		n.mu.Unlock()
+		return context.Canceled
+	}
+	streamID := nextSyntheticCueStreamID()
+	speak := proto.Clone(primer.speak).(*server.TServerMessage)
+	if ev := speak.GetEvent(); ev != nil && ev.Header != nil {
+		ev.Header.RefMessageId = p.id
+		ev.Header.StreamId = new(int64(streamID))
+		if ref := ev.Header.SubRequestRef; ref != nil {
+			ref.MessageId = p.id
+			ref.RequestId = p.requestID
+		}
+	}
+	speakBytes, err := (wire.Frame{Server: speak, Prefix: []byte("AAPI")}).Marshal()
+	if err != nil {
+		n.mu.Unlock()
+		return err
+	}
+	if p.progressTTS != "" {
+		delete(n.tts, p.progressTTS)
+		if p.ttsID == p.progressTTS {
+			p.ttsID = ""
+		}
+		p.progressTTS = ""
+	}
+	p.audioStream = streamID
+	p.audioStarted = true
+	p.audioIsProgress = true
+	p.ttsInFlight = false
+	n.mu.Unlock()
+
+	// p.audio is owned by n.serverMu; construct Ogg header + 20ms silence outside n.mu.
+	p.audio.next()
+	p.audio.source.discardAudio = false
+	outAudio, err := p.audio.feed(primer.rawPages)
+	if err != nil {
+		return err
+	}
+	if err := p.audio.endSource(); err != nil {
+		return err
+	}
+	outAudio = append(outAudio, p.audio.flushPending(0, 0)...)
+
+	if err := n.downForTurn(p.ctx, websocket.MessageBinary, speakBytes); err != nil {
+		return err
+	}
+	if len(outAudio) > 0 {
+		if err := n.downForTurn(p.ctx, websocket.MessageBinary, frameAudio(streamID, outAudio)); err != nil {
+			return err
+		}
+	}
+
+	var armID, armText string
+	var armWhisper bool
+	var nextSpliced []byte
+	n.mu.Lock()
+	if !p.canceled && p.ctx.Err() == nil {
+		if p.nextTTSID != "" {
+			// Early streaming raced in during the <0.2ms local primer window; promote nextTTSID immediately.
+			promotedID := p.nextTTSID
+			promotedText := p.nextTTSText
+			wasReady := p.nextTTSReady
+			wasClosed := p.nextTTSClosed
+			nextBuf := p.nextTTSBuf
+			p.nextTTSID = ""
+			p.nextTTSText = ""
+			p.nextTTSStream = 0
+			p.nextTTSBuf = nil
+			p.nextTTSBytes = 0
+			p.nextTTSReady = false
+			p.nextTTSClosed = false
+			p.audioIsProgress = false
+			if !wasClosed {
+				p.ttsID = promotedID
+				p.ttsInFlight = true
+				if wasReady {
+					p.ttsSpeakID = promotedID
+				} else {
+					armID, armText, armWhisper = promotedID, promotedText, p.inputWhisper
+					if !p.audioWaiting {
+						p.audioWaiting = true
+						n.waitAudio(p)
+					}
+				}
+			}
+			n.closeProgressAudioDoneLocked(p)
+			n.mu.Unlock()
+			if len(nextBuf) > 0 {
+				p.audio.next()
+				p.audio.source.discardAudio = false
+				for _, raw := range nextBuf {
+					chunkOut, feedErr := p.audio.feed(raw)
+					if feedErr != nil {
+						return feedErr
+					}
+					nextSpliced = append(nextSpliced, chunkOut...)
+				}
+				if wasClosed {
+					if err := p.audio.endSource(); err != nil {
+						return err
+					}
+					nextSpliced = append(nextSpliced, p.audio.flushPending(0, 0)...)
+				}
+			}
+			if len(nextSpliced) > 0 {
+				if err := n.downForTurn(p.ctx, websocket.MessageBinary, frameAudio(streamID, nextSpliced)); err != nil {
+					return err
+				}
+			}
+			if armID != "" {
+				n.armTTSWatchdog(p, armID, armText, armWhisper)
+			}
+			slog.Info("native_progress_local_primer", "request", p.reqTag(), "stream", streamID)
+			return nil
+		}
+		if !p.audioWaiting && !p.ttsInFlight {
+			p.audioWaiting = true
+			n.waitAudio(p)
+		}
+	}
+	n.closeProgressAudioDoneLocked(p)
+	n.mu.Unlock()
+	slog.Info("native_progress_local_primer", "request", p.reqTag(), "stream", streamID)
+	return nil
 }
 func (n *Native) sendDeferredStart(p *nativeRequest) error {
 	n.mu.Lock()
@@ -138,7 +296,7 @@ func (n *Native) sendDeferredStart(p *nativeRequest) error {
 	if err != nil {
 		return err
 	}
-	if err := n.down(p.ctx, websocket.MessageBinary, b); err != nil {
+	if err := n.downForTurn(p.ctx, websocket.MessageBinary, b); err != nil {
 		return err
 	}
 	if shouldListen {
@@ -146,8 +304,9 @@ func (n *Native) sendDeferredStart(p *nativeRequest) error {
 		if n.listenTurn == p && !p.canceled && p.ctx.Err() == nil {
 			n.stopListenAbort = context.AfterFunc(p.ctx, func() {
 				n.mu.Lock()
-				defer n.mu.Unlock()
-				n.abortListenLocked(p)
+				abortBytes := n.prepareAbortListenLocked(p)
+				n.mu.Unlock()
+				n.sendAbortListen(p, abortBytes)
 			})
 		}
 		n.mu.Unlock()
@@ -190,7 +349,7 @@ func (n *Native) writeDeferredPart(p *nativeRequest, base *deferred.TDeferedAlic
 	if err != nil {
 		return err
 	}
-	return n.down(p.ctx, websocket.MessageBinary, b)
+	return n.downForTurn(p.ctx, websocket.MessageBinary, b)
 }
 func (n *Native) finishDeferred(p *nativeRequest, text, voice, speech string) error {
 	select {
@@ -227,10 +386,10 @@ func (n *Native) finishSilentAudio(p *nativeRequest) error {
 	n.mu.Lock()
 	p.audioWaiting = false
 	p.audioWaitGen++
-	end := p.audio.finishSilence()
 	streamID := p.audioStream
 	n.mu.Unlock()
-	if err := n.down(p.ctx, websocket.MessageBinary, frameAudio(streamID, end)); err != nil {
+	end := p.audio.finishSilence()
+	if err := n.downForTurn(p.ctx, websocket.MessageBinary, frameAudio(streamID, end)); err != nil {
 		return err
 	}
 	m := &server.TServerMessage{Message: &server.TServerMessage_StreamControl{StreamControl: &stream.TStreamControl{MessageId: p.id, StreamId: int64(streamID), Action: &stream.TStreamControl_Close{Close: &stream.TStreamControl_TActionClose{}}}}}
@@ -238,7 +397,7 @@ func (n *Native) finishSilentAudio(p *nativeRequest) error {
 	if err != nil {
 		return err
 	}
-	return n.down(p.ctx, websocket.MessageBinary, b)
+	return n.downForTurn(p.ctx, websocket.MessageBinary, b)
 }
 
 // Called under n.mu after the first synthesized segment closes. Keep the audio
@@ -276,9 +435,10 @@ func (n *Native) waitAudioAfter(p *nativeRequest, initialDelay time.Duration) {
 					n.serverMu.Unlock()
 					return
 				}
-				b := p.audio.silenceWithPrefix(p.audioStream)
+				audioStream := p.audioStream
 				n.mu.Unlock()
-				err := n.down(p.ctx, websocket.MessageBinary, b)
+				b := p.audio.silenceWithPrefix(audioStream)
+				err := n.downForTurn(p.ctx, websocket.MessageBinary, b)
 				n.serverMu.Unlock()
 				if err != nil {
 					p.cancel()

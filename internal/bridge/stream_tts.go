@@ -26,6 +26,8 @@ const (
 	nextSentenceMinRunes   = 18
 	firstClauseMinRunes    = 10
 	firstWordFallbackRunes = 15
+	nextClauseMinRunes     = 90
+	nextWordFallbackRunes  = 140
 	earlyKeepaliveInterval = 4 * time.Second
 	defaultTTSWatchdog     = 2500 * time.Millisecond
 )
@@ -192,6 +194,13 @@ func (s *sentenceSplitter) Feed(delta string) []string {
 	return ready
 }
 
+// hasBuffered reports whether non-whitespace text remains unflushed.
+func (s *sentenceSplitter) hasBuffered() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.TrimSpace(s.buf) != ""
+}
+
 // Flush returns any remaining buffered text and marks the splitter done.
 func (s *sentenceSplitter) Flush() (remaining string, emittedCount int, aborted bool) {
 	s.mu.Lock()
@@ -247,7 +256,7 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 		}
 		balanced := parenDepth == 0 && bracketDepth == 0 && boldCount%2 == 0
 		if runes >= minRunes {
-			if r == '\n' {
+			if r == '\n' && balanced {
 				return next
 			}
 			if r == '!' || r == '?' || r == '…' {
@@ -290,7 +299,13 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 				}
 			}
 		}
-		if isFirst && balanced && runes >= firstClauseMinRunes && clauseCut < 0 {
+		clauseMin := firstClauseMinRunes
+		wordMin := firstWordFallbackRunes
+		if !isFirst {
+			clauseMin = nextClauseMinRunes
+			wordMin = nextWordFallbackRunes
+		}
+		if balanced && runes >= clauseMin && clauseCut < 0 {
 			if r == ',' || r == ';' || r == ':' || r == '—' {
 				if next < len(s) {
 					after, _ := utf8.DecodeRuneInString(s[next:])
@@ -303,17 +318,17 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 				}
 			}
 		}
-		if isFirst && balanced && runes >= firstWordFallbackRunes && wordCut < 0 && unicode.IsSpace(r) {
+		if balanced && runes >= wordMin && wordCut < 0 && unicode.IsSpace(r) {
 			if !endsWithDanglingWord(s[:i]) && !endsWithBareNumber(s[:i]) {
 				wordCut = i
 			}
 		}
 		i = next
 	}
-	if isFirst && clauseCut > 0 {
+	if clauseCut > 0 {
 		return clauseCut
 	}
-	if isFirst && wordCut > 0 {
+	if wordCut > 0 {
 		return wordCut
 	}
 	return -1
@@ -416,7 +431,7 @@ func (n *Native) sendTtsGenerate(ctx context.Context, ttsID, text string, whispe
 	if err != nil {
 		return err
 	}
-	return n.up(ctx, websocket.MessageBinary, b)
+	return n.upForTurn(ctx, websocket.MessageBinary, b)
 }
 
 func (n *Native) ttsWatchdog() time.Duration {
@@ -471,8 +486,9 @@ func (n *Native) armTTSWatchdog(p *nativeRequest, ttsID, text string, whisper bo
 func (n *Native) abortOpenStream(p *nativeRequest) {
 	_ = n.deferredPart(p, "", "", true)
 	n.mu.Lock()
-	n.abortListenLocked(p)
+	abortBytes := n.prepareAbortListenLocked(p)
 	n.mu.Unlock()
+	n.sendAbortListen(p, abortBytes)
 }
 
 // waitWhisperReady waits for parallel acoustic whisper detection if active.
@@ -501,6 +517,7 @@ func (p *nativeRequest) clearNextTTS(n *Native, id string) {
 		delete(n.streams, p.nextTTSStream)
 	}
 	p.nextTTSID = ""
+	p.nextTTSText = ""
 	p.nextTTSStream = 0
 	p.nextTTSBuf = nil
 	p.nextTTSBytes = 0
@@ -618,40 +635,76 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 		return
 	}
 	if !p.earlyStream {
-		// Progress primer already opened the deferred stream; queue chunk and
-		// hand off once progressAudioDone closes without blocking SSE reading.
+		// Progress primer already opened the deferred stream.
+		// If "а" is still in flight on a cold first turn, pipeline real answer TTS
+		// directly into nextTTSID in parallel instead of serializing behind progressAudioDone!
 		p.earlyStream = true
-		p.ttsQueue = append(p.ttsQueue, chunk)
-		doneCh := p.progressAudioDone
+		if p.ttsInFlight && p.nextTTSID == "" {
+			nextID := newID()
+			p.nextTTSID = nextID
+			p.nextTTSText = chunk
+			n.tts[nextID] = p
+			ready := p.streamReady
+			n.mu.Unlock()
+			n.wg.Go(func() {
+				if ready != nil {
+					select {
+					case <-ready:
+					case <-p.ctx.Done():
+						p.clearNextTTS(n, nextID)
+						return
+					}
+				}
+				n.waitWhisperReady(p)
+				n.mu.Lock()
+				if p.canceled || p.ctx.Err() != nil || p.nextTTSID != nextID {
+					n.mu.Unlock()
+					return
+				}
+				whisper := p.inputWhisper
+				n.mu.Unlock()
+				slog.Info("native_stream_tts_pipelined", "request", p.tag, "chunk_bytes", len(chunk))
+				if err := n.sendTtsGenerate(p.ctx, nextID, chunk, whisper); err != nil {
+					p.clearNextTTS(n, nextID)
+				}
+			})
+			return
+		}
+		if p.ttsInFlight {
+			p.ttsQueue = append(p.ttsQueue, chunk)
+			n.mu.Unlock()
+			return
+		}
+		// Primer (local or completed "а") already finished; synthesize immediately.
+		ttsID := newID()
+		p.ttsID = ttsID
+		p.ttsInFlight = true
+		n.tts[ttsID] = p
+		ready := p.streamReady
 		n.mu.Unlock()
 		n.wg.Go(func() {
-			if doneCh != nil {
+			if ready != nil {
 				select {
-				case <-doneCh:
+				case <-ready:
 				case <-p.ctx.Done():
 					return
 				}
 			}
+			n.waitWhisperReady(p)
 			n.mu.Lock()
-			if p.canceled || p.ctx.Err() != nil || p.ttsInFlight || len(p.ttsQueue) == 0 {
-				n.mu.Unlock()
-				return
-			}
-			merged := strings.Join(p.ttsQueue, " ")
-			p.ttsQueue = nil
-			ttsID := newID()
-			p.ttsID = ttsID
-			p.ttsInFlight = true
-			n.tts[ttsID] = p
+			canceled := p.canceled || p.ctx.Err() != nil
 			whisper := p.inputWhisper
 			n.mu.Unlock()
-			slog.Info("native_stream_tts_attached", "request", p.tag, "chunk_bytes", len(merged))
-			if err := n.sendTtsGenerate(p.ctx, ttsID, merged, whisper); err != nil {
+			if canceled {
+				return
+			}
+			slog.Info("native_stream_tts_attached", "request", p.tag, "chunk_bytes", len(chunk))
+			if err := n.sendTtsGenerate(p.ctx, ttsID, chunk, whisper); err != nil {
 				n.abortOpenStream(p)
 				p.cancel()
 				return
 			}
-			n.armTTSWatchdog(p, ttsID, merged, whisper)
+			n.armTTSWatchdog(p, ttsID, chunk, whisper)
 		})
 		return
 	}
@@ -660,6 +713,7 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 			if p.audioStarted && len(p.ttsQueue) == 0 {
 				nextID := newID()
 				p.nextTTSID = nextID
+				p.nextTTSText = chunk
 				n.tts[nextID] = p
 				firstSent := p.firstTTSSent
 				n.mu.Unlock()
@@ -679,6 +733,7 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 					p.ttsQueue = nil
 					nextID := newID()
 					p.nextTTSID = nextID
+					p.nextTTSText = merged
 					n.tts[nextID] = p
 					firstSent := p.firstTTSSent
 					n.mu.Unlock()
@@ -756,6 +811,10 @@ func (n *Native) sendNextTTSAfterFirst(p *nativeRequest, firstSent <-chan struct
 // finishEarlyStream finalizes a turn whose first sentence(s) already streamed to TTS.
 func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) error {
 	n.mu.Lock()
+	if p.audioClosed {
+		n.mu.Unlock()
+		return nil
+	}
 	ready := p.streamReady
 	n.mu.Unlock()
 	if ready != nil {
@@ -789,6 +848,7 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 				}
 				nextID := newID()
 				p.nextTTSID = nextID
+				p.nextTTSText = nextText
 				n.tts[nextID] = p
 				firstSent := p.firstTTSSent
 				n.mu.Unlock()
@@ -826,6 +886,7 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 		p.ttsQueue = nil
 		nextID := newID()
 		p.nextTTSID = nextID
+		p.nextTTSText = merged
 		n.tts[nextID] = p
 		firstSent := p.firstTTSSent
 		n.mu.Unlock()
@@ -880,17 +941,17 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 	}
 	p.audioWaiting = false
 	p.audioWaitGen++
+	streamID := p.audioStream
+	n.mu.Unlock()
+
+	defer n.serverMu.Unlock()
 	end := p.audio.finish()
 	if len(end) == 0 {
 		// Previous chunk's StreamControl(Close) already flushed the last audio packet
 		// with flags=0; emit a 20ms EOS silence page so Station cleanly ends playback.
 		end = p.audio.finishSilence()
 	}
-	streamID := p.audioStream
-	n.mu.Unlock()
-
-	defer n.serverMu.Unlock()
-	if err := n.down(p.ctx, websocket.MessageBinary, frameAudio(streamID, end)); err != nil {
+	if err := n.downForTurn(p.ctx, websocket.MessageBinary, frameAudio(streamID, end)); err != nil {
 		return err
 	}
 	m := &server.TServerMessage{Message: &server.TServerMessage_StreamControl{StreamControl: &stream.TStreamControl{
@@ -901,7 +962,7 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 	if err != nil {
 		return err
 	}
-	if err := n.down(p.ctx, websocket.MessageBinary, b); err != nil {
+	if err := n.downForTurn(p.ctx, websocket.MessageBinary, b); err != nil {
 		return err
 	}
 	n.mu.Lock()

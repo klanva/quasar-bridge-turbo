@@ -14,7 +14,76 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	"github.com/skrashevich/quasar-bridge/internal/netproxy"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
+	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
+	"google.golang.org/protobuf/encoding/protowire"
 )
+
+var (
+	serverEventFieldNum       protowire.Number
+	aliceResponseFieldNum     protowire.Number
+	deferredAliceRespFieldNum protowire.Number
+)
+
+func init() {
+	smDesc := (&server.TServerMessage{}).ProtoReflect().Descriptor()
+	if f := smDesc.Fields().ByName("Event"); f != nil {
+		serverEventFieldNum = f.Number()
+	}
+	evDesc := (&server.TServerMessage_TEvent{}).ProtoReflect().Descriptor()
+	if f := evDesc.Fields().ByName("AliceResponse"); f != nil {
+		aliceResponseFieldNum = f.Number()
+	}
+	if f := evDesc.Fields().ByName("DeferredAliceResponse"); f != nil {
+		deferredAliceRespFieldNum = f.Number()
+	}
+}
+
+// isDeliveredJournalCandidate peeks top-level protobuf tags without allocating
+// so downSend skips full proto.Unmarshal on AsrResult, TtsSpeak, StreamControl,
+// Push, and InputStartAck frames that trace.server(..., true) ignores.
+func isDeliveredJournalCandidate(data []byte) bool {
+	if len(data) > 4 && data[0] == 'A' && data[1] == 'A' && data[2] == 'P' && data[3] == 'I' {
+		data = data[4:]
+	}
+	if serverEventFieldNum == 0 || (aliceResponseFieldNum == 0 && deferredAliceRespFieldNum == 0) {
+		return true
+	}
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return false
+		}
+		data = data[n:]
+		if num == serverEventFieldNum && typ == protowire.BytesType {
+			evBytes, m := protowire.ConsumeBytes(data)
+			if m < 0 {
+				return false
+			}
+			for len(evBytes) > 0 {
+				eNum, eTyp, en := protowire.ConsumeTag(evBytes)
+				if en < 0 {
+					return false
+				}
+				evBytes = evBytes[en:]
+				if eNum == aliceResponseFieldNum || eNum == deferredAliceRespFieldNum {
+					return true
+				}
+				em := protowire.ConsumeFieldValue(eNum, eTyp, evBytes)
+				if em < 0 {
+					return false
+				}
+				evBytes = evBytes[em:]
+			}
+			return false
+		}
+		m := protowire.ConsumeFieldValue(num, typ, data)
+		if m < 0 {
+			return false
+		}
+		data = data[m:]
+	}
+	return false
+}
 
 type Proxy struct {
 	Journal       *journal.Writer
@@ -27,6 +96,17 @@ type Proxy struct {
 
 	httpOnce   sync.Once
 	httpClient *http.Client
+	cacheOnce  sync.Once
+	opusPrimer *opusPrimerCache
+	fastAudio  *ttsAudioCache
+}
+
+func (p *Proxy) sharedAudioCaches() (*opusPrimerCache, *ttsAudioCache) {
+	p.cacheOnce.Do(func() {
+		p.opusPrimer = &opusPrimerCache{}
+		p.fastAudio = newTTSAudioCache(maxFastAudioCacheEntries)
+	})
+	return p.opusPrimer, p.fastAudio
 }
 
 func (p *Proxy) upstreamHTTPClient() *http.Client {
@@ -132,7 +212,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err := down.Write(ctx, k, data); err != nil {
 				return err
 			}
-			if !isRawOggAudioFrame(k, data) && !private.hidden(data, wire.ServerToClient) {
+			if trace.writer.Enabled() && !isRawOggAudioFrame(k, data) && isDeliveredJournalCandidate(data) && !private.hidden(data, wire.ServerToClient) {
 				trace.server(data, true)
 			}
 			return nil
@@ -142,6 +222,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		session = p.NewSession(ctx, up.Write, downSend)
 		if n, ok := session.(*Native); ok {
 			nativeSession = n
+			primer, fastAudio := p.sharedAudioCaches()
+			n.opusPrimer = primer
+			n.fastAudio = fastAudio
 			if trace != nil {
 				n.OnRoute = trace.route
 			}

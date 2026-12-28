@@ -56,9 +56,12 @@ func WarmHotPath() {
 	go initSpeechAbbrevRegexes()
 	go initSpeechTechRegex()
 	go initSpeechUnitRegexes()
+	go initWebSearchRegexes()
+	go initTTSMarkupReqRegexes()
 	go func() {
 		initSpeechLinkRegexes()
 		_ = getTTSMarkup()
+		_ = getAnswerCacheBypass()
 	}()
 }
 

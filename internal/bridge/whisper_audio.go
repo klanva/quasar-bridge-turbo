@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sync"
 
 	opus "github.com/skrashevich/go-opus"
 )
@@ -30,12 +31,12 @@ func (n *Native) collectWhisperAudio(data []byte) {
 	}
 	stream := int64(binary.BigEndian.Uint32(data[:4]))
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	p := n.micStreams[stream]
 	if p == nil && len(n.micStreams) == 0 && len(n.requests) > 0 {
 		for _, cand := range n.requests {
 			if cand.canceled || cand.ctx.Err() != nil {
 				cand.audioInput = nil
+				cand.whisperStream = nil
 				cand.audioInputDone = true
 				continue
 			}
@@ -46,24 +47,42 @@ func (n *Native) collectWhisperAudio(data []byte) {
 		}
 	}
 	if p == nil || p.audioInputDone {
+		n.mu.Unlock()
 		return
 	}
 	if p.canceled || p.ctx.Err() != nil {
 		p.audioInput = nil
+		p.whisperStream = nil
 		p.audioInputDone = true
 		delete(n.micStreams, stream)
+		n.mu.Unlock()
 		return
 	}
-	if len(p.audioInput)+len(data)-4 > whisperAudioLimit {
+	payload := data[4:]
+	if len(p.audioInput)+len(payload) > whisperAudioLimit {
 		p.audioInput = nil
+		p.whisperStream = nil
 		p.audioInputDone = true
 		delete(n.micStreams, stream)
+		n.mu.Unlock()
 		return
 	}
 	if p.audioInput == nil {
 		p.audioInput = make([]byte, 0, 8192)
+		if (len(payload) >= 4 && payload[0] == 'O' && payload[1] == 'g' && payload[2] == 'g' && payload[3] == 'S') ||
+			(len(payload) > 0 && len(payload) < 4 && bytes.HasPrefix([]byte("OggS"), payload)) {
+			p.whisperStream = newWhisperStream()
+		}
 	}
-	p.audioInput = append(p.audioInput, data[4:]...)
+	p.audioInput = append(p.audioInput, payload...)
+	ws := p.whisperStream
+	if ws != nil {
+		ws.Enqueue(payload)
+	}
+	n.mu.Unlock()
+	if ws != nil {
+		ws.Drain()
+	}
 }
 
 func decodeWhisperOpus(b []byte) (pcm []float32, err error) {
@@ -161,6 +180,222 @@ type whisperMetrics struct {
 	Active                   int
 	ZCR, Periodicity, Voiced float64
 	Whisper                  bool
+}
+
+// whisperStream incrementally parses complete CRC-verified Ogg pages, decodes
+// Opus packets to 16kHz PCM, and maintains exact 80-sample block energy prefix
+// sums while speech is arriving. Final classification at EndOfUtt still uses
+// exact full-utterance global peak*0.2 gating and step=1 lag search 40..200.
+type whisperStream struct {
+	inMu       sync.Mutex
+	pendingRaw []byte
+
+	decMu   sync.Mutex
+	dec     opus.Decoder
+	hasDec  bool
+	scratch []float32
+	raw     []byte
+	packet  []byte
+	headers int
+	totalIn int
+	capped  bool
+	failed  error
+	pcm     []float32
+	sumSq   []float64
+	blks    int
+}
+
+func newWhisperStream() *whisperStream {
+	return &whisperStream{
+		scratch: make([]float32, 1920),
+		pcm:     make([]float32, 0, 16000),
+		sumSq:   make([]float64, 1, 256),
+	}
+}
+
+// Enqueue appends raw Ogg bytes quickly under a short leaf mutex (safe to call under Native.mu).
+func (s *whisperStream) Enqueue(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	s.inMu.Lock()
+	s.pendingRaw = append(s.pendingRaw, chunk...)
+	s.inMu.Unlock()
+}
+
+// Drain parses and decodes all complete CRC-verified Ogg pages queued so far.
+func (s *whisperStream) Drain() {
+	s.decMu.Lock()
+	defer s.decMu.Unlock()
+	s.drainLocked()
+}
+
+func (s *whisperStream) drainLocked() {
+	s.inMu.Lock()
+	if len(s.pendingRaw) > 0 {
+		s.raw = append(s.raw, s.pendingRaw...)
+		s.pendingRaw = s.pendingRaw[:0]
+	}
+	s.inMu.Unlock()
+
+	if s.failed != nil || s.capped || len(s.raw) == 0 {
+		return
+	}
+	if s.totalIn+len(s.raw) > whisperAudioLimit {
+		s.failed = errors.New("audio limit")
+		s.raw = nil
+		return
+	}
+	b := s.raw
+	consumedBytes := 0
+	for len(b) >= 27 {
+		if string(b[:4]) != "OggS" || b[4] != 0 {
+			s.failed = errors.New("invalid ogg")
+			return
+		}
+		count := int(b[26])
+		if len(b) < 27+count {
+			break
+		}
+		size := 27 + count
+		for _, v := range b[27 : 27+count] {
+			size += int(v)
+		}
+		if len(b) < size {
+			break
+		}
+		page := b[:size]
+		if oggChecksum(page) != binary.LittleEndian.Uint32(page[22:26]) {
+			s.failed = errors.New("ogg checksum")
+			return
+		}
+		b = b[size:]
+		consumedBytes += size
+		pos := 27 + count
+		for _, v := range page[27 : 27+count] {
+			s.packet = append(s.packet, page[pos:pos+int(v)]...)
+			pos += int(v)
+			if len(s.packet) > 65536 {
+				s.failed = errors.New("packet limit")
+				return
+			}
+			if v == 255 {
+				continue
+			}
+			if bytes.HasPrefix(s.packet, []byte("OpusHead")) {
+				if len(s.packet) < 19 || s.packet[9] != 1 || s.packet[18] != 0 {
+					s.failed = errors.New("unsupported audio")
+					return
+				}
+				d, err := opus.NewDecoderWithOutput(16000, 1)
+				if err != nil {
+					s.failed = err
+					return
+				}
+				s.dec = d
+				s.hasDec = true
+				s.headers = 0
+			} else if bytes.HasPrefix(s.packet, []byte("OpusTags")) {
+				if s.headers == 0 {
+					s.failed = errors.New("tags before head")
+					return
+				}
+				if s.headers > 1 {
+					s.packet = s.packet[:0]
+					continue
+				}
+			} else {
+				if s.headers < 2 || !s.hasDec {
+					s.failed = errors.New("missing audio headers")
+					return
+				}
+				n, err := s.dec.DecodeToFloat32(s.packet, s.scratch)
+				if err != nil {
+					s.failed = err
+					return
+				}
+				if n < 0 || n > len(s.scratch) {
+					s.failed = errors.New("sample limit")
+					return
+				}
+				if len(s.pcm)+n > maxWhisperSamples {
+					s.capped = true
+					s.packet = s.packet[:0]
+					s.raw = nil
+					s.updateSumSqLocked()
+					return
+				}
+				s.pcm = append(s.pcm, s.scratch[:n]...)
+			}
+			s.headers++
+			s.packet = s.packet[:0]
+		}
+	}
+	s.totalIn += consumedBytes
+	if len(b) == 0 {
+		s.raw = s.raw[:0]
+	} else if consumedBytes > 0 {
+		n := copy(s.raw, b)
+		s.raw = s.raw[:n]
+	}
+	s.updateSumSqLocked()
+}
+
+func (s *whisperStream) updateSumSqLocked() {
+	availBlocks := len(s.pcm) / whisperEnergyBlock
+	if availBlocks <= s.blks {
+		return
+	}
+	if len(s.sumSq) == 0 {
+		s.sumSq = append(s.sumSq, 0)
+	}
+	acc := s.sumSq[len(s.sumSq)-1]
+	for b := s.blks; b < availBlocks; b++ {
+		blk := s.pcm[b*whisperEnergyBlock : (b+1)*whisperEnergyBlock]
+		var s0, s1, s2, s3 float32
+		for i := 0; i < whisperEnergyBlock; i += 4 {
+			v0, v1, v2, v3 := blk[i], blk[i+1], blk[i+2], blk[i+3]
+			s0 += v0 * v0
+			s1 += v1 * v1
+			s2 += v2 * v2
+			s3 += v3 * v3
+		}
+		acc += float64(s0+s1) + float64(s2+s3)
+		s.sumSq = append(s.sumSq, acc)
+	}
+	s.blks = availBlocks
+}
+
+// SnapshotMetrics evaluates whisper metrics on all complete CRC-verified pages
+// decoded so far (used by speculative Pre-TTS before EndOfUtt).
+func (s *whisperStream) SnapshotMetrics() (whisperMetrics, bool) {
+	s.decMu.Lock()
+	defer s.decMu.Unlock()
+	s.drainLocked()
+	if s.failed != nil || s.headers < 3 || len(s.pcm) < 16000/2 {
+		return whisperMetrics{}, false
+	}
+	return acousticWhisperWithSumSq(s.pcm, s.sumSq), true
+}
+
+// Finish drains any remaining queued bytes, validates exact Ogg EOF parity
+// with decodeWhisperOpus, and computes exact full-utterance whisper metrics.
+func (s *whisperStream) Finish() (whisperMetrics, error) {
+	s.decMu.Lock()
+	defer s.decMu.Unlock()
+	s.drainLocked()
+	if s.failed != nil {
+		return whisperMetrics{}, s.failed
+	}
+	if !s.capped {
+		if len(s.raw) != 0 || len(s.packet) != 0 {
+			return whisperMetrics{}, errors.New("truncated ogg stream")
+		}
+		if s.headers < 3 {
+			return whisperMetrics{}, errors.New("no audio")
+		}
+	}
+	return acousticWhisperWithSumSq(s.pcm, s.sumSq), nil
 }
 
 func dotFloat32(x, y []float32) float32 {
@@ -270,6 +505,18 @@ func acousticWhisper(pcm []float32) whisperMetrics {
 		}
 		acc += float64(s0+s1) + float64(s2+s3)
 		sumSq[b+1] = acc
+	}
+	return acousticWhisperWithSumSq(pcm, sumSq)
+}
+
+func acousticWhisperWithSumSq(pcm []float32, sumSq []float64) whisperMetrics {
+	var m whisperMetrics
+	if len(pcm) < 16000/2 {
+		return m
+	}
+	numFrames := (len(pcm)-whisperFrameLen)/whisperFrameHop + 1
+	if numFrames <= 0 || len(sumSq) < numFrames*2+4 {
+		return m
 	}
 	peakE := 0.0
 	for fi := range numFrames {
