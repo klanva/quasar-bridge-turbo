@@ -34,8 +34,12 @@ func TestResponsesCompleteContract(t *testing.T) {
 						t.Errorf("unexpected %s", field)
 					}
 				}
-				if !reflect.DeepEqual(body["reasoning"], map[string]any{"effort": "low"}) {
-					t.Errorf("reasoning=%v", body["reasoning"])
+				wantReasoning := map[string]any{"effort": "low"}
+				if structured {
+					wantReasoning = map[string]any{"effort": "none"}
+				}
+				if !reflect.DeepEqual(body["reasoning"], wantReasoning) {
+					t.Errorf("reasoning=%v want=%v", body["reasoning"], wantReasoning)
 				}
 				wantInput := []any{map[string]any{"role": "system", "content": "JSON only"}, map[string]any{"role": "developer", "content": "short"}, map[string]any{"role": "user", "content": "Привет"}, map[string]any{"role": "assistant", "content": "Предыдущий ответ"}, map[string]any{"role": "user", "content": "Ещё"}}
 				if !reflect.DeepEqual(body["input"], wantInput) {
@@ -82,7 +86,11 @@ func TestResponsesHostedToolsAndDefaults(t *testing.T) {
 				if body["max_output_tokens"] != float64(4096) {
 					t.Errorf("default token budget=%v", body["max_output_tokens"])
 				}
-				if _, ok := body["reasoning"]; ok {
+				if tc.structured {
+					if !reflect.DeepEqual(body["reasoning"], map[string]any{"effort": "none"}) {
+						t.Errorf("structured reasoning=%v want none", body["reasoning"])
+					}
+				} else if _, ok := body["reasoning"]; ok {
 					t.Error("unspecified reasoning sent")
 				}
 				if _, ok := body["parallel_tool_calls"]; ok {
@@ -301,5 +309,47 @@ func TestClientRejectsUnknownAPIWithoutRequest(t *testing.T) {
 	})}}
 	if _, err := c.Complete(t.Context(), nil, false); err == nil || !strings.Contains(err.Error(), "unsupported LLM API") {
 		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestResponsesWithReasoningEffortAndStructuredDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		clientEffort string
+		ctxEffort    *string
+		structured   bool
+		wantEffort   string
+	}{
+		{"structured defaults to none with client effort", "medium", nil, true, "none"},
+		{"structured defaults to none with empty client effort", "", nil, true, "none"},
+		{"structured honors explicit ctx effort", "medium", new("low"), true, "low"},
+		{"structured honors empty ctx effort to omit", "medium", new(""), true, ""},
+		{"plain honors explicit ctx effort", "low", new("high"), false, "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.UnmarshalRead(r.Body, &body); err != nil {
+					t.Fatal(err)
+				}
+				if tc.wantEffort == "" {
+					if _, ok := body["reasoning"]; ok {
+						t.Errorf("expected reasoning omitted, got %v", body["reasoning"])
+					}
+				} else if !reflect.DeepEqual(body["reasoning"], map[string]any{"effort": tc.wantEffort}) {
+					t.Errorf("reasoning=%v want=%q", body["reasoning"], tc.wantEffort)
+				}
+				_, _ = w.Write([]byte(responseAnswer))
+			}))
+			defer s.Close()
+			c := Client{API: "responses", BaseURL: s.URL, Model: "fixture", ReasoningEffort: tc.clientEffort}
+			ctx := t.Context()
+			if tc.ctxEffort != nil {
+				ctx = WithReasoningEffort(ctx, *tc.ctxEffort)
+			}
+			if _, err := c.Complete(ctx, []Message{{Role: "user", Content: "hi"}}, tc.structured); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

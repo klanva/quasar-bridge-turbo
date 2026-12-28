@@ -71,6 +71,9 @@ type Client struct {
 	AccessToken func(context.Context) (string, error)
 	// OnUnauthorized clears cached credentials before a single 401 retry.
 	OnUnauthorized func()
+	// ForceRefreshToken rotates OAuth credentials after HTTP 401 rejects the
+	// current access token, preventing a retry with the exact same rejected token.
+	ForceRefreshToken func(ctx context.Context, rejectedToken string) (string, error)
 	// SubscriptionModel resolves the running Bridge's selection for each new ChatGPT request.
 	SubscriptionModel func() string
 }
@@ -226,6 +229,8 @@ func isTransientTransportErr(err error) bool {
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
 		errors.Is(err, syscall.EPIPE) {
 		return true
 	}
@@ -238,7 +243,11 @@ func isTransientTransportErr(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "http2: client conn is closed") ||
 		strings.Contains(msg, "http2: client conn not usable") ||
-		strings.Contains(msg, "http2: server closed idle connection")
+		strings.Contains(msg, "http2: client connection lost") ||
+		strings.Contains(msg, "http2: client connection force closed") ||
+		strings.Contains(msg, "http2: server sent GOAWAY") ||
+		strings.Contains(msg, "http2: server closed idle connection") ||
+		strings.Contains(msg, "connection reset by peer")
 }
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -301,11 +310,18 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 		resp, err = hc.Do(req)
 		if err == nil {
 			if attempt == 0 && ctx.Err() == nil {
-				if resp.StatusCode == http.StatusUnauthorized && c.API == "chatgpt" && c.OnUnauthorized != nil && c.AccessToken != nil {
+				if resp.StatusCode == http.StatusUnauthorized && c.API == "chatgpt" && (c.ForceRefreshToken != nil || (c.OnUnauthorized != nil && c.AccessToken != nil)) {
 					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 					_ = resp.Body.Close()
-					c.OnUnauthorized()
-					if fresh, tokErr := c.AccessToken(ctx); tokErr == nil && strings.TrimSpace(fresh) != "" {
+					var fresh string
+					var tokErr error
+					if c.ForceRefreshToken != nil {
+						fresh, tokErr = c.ForceRefreshToken(ctx, apiKey)
+					} else {
+						c.OnUnauthorized()
+						fresh, tokErr = c.AccessToken(ctx)
+					}
+					if tokErr == nil && strings.TrimSpace(fresh) != "" {
 						apiKey = fresh
 						continue
 					}
@@ -314,10 +330,12 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 				if (c.API == "chatgpt" || c.API == "responses") && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout) {
 					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 					_ = resp.Body.Close()
+					timer := time.NewTimer(80 * time.Millisecond)
 					select {
-					case <-time.After(80 * time.Millisecond):
+					case <-timer.C:
 						continue
 					case <-ctx.Done():
+						timer.Stop()
 						return nil, fmt.Errorf("LLM transport: %w", ctx.Err())
 					}
 				}
@@ -359,6 +377,9 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 			onWebSearchStart: webSearchStartFromContext(ctx),
 			onTelemetry:      responseTelemetryFromContext(ctx),
 		})
+		if err == nil && resp.ProtoMajor < 2 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
+		}
 		if err != nil && ctx.Err() != nil {
 			return nil, fmt.Errorf("LLM transport: %w", ctx.Err())
 		}
@@ -393,6 +414,9 @@ func (c *Client) postResponses(ctx context.Context, request any, streamingSSE bo
 			onWebSearchStart: webSearchStartFromContext(ctx),
 			onTelemetry:      responseTelemetryFromContext(ctx),
 		})
+		if err == nil && resp.ProtoMajor < 2 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
+		}
 		if err != nil && ctx.Err() != nil {
 			return Message{}, fmt.Errorf("LLM transport: %w", ctx.Err())
 		}

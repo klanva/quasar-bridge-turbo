@@ -2,10 +2,12 @@ package yandex
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,7 +17,59 @@ import (
 	"uuid"
 
 	"github.com/coder/websocket"
+	"github.com/skrashevich/quasar-bridge/internal/netproxy"
 )
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+var (
+	locationCache sync.Map // map[string]*time.Location
+
+	defaultYandexHTTPClient = sync.OnceValue(func() *http.Client {
+		dialer := &net.Dialer{
+			Timeout: 6 * time.Second,
+			KeepAliveConfig: net.KeepAliveConfig{
+				Enable:   true,
+				Idle:     15 * time.Second,
+				Interval: 3 * time.Second,
+				Count:    3,
+			},
+			FallbackDelay: -1,
+		}
+		transport := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           netproxy.NewCachingDialer(dialer, 10*time.Minute),
+			MaxIdleConns:          8,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       5 * time.Minute,
+			TLSHandshakeTimeout:   8 * time.Second,
+			ExpectContinueTimeout: 0,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				ClientSessionCache: tls.NewLRUClientSessionCache(16),
+			},
+		}
+		return &http.Client{
+			Transport:     transport,
+			CheckRedirect: noRedirect,
+		}
+	})
+)
+
+func loadLocationCached(zone string) (*time.Location, error) {
+	if zone == "" || zone == "Local" {
+		return time.Local, nil
+	}
+	if v, ok := locationCache.Load(zone); ok {
+		return v.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return nil, err
+	}
+	locationCache.Store(zone, loc)
+	return loc, nil
+}
 
 type Client struct {
 	endpoint, token, apiKey, appID, appVersion, timezone string
@@ -59,14 +113,19 @@ func (c *Client) Query(ctx context.Context, text string) (string, error) {
 		}
 		c.token, c.apiKey = current.token, current.apiKey
 	}
-	hc := http.DefaultClient
+	var hc *http.Client
 	if c.http != nil {
-		hc = c.http
+		cp := *c.http
+		cp.CheckRedirect = noRedirect
+		hc = &cp
+	} else if http.DefaultClient.Transport != nil {
+		cp := *http.DefaultClient
+		cp.CheckRedirect = noRedirect
+		hc = &cp
+	} else {
+		hc = defaultYandexHTTPClient()
 	}
-	copyHTTP := *hc
-	// Native credentials must never follow an HTTP redirect.
-	copyHTTP.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	ws, _, err := websocket.Dial(ctx, c.endpoint, &websocket.DialOptions{HTTPClient: &copyHTTP, HTTPHeader: http.Header{"Authorization": {"OAuth " + c.token}}})
+	ws, _, err := websocket.Dial(ctx, c.endpoint, &websocket.DialOptions{HTTPClient: hc, HTTPHeader: http.Header{"Authorization": {"OAuth " + c.token}}})
 	if err != nil {
 		return "", queryError(ctx, "Yandex text connection failed")
 	}
@@ -76,7 +135,7 @@ func (c *Client) Query(ctx context.Context, text string) (string, error) {
 	if zone == "" {
 		zone = "Local"
 	}
-	location, err := time.LoadLocation(zone)
+	location, err := loadLocationCached(zone)
 	if err != nil {
 		return "", errors.New("invalid Yandex query timezone")
 	}

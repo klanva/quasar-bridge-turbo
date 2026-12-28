@@ -9,11 +9,23 @@ import (
 )
 
 type withoutHostedToolsKey struct{}
+type reasoningEffortKey struct{}
 
 // WithoutHostedTools disables server-side tools for a single completion. It keeps
 // the assistant's history privacy barrier and final-round limit effective.
 func WithoutHostedTools(ctx context.Context) context.Context {
 	return context.WithValue(ctx, withoutHostedToolsKey{}, true)
+}
+
+// WithReasoningEffort overrides the Responses API reasoning.effort for a single
+// completion. Passing an empty string omits the reasoning field.
+func WithReasoningEffort(ctx context.Context, effort string) context.Context {
+	return context.WithValue(ctx, reasoningEffortKey{}, effort)
+}
+
+func reasoningEffortFromContext(ctx context.Context) (string, bool) {
+	effort, ok := ctx.Value(reasoningEffortKey{}).(string)
+	return effort, ok
 }
 
 var (
@@ -217,11 +229,17 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	if !subscription {
 		request.MaxOutputTokens = &budget
 	}
-	if c.ReasoningEffort != "none" && len(tools) > 0 {
+	effort := c.ReasoningEffort
+	if override, ok := reasoningEffortFromContext(ctx); ok {
+		effort = override
+	} else if structured {
+		effort = "none"
+	}
+	if effort != "none" && len(tools) > 0 {
 		request.Include = includeEncryptedReasoning
 	}
-	if c.ReasoningEffort != "" {
-		request.Reasoning = &responsesReasoning{Effort: c.ReasoningEffort}
+	if effort != "" {
+		request.Reasoning = &responsesReasoning{Effort: effort}
 	}
 	if structured && !subscription {
 		request.Text = responsesTextJSONFormat

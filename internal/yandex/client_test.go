@@ -305,3 +305,25 @@ func TestQueryKeepsServerConversationContext(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadLocationCachedAndDefaultClient(t *testing.T) {
+	loc1, err := loadLocationCached("Europe/Moscow")
+	if err != nil {
+		t.Fatalf("loadLocationCached failed: %v", err)
+	}
+	loc2, err := loadLocationCached("Europe/Moscow")
+	if err != nil || loc1 != loc2 {
+		t.Fatalf("expected cached *time.Location pointer reuse: loc1=%p loc2=%p err=%v", loc1, loc2, err)
+	}
+	if _, err := loadLocationCached("Invalid/Zone_Does_Not_Exist"); err == nil {
+		t.Fatal("invalid timezone accepted")
+	}
+	hc := defaultYandexHTTPClient()
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.ClientSessionCache == nil || tr.DialContext == nil {
+		t.Fatalf("defaultYandexHTTPClient missing tuned transport: %#v", hc.Transport)
+	}
+	if hc.CheckRedirect == nil {
+		t.Fatal("defaultYandexHTTPClient missing CheckRedirect guard")
+	}
+}

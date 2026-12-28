@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -280,6 +281,95 @@ func TestWarmTokenRefreshesExpiredAndSkipsFresh(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 	if refreshes.Load() != 1 {
 		t.Fatalf("unexpected refresh on fresh token: refreshes=%d", refreshes.Load())
+	}
+}
+
+func TestForceRefreshRotatesUnexpiredAndDeduplicates(t *testing.T) {
+	var refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := refreshes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"rotated-access","refresh_token":"rotated-refresh","token_type":"Bearer","expires_in":3600}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"rotated-access-2","refresh_token":"rotated-refresh-2","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer server.Close()
+
+	s := fixtureStore(t)
+	s.tokenURL = server.URL
+	c := activeCredentials() // expires in 1h (not expired!)
+	saveFixture(t, s, c)
+
+	tok, err := s.ForceRefresh(t.Context(), "access-secret")
+	if err != nil || tok != "rotated-access" {
+		t.Fatalf("ForceRefresh failed: tok=%q err=%v", tok, err)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("refreshes=%d, want 1", refreshes.Load())
+	}
+
+	// Another caller that also got 401 on the old "access-secret" must reuse
+	// "rotated-access" without issuing a duplicate refresh.
+	tok2, err := s.ForceRefresh(t.Context(), "access-secret")
+	if err != nil || tok2 != "rotated-access" {
+		t.Fatalf("deduped ForceRefresh failed: tok=%q err=%v", tok2, err)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("expected deduplicated ForceRefresh without extra HTTP call, got refreshes=%d", refreshes.Load())
+	}
+}
+
+func TestStartRefresherWarmsExpiringTokenImmediately(t *testing.T) {
+	var refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"proactive-access","refresh_token":"proactive-refresh","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer server.Close()
+
+	s := fixtureStore(t)
+	s.tokenURL = server.URL
+	c := activeCredentials()
+	c.ExpiresAt = time.Now().Add(5 * time.Minute) // inside 10m proactive lead
+	saveFixture(t, s, c)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.StartRefresher(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if tok, ok, _ := s.tryCachedToken(nil); ok && tok == "proactive-access" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tok, ok, _ := s.tryCachedToken(nil)
+	if !ok || tok != "proactive-access" || refreshes.Load() != 1 {
+		t.Fatalf("StartRefresher did not warm token: ok=%v tok=%q refreshes=%d", ok, tok, refreshes.Load())
+	}
+}
+
+func TestExchangeRetriesTransientTransportErrorOnce(t *testing.T) {
+	var attempts atomic.Int32
+	s := &Store{
+		tokenURL: "https://auth.example.invalid/oauth/token",
+		HTTP: &http.Client{Transport: authorizationTransportFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return nil, io.EOF
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"ok-access","refresh_token":"ok-refresh","token_type":"Bearer","expires_in":3600}`)),
+			}, nil
+		})},
+	}
+	tok, err := s.exchange(t.Context(), map[string][]string{"grant_type": {"refresh_token"}})
+	if err != nil || tok.AccessToken != "ok-access" || attempts.Load() != 2 {
+		t.Fatalf("exchange retry: tok=%+v err=%v attempts=%d", tok, err, attempts.Load())
 	}
 }
 

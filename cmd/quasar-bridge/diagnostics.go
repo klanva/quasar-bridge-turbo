@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/skrashevich/quasar-bridge/internal/update"
 )
+
+var diagnosticsBootTime = time.Now().UTC().Truncate(time.Second)
 
 //go:embed diagnostics.html
 var diagnosticsHTML string
@@ -99,7 +103,15 @@ type diagnosticSnapshot struct {
 	Truncated bool           `json:"truncated"`
 	Text      string         `json:"text"`
 	Version   string         `json:"version"`
-	AirPlay   map[string]any `json:"airplay"`
+	AirPlay   map[string]any `json:"airplay,omitempty"`
+}
+
+func (l *diagnosticLog) checkIdle(after int64) (truncated, idle bool) {
+	l.mu.Lock()
+	idle = after == l.cursor
+	truncated = l.cursor > int64(l.size)
+	l.mu.Unlock()
+	return truncated, idle
 }
 
 func (l *diagnosticLog) snapshot(after int64) diagnosticSnapshot {
@@ -155,14 +167,20 @@ func registerDiagnostics(mux *http.ServeMux, logs *diagnosticLog, status func() 
 		{"/diagnostics/theme.js", "text/javascript; charset=utf-8", themeJS},
 		{"/diagnostics/app.css", "text/css; charset=utf-8", diagnosticsCSS},
 	} {
+		sum := sha256.Sum256([]byte(asset.body))
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 		mux.HandleFunc("GET "+asset.path, guard(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("ETag", etag)
 			w.Header().Set("Content-Type", asset.contentType)
-			http.ServeContent(w, r, asset.path, time.Time{}, strings.NewReader(asset.body))
+			http.ServeContent(w, r, asset.path, diagnosticsBootTime, strings.NewReader(asset.body))
 		}))
 	}
 	mux.HandleFunc("GET /diagnostics/logs", guard(func(w http.ResponseWriter, r *http.Request) {
+		sameRun := r.URL.Query().Get("run") == logs.run
 		after := int64(0)
-		if r.URL.Query().Get("run") == logs.run {
+		hasAfter := false
+		if sameRun {
 			if value := r.URL.Query().Get("after"); value != "" {
 				var err error
 				after, err = strconv.ParseInt(value, 10, 64)
@@ -170,6 +188,18 @@ func registerDiagnostics(mux *http.ServeMux, logs *diagnosticLog, status func() 
 					http.Error(w, "Invalid log cursor", http.StatusBadRequest)
 					return
 				}
+				hasAfter = true
+			}
+		}
+		if sameRun && hasAfter {
+			if truncated, idle := logs.checkIdle(after); idle {
+				writeDiagnosticJSON(w, http.StatusOK, diagnosticSnapshot{
+					Run:       logs.run,
+					Cursor:    after,
+					Truncated: truncated,
+					Version:   update.Version,
+				})
+				return
 			}
 		}
 		snapshot := logs.snapshot(after)

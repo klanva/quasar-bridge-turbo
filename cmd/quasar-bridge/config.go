@@ -65,14 +65,24 @@ func readConfig(path string) (config, error) {
 // Discovery and sign-in run before the installer has selected a model. Every
 // other setting still receives the same validation as the running service.
 func readConfigForCommand(path string, modelOptional bool) (config, error) {
+	return readConfigForStartup(path, modelOptional, false)
+}
+
+// readConfigForStartup skips redundant AirPlay receiver construction and routing
+// compilation when the caller is about to construct them during startup.
+func readConfigForStartup(path string, modelOptional, skipRuntimeValidation bool) (config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return config{}, errors.New("cannot read configuration file")
 	}
-	return parseConfig(raw, modelOptional)
+	return parseConfigWithOptions(raw, modelOptional, skipRuntimeValidation)
 }
 
 func parseConfig(raw []byte, modelOptional bool) (config, error) {
+	return parseConfigWithOptions(raw, modelOptional, false)
+}
+
+func parseConfigWithOptions(raw []byte, modelOptional, skipRuntimeValidation bool) (config, error) {
 	cfg := config{Diagnostics: diagnosticsConfig{Port: 2704}, DialogueContext: dialogue.DefaultConfig(), Routing: bridge.DefaultRoutingConfig(), ConversationLog: journal.DefaultConfig(), AssistantTools: assistant.DefaultConfig(), LocalProgress: progressConfig{AfterMS: 2000, IntervalMS: 4000}, LLMAPI: "chat_completions", LLMMaxOutputTokens: 4096, ListenAfterReply: true, LLMStripPrefixes: bridge.DefaultStripPrefixes(), LLMTTSMarkup: true}
 	if json.Unmarshal(raw, &cfg, json.RejectUnknownMembers(true)) != nil {
 		return cfg, errors.New("invalid configuration JSON")
@@ -236,11 +246,15 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 		return cfg, err
 	}
 	cfg.AirPlay.defaults()
-	if _, err := cfg.AirPlay.receiverConfig(); err != nil {
-		return cfg, err
+	if !skipRuntimeValidation || cfg.Mode != "hybrid" || cfg.AirPlay.Disabled {
+		if _, err := cfg.AirPlay.receiverConfig(); err != nil {
+			return cfg, err
+		}
 	}
-	if _, err := bridge.CompileRouting(cfg.Routing); err != nil {
-		return cfg, err
+	if !skipRuntimeValidation {
+		if _, err := bridge.CompileRouting(cfg.Routing); err != nil {
+			return cfg, err
+		}
 	}
 	return cfg, nil
 }

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -516,9 +517,22 @@ func writeDiagnosticError(w http.ResponseWriter, status int, message string) {
 	writeDiagnosticJSON(w, status, map[string]string{"error": message})
 }
 
+var diagnosticJSONBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 1024))
+	},
+}
+
 func writeDiagnosticJSON(w http.ResponseWriter, status int, value any) {
-	var body bytes.Buffer
-	if err := json.MarshalWrite(&body, value, jsontext.EscapeForHTML(true)); err != nil {
+	body := diagnosticJSONBufPool.Get().(*bytes.Buffer)
+	body.Reset()
+	defer func() {
+		if body.Cap() <= 64<<10 {
+			body.Reset()
+			diagnosticJSONBufPool.Put(body)
+		}
+	}()
+	if err := json.MarshalWrite(body, value, jsontext.EscapeForHTML(true)); err != nil {
 		status = http.StatusInternalServerError
 		body.Reset()
 		body.WriteString(`{"error":"Cannot encode response"}`)

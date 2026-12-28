@@ -39,13 +39,21 @@ func (c *airPlayConfig) defaults() {
 	}
 }
 
-func (c airPlayConfig) receiverConfig() (airplay.Config, error) {
+func (c airPlayConfig) buildConfig() (airplay.Config, error) {
 	cfg := airplay.Config{Name: c.Name, Interface: c.Interface, ListenAddress: c.ListenAddress, DataDir: c.DataDir, Aplay: c.Aplay, Device: c.Device, InitialVolumeDB: c.InitialVolumeDB, Logger: slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo)}
 	if c.OutputDelayMS != nil {
 		if *c.OutputDelayMS < 0 || *c.OutputDelayMS > 5000 {
 			return cfg, errors.New("airplay.output_delay_ms must be between 0 and 5000")
 		}
 		cfg.OutputDelay = new(time.Duration(*c.OutputDelayMS) * time.Millisecond)
+	}
+	return cfg, nil
+}
+
+func (c airPlayConfig) receiverConfig() (airplay.Config, error) {
+	cfg, err := c.buildConfig()
+	if err != nil {
+		return cfg, err
 	}
 	if !c.Disabled {
 		if _, err := airplay.New(cfg); err != nil {
@@ -72,13 +80,13 @@ func newAirPlayControl(app context.Context, cfg airPlayConfig) (*airPlayControl,
 	if cfg.Disabled {
 		return nil, nil
 	}
-	options, err := cfg.receiverConfig()
+	options, err := cfg.buildConfig()
 	if err != nil {
 		return nil, err
 	}
 	receiver, err := airplay.New(options)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid airplay settings: %w", err)
 	}
 	return &airPlayControl{receiver: receiver, app: app}, nil
 }

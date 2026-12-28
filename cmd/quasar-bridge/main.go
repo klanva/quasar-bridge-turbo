@@ -36,6 +36,70 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/yandex"
 )
 
+// asyncWriter decouples slog output from slow UBIFS NAND stderr writes so log
+// I/O never stalls the WebSocket pump. When the channel is full, newest records
+// are dropped without blocking.
+type asyncWriter struct {
+	dst    io.Writer
+	ch     chan []byte
+	done   chan struct{}
+	mu     sync.Mutex
+	closed bool
+}
+
+func newAsyncWriter(dst io.Writer, capacity int) *asyncWriter {
+	if capacity <= 0 {
+		capacity = 128
+	}
+	w := &asyncWriter{
+		dst:  dst,
+		ch:   make(chan []byte, capacity),
+		done: make(chan struct{}),
+	}
+	go func() {
+		defer close(w.done)
+		for buf := range w.ch {
+			_, _ = w.dst.Write(buf)
+		}
+	}()
+	return w
+}
+
+func (w *asyncWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	cp := make([]byte, len(p))
+	copy(cp, p)
+	w.mu.Lock()
+	if !w.closed {
+		select {
+		case w.ch <- cp:
+		default:
+		}
+	}
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *asyncWriter) Close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closed = true
+	close(w.ch)
+	w.mu.Unlock()
+	timer := time.NewTimer(250 * time.Millisecond)
+	select {
+	case <-w.done:
+		timer.Stop()
+	case <-timer.C:
+	}
+	return nil
+}
+
 func main() {
 	version := flag.Bool("v", false, "print version and exit")
 	path := flag.String("config", "config.json", "configuration file")
@@ -88,12 +152,6 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(io.MultiWriter(os.Stderr, diagnosticLogs), nil))
 	slog.SetDefault(logger)
 	slog.Info("quasar-bridge starting", "version", update.Version)
-	cfg, err := readConfigForCommand(*path, *listModels || *chatGPTAuth != "")
-	if err != nil {
-		slog.Error("configuration rejected", "error", err)
-		os.Exit(1)
-	}
-
 	diagnostics := 0
 	if *query != "" {
 		diagnostics++
@@ -122,6 +180,12 @@ func main() {
 	if diagnostics > 1 {
 		slog.Error("diagnostic flags are mutually exclusive")
 		os.Exit(2)
+	}
+	willRunEngine := !*validate && !*checkMCP && !*probeCompat && !*listModels && *chatGPTAuth == ""
+	cfg, err := readConfigForStartup(*path, *listModels || *chatGPTAuth != "", willRunEngine)
+	if err != nil {
+		slog.Error("configuration rejected", "error", err)
+		os.Exit(1)
 	}
 	if *validate {
 		fmt.Println("configuration is valid")
@@ -176,6 +240,11 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	if diagnostics == 0 {
+		asyncStderr := newAsyncWriter(os.Stderr, 128)
+		defer asyncStderr.Close()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(io.MultiWriter(asyncStderr, diagnosticLogs), nil)))
 	}
 	var clientCount, serverCount atomic.Int64
 	subscriptions := new(bridge.SubscriptionMonitor)
@@ -429,6 +498,7 @@ func main() {
 		var chatGPTStore *chatgpt.Store
 		if cfg.LLMAPI == "chatgpt" {
 			chatGPTStore = &chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: lc.HTTP}
+			chatGPTStore.StartRefresher(ctx)
 		}
 
 		if prewarmURL != "" || chatGPTStore != nil {

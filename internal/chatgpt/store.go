@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/http2"
 )
 
 const (
@@ -45,21 +47,40 @@ type tokenCacheEntry struct {
 	cachedModTime time.Time
 	cachedSize    int64
 	cachedValid   bool
+	lastStat      time.Time
 	bgRefreshing  bool
+	lockSem       chan struct{}
 }
 
 var (
 	storeCacheMu sync.RWMutex
 	storeCaches  = map[string]*tokenCacheEntry{}
+
+	statCacheTTL         = 5 * time.Second
+	proactiveRefreshLead = 10 * time.Minute
+	proactiveMinWait     = 30 * time.Second
+	proactiveMaxBackoff  = 10 * time.Minute
 )
 
 func tokenCacheFor(path string) *tokenCacheEntry {
 	e := storeCaches[path]
 	if e == nil {
-		e = &tokenCacheEntry{}
+		e = &tokenCacheEntry{lockSem: make(chan struct{}, 1)}
 		storeCaches[path] = e
 	}
 	return e
+}
+
+func (s *Store) lockInProc(ctx context.Context, path string) (func(), error) {
+	storeCacheMu.Lock()
+	sem := tokenCacheFor(path).lockSem
+	storeCacheMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("ChatGPT credential lock: %w", ctx.Err())
+	}
 }
 
 type credentials struct {
@@ -152,7 +173,11 @@ func (s *Store) save(c credentials) error {
 	if err != nil || closeErr != nil || os.Rename(temporary, path) != nil {
 		return errors.New("cannot save ChatGPT credentials")
 	}
-	s.invalidateCache()
+	if c.signedIn() {
+		s.updateCache(path, c)
+	} else {
+		s.invalidateCache()
+	}
 	return nil
 }
 
@@ -169,6 +194,7 @@ func (s *Store) invalidateCache() {
 	storeCacheMu.Lock()
 	if e := storeCaches[path]; e != nil {
 		e.cachedValid = false
+		e.lastStat = time.Time{}
 	}
 	storeCacheMu.Unlock()
 }
@@ -187,6 +213,7 @@ func (s *Store) updateCache(path string, c credentials) {
 	e.cachedModTime = modTime
 	e.cachedSize = size
 	e.cachedValid = true
+	e.lastStat = time.Time{}
 	storeCacheMu.Unlock()
 }
 
@@ -203,13 +230,22 @@ func (s *Store) tryCachedToken(account *Status) (token string, ok bool, triggerR
 	}
 	cachedModTime := e.cachedModTime
 	cachedSize := e.cachedSize
+	lastStat := e.lastStat
 	c := e.cached
 	bgRefreshing := e.bgRefreshing
 	storeCacheMu.RUnlock()
 
-	modTime, size, statOK := statPrivate(path)
-	if !statOK || !cachedModTime.Equal(modTime) || cachedSize != size {
-		return "", false, false
+	now := time.Now()
+	if lastStat.IsZero() || now.Sub(lastStat) > statCacheTTL {
+		modTime, size, statOK := statPrivate(path)
+		if !statOK || !cachedModTime.Equal(modTime) || cachedSize != size {
+			return "", false, false
+		}
+		storeCacheMu.Lock()
+		if cur := storeCaches[path]; cur != nil && cur.cachedValid && cur.cachedModTime.Equal(modTime) && cur.cachedSize == size {
+			cur.lastStat = now
+		}
+		storeCacheMu.Unlock()
 	}
 	if !c.signedIn() {
 		return "", false, false
@@ -272,6 +308,73 @@ func (s *Store) Token(ctx context.Context) (string, error) {
 	return s.TokenForAccount(ctx, nil)
 }
 
+// ForceRefresh rotates credentials after the server rejects rejectedToken
+// (e.g. HTTP 401). Under lock, if another goroutine or process already rotated
+// past rejectedToken and the loaded token is not near expiry, it returns the
+// newer token without issuing a duplicate refresh.
+func (s *Store) ForceRefresh(ctx context.Context, rejectedToken string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.invalidateCache()
+	return s.refreshLocked(ctx, nil, time.Minute, rejectedToken, true)
+}
+
+// StartRefresher loads and warms the token immediately, then sleeps on a single
+// timer until ExpiresAt - 10m (with bounded backoff on error) so wake-up turns
+// incur zero OAuth latency.
+func (s *Store) StartRefresher(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		backoff := proactiveMinWait
+		var timer *time.Timer
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			stepCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			_, expiresAt, err := s.refreshLockedWithExpiry(stepCtx, nil, proactiveRefreshLead, "", false)
+			cancel()
+
+			var wait time.Duration
+			if err == nil {
+				backoff = proactiveMinWait
+				wait = time.Until(expiresAt) - proactiveRefreshLead
+				if wait < proactiveMinWait {
+					wait = proactiveMinWait
+				}
+			} else {
+				wait = backoff
+				backoff *= 2
+				if backoff > proactiveMaxBackoff {
+					backoff = proactiveMaxBackoff
+				}
+			}
+
+			if timer == nil {
+				timer = time.NewTimer(wait)
+			} else {
+				timer.Reset(wait)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+}
+
 // WarmToken triggers a non-blocking background token load/refresh when the
 // cached credential is missing, expired, or within 10 minutes of expiry.
 // Calling it on wake/connect hides OAuth round-trips behind user speech.
@@ -309,7 +412,7 @@ func (s *Store) WarmToken(ctx context.Context) {
 		}
 		bgCtx, cancel := context.WithTimeout(parent, 15*time.Second)
 		defer cancel()
-		_, _ = s.refreshLocked(bgCtx, nil, 10*time.Minute)
+		_, _ = s.refreshLocked(bgCtx, nil, 10*time.Minute, "", false)
 	}()
 }
 
@@ -337,35 +440,44 @@ func (s *Store) TokenForAccount(ctx context.Context, account *Status) (string, e
 				}()
 				bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				_, _ = s.refreshLocked(bgCtx, accountCopy, 10*time.Minute)
+				_, _ = s.refreshLocked(bgCtx, accountCopy, 10*time.Minute, "", false)
 			}()
 		}
 		return tok, nil
 	}
-	return s.refreshLocked(ctx, account, time.Minute)
+	return s.refreshLocked(ctx, account, time.Minute, "", false)
 }
 
-func (s *Store) refreshLocked(ctx context.Context, account *Status, threshold time.Duration) (string, error) {
+func (s *Store) refreshLocked(ctx context.Context, account *Status, threshold time.Duration, rejectedToken string, force bool) (string, error) {
+	tok, _, err := s.refreshLockedWithExpiry(ctx, account, threshold, rejectedToken, force)
+	return tok, err
+}
+
+func (s *Store) refreshLockedWithExpiry(ctx context.Context, account *Status, threshold time.Duration, rejectedToken string, force bool) (string, time.Time, error) {
 	unlock, err := s.lock(ctx)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	defer unlock()
 	c, err := s.load()
 	if errors.Is(err, os.ErrNotExist) || (err == nil && !c.signedIn()) {
 		s.invalidateCache()
-		return "", errors.New("ChatGPT is not signed in; run -chatgpt-auth login")
+		return "", time.Time{}, errors.New("ChatGPT is not signed in; run -chatgpt-auth login")
 	}
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	if account != nil && (account.Subject != c.Subject || account.ClientID != c.ClientID) {
-		return "", errors.New("ChatGPT account changed")
+		return "", time.Time{}, errors.New("ChatGPT account changed")
 	}
 	path, _ := s.filename()
-	if time.Until(c.ExpiresAt) > threshold {
+	if !force && time.Until(c.ExpiresAt) > threshold {
 		s.updateCache(path, c)
-		return c.AccessToken, nil
+		return c.AccessToken, c.ExpiresAt, nil
+	}
+	if force && rejectedToken != "" && c.AccessToken != rejectedToken && time.Until(c.ExpiresAt) > threshold {
+		s.updateCache(path, c)
+		return c.AccessToken, c.ExpiresAt, nil
 	}
 	form := url.Values{"grant_type": {"refresh_token"}, "client_id": {c.ClientID}, "refresh_token": {c.RefreshToken}, "resource": {resource}}
 	token, err := s.exchange(ctx, form)
@@ -373,11 +485,11 @@ func (s *Store) refreshLocked(ctx context.Context, account *Status, threshold ti
 		if oauth, ok := errors.AsType[*oauthError](err); ok && oauth.terminalRefresh() {
 			c.clearTokens()
 			if saveErr := s.save(c); saveErr != nil {
-				return "", saveErr
+				return "", time.Time{}, saveErr
 			}
-			return "", errors.New("ChatGPT session expired or was revoked; run -chatgpt-auth login")
+			return "", time.Time{}, errors.New("ChatGPT session expired or was revoked; run -chatgpt-auth login")
 		}
-		return "", err
+		return "", time.Time{}, err
 	}
 	if token.Scope == "" {
 		token.Scope = c.Scope
@@ -386,13 +498,12 @@ func (s *Store) refreshLocked(ctx context.Context, account *Status, threshold ti
 	c.ExpiresAt = time.Now().UTC().Add(time.Duration(token.ExpiresIn) * time.Second)
 	// A refreshed ID token is not used as identity until validated during sign-in.
 	if err := s.save(c); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	if !hasPlanScope(token.Scope) {
-		return "", errors.New("ChatGPT plan permission is missing; run -chatgpt-auth login")
+		return "", time.Time{}, errors.New("ChatGPT plan permission is missing; run -chatgpt-auth login")
 	}
-	s.updateCache(path, c)
-	return c.AccessToken, nil
+	return c.AccessToken, c.ExpiresAt, nil
 }
 
 func (s *Store) httpClient() *http.Client {
@@ -466,18 +577,55 @@ func authorizationTransportError(err error) error {
 	return errors.New(prefix + ": " + reason)
 }
 
+func isTransientExchangeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	if _, ok := errors.AsType[http2.GoAwayError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[http2.StreamError](err); ok {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "http2: client conn is closed") ||
+		strings.Contains(msg, "http2: client conn not usable") ||
+		strings.Contains(msg, "http2: client connection lost") ||
+		strings.Contains(msg, "http2: client connection force closed") ||
+		strings.Contains(msg, "http2: server sent GOAWAY") ||
+		strings.Contains(msg, "http2: server closed idle connection") ||
+		strings.Contains(msg, "connection reset by peer")
+}
+
 func (s *Store) exchange(ctx context.Context, form url.Values) (tokenResponse, error) {
 	endpoint := s.tokenURL
 	if endpoint == "" {
 		endpoint = issuer + "/api/accounts/oauth/token"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return tokenResponse{}, errors.New("invalid ChatGPT authorization endpoint")
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := s.httpClient().Do(req)
-	if err != nil {
+	encoded := form.Encode()
+	hc := s.httpClient()
+	var resp *http.Response
+	for attempt := range 2 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(encoded))
+		if err != nil {
+			return tokenResponse{}, errors.New("invalid ChatGPT authorization endpoint")
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err = hc.Do(req)
+		if err == nil {
+			break
+		}
+		if attempt == 0 && ctx.Err() == nil && isTransientExchangeErr(err) {
+			continue
+		}
 		if ctx.Err() != nil {
 			return tokenResponse{}, fmt.Errorf("ChatGPT authorization: %w", ctx.Err())
 		}

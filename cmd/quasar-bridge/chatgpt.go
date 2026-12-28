@@ -35,6 +35,7 @@ func newLLMClient(cfg config, apiKey string) *llm.Client {
 		store := &chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: hc}
 		c.AccessToken = store.Token
 		c.OnUnauthorized = store.InvalidateCache
+		c.ForceRefreshToken = store.ForceRefresh
 		c.APIKey = ""
 	}
 	return c

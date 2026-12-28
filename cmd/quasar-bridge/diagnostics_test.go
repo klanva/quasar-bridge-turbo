@@ -10,7 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/skrashevich/quasar-bridge/internal/bridge"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
@@ -246,5 +248,95 @@ func TestDiagnosticsTuningEndpoint(t *testing.T) {
 	}
 	if tuning.StreamingTTS.Load() || !tuning.SmartWebSearch.Load() || !tuning.AutoWhisper.Load() {
 		t.Fatalf("tuning flags not updated cleanly: stream=%v ws=%v whisper=%v", tuning.StreamingTTS.Load(), tuning.SmartWebSearch.Load(), tuning.AutoWhisper.Load())
+	}
+}
+
+func TestDiagnosticsLogsIdleShortCircuitsWithoutAirPlayStatus(t *testing.T) {
+	l := newDiagnosticLog(1024)
+	_, _ = l.Write([]byte("line1\n"))
+	var statusCalls atomic.Int32
+	mux := http.NewServeMux()
+	registerDiagnostics(mux, l, func() map[string]any {
+		statusCalls.Add(1)
+		return map[string]any{"enabled": true, "state": "stopped"}
+	})
+
+	firstResp := diagnosticRequest(mux, "/diagnostics/logs")
+	var first diagnosticSnapshot
+	if err := json.Unmarshal(firstResp.Body.Bytes(), &first); err != nil || firstResp.Code != http.StatusOK {
+		t.Fatalf("first: %d %s %v", firstResp.Code, firstResp.Body, err)
+	}
+	if statusCalls.Load() != 1 {
+		t.Fatalf("expected 1 status call on initial load, got %d", statusCalls.Load())
+	}
+
+	// Idle poll with matching run & cursor must skip status() (airPlayHealth).
+	idleResp := diagnosticRequest(mux, "/diagnostics/logs?run="+first.Run+"&after="+strconv.FormatInt(first.Cursor, 10))
+	var idle diagnosticSnapshot
+	if err := json.Unmarshal(idleResp.Body.Bytes(), &idle); err != nil || idleResp.Code != http.StatusOK {
+		t.Fatalf("idle: %d %s %v", idleResp.Code, idleResp.Body, err)
+	}
+	if idle.Reset || idle.Text != "" || idle.Cursor != first.Cursor || idle.Run != first.Run {
+		t.Fatalf("unexpected idle snapshot: %+v", idle)
+	}
+	if statusCalls.Load() != 1 {
+		t.Fatalf("idle poll called status() %d times, want 0 additional calls", statusCalls.Load()-1)
+	}
+}
+
+func TestDiagnosticsStaticAssetsHaveETagAnd304(t *testing.T) {
+	mux := http.NewServeMux()
+	registerDiagnostics(mux, newDiagnosticLog(1024), func() map[string]any { return nil })
+
+	first := diagnosticRequest(mux, "/diagnostics/app.js")
+	etag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || etag == "" || first.Header().Get("Last-Modified") == "" || first.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("missing ETag/Last-Modified/no-cache: code=%d headers=%v", first.Code, first.Header())
+	}
+
+	req := httptest.NewRequest("GET", "http://localhost:18443/diagnostics/app.js", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("If-None-Match", etag)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusNotModified || w.Body.Len() != 0 {
+		t.Fatalf("expected 304 Not Modified, got %d len=%d", w.Code, w.Body.Len())
+	}
+}
+
+type blockingWriter struct {
+	block chan struct{}
+	mu    sync.Mutex
+	buf   bytes.Buffer
+}
+
+func (b *blockingWriter) Write(p []byte) (int, error) {
+	<-b.block
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func TestAsyncWriterNonBlockingAndDrains(t *testing.T) {
+	dst := &blockingWriter{block: make(chan struct{})}
+	w := newAsyncWriter(dst, 4)
+
+	start := time.Now()
+	for range 32 {
+		if _, err := w.Write([]byte("record\n")); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+	}
+	if time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("asyncWriter blocked on full channel: %v", time.Since(start))
+	}
+	close(dst.block)
+	_ = w.Close()
+
+	dst.mu.Lock()
+	got := dst.buf.String()
+	dst.mu.Unlock()
+	if !strings.Contains(got, "record\n") {
+		t.Fatalf("expected drained records, got %q", got)
 	}
 }
