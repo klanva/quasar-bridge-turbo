@@ -315,7 +315,6 @@ type nativeRequest struct {
 	audioInput                      []byte
 	audioInputDone                  bool
 	inputWhisper                    bool
-	whisperEarlyDone                bool
 	whisperDone                     chan struct{}
 	musicPlaying                    bool
 	streaming                       bool
@@ -1673,31 +1672,14 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				audioInput = nil
 				return
 			}
-			n.mu.Lock()
-			existingDone := p.whisperDone
-			earlyReady := p.whisperEarlyDone
-			n.mu.Unlock()
-			if existingDone != nil {
-				select {
-				case <-existingDone:
-					n.mu.Lock()
-					earlyReady = p.whisperEarlyDone
-					n.mu.Unlock()
-				default:
-					// Early mic-capture whisper is already decoding in flight; reuse it
-					// rather than spawning a second concurrent Opus decode.
-					audioInput = nil
-					return
-				}
-			}
-			if existingDone != nil && (earlyReady || len(audioInput) <= earlyWhisperThresholdBytes) {
-				audioInput = nil
-				return
-			}
 			rawAudio := audioInput
 			audioInput = nil
 			done := make(chan struct{})
 			n.mu.Lock()
+			if p.whisperDone != nil {
+				n.mu.Unlock()
+				return
+			}
 			p.whisperDone = done
 			n.mu.Unlock()
 			n.wg.Go(func() {
@@ -2399,34 +2381,21 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 	preID := newID()
 	spec.preTTSID = preID
 	n.tts[preID] = p
-	whisperDone := p.whisperDone
-	earlyReady := p.whisperEarlyDone
 	whisper := p.inputWhisper
 	var audioSnap []byte
-	if whisperDone == nil && n.autoWhisperEnabled() && len(p.audioInput) > 0 {
+	if n.autoWhisperEnabled() && len(p.audioInput) > 0 {
 		audioSnap = append([]byte(nil), p.audioInput...)
 	}
 	n.mu.Unlock()
 
 	n.wg.Go(func() {
 		w := whisper
-		checked := earlyReady
-		if whisperDone != nil {
-			select {
-			case <-whisperDone:
-				n.mu.Lock()
-				w = p.inputWhisper
-				checked = true
-				n.mu.Unlock()
-			case <-spec.ctx.Done():
-				return
-			case <-time.After(15 * time.Millisecond):
-			}
-		} else if len(audioSnap) > 0 {
+		checked := false
+		if len(audioSnap) > 0 {
 			if pcm, err := decodeWhisperOpus(audioSnap); err == nil {
 				w = acousticWhisper(pcm).Whisper
+				checked = true
 			}
-			checked = true
 		}
 		if checked {
 			n.mu.Lock()

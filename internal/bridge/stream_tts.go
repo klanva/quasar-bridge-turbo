@@ -476,8 +476,7 @@ func (n *Native) abortOpenStream(p *nativeRequest) {
 }
 
 // waitWhisperReady waits for parallel acoustic whisper detection if active.
-// On real turns whisper finishes while the user speaks or while LLM thinks (0ms wait);
-// a 250ms ceiling prevents false misses under heavy CPU load or -race testing.
+// On real turns whisper runs in parallel with routing/LLM latency (~0ms wait).
 func (n *Native) waitWhisperReady(p *nativeRequest) {
 	n.mu.Lock()
 	done := p.whisperDone
@@ -488,7 +487,6 @@ func (n *Native) waitWhisperReady(p *nativeRequest) {
 	select {
 	case <-done:
 	case <-p.ctx.Done():
-	case <-time.After(250 * time.Millisecond):
 	}
 }
 
