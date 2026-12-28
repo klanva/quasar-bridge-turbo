@@ -556,11 +556,14 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 		p.ttsInFlight = true
 		ready := make(chan struct{})
 		p.streamReady = ready
+		firstSent := make(chan struct{})
+		p.firstTTSSent = firstSent
 		n.tts[ttsID] = p
 		gated := p.gated
 		n.mu.Unlock()
 
 		n.wg.Go(func() {
+			defer close(firstSent)
 			// Fire WAN sendCancel concurrently with loopback sendDeferredStart +
 			// deferredPart while guaranteeing sendCancel completes before sendTtsGenerate on n.up.
 			var cancelErrCh chan error
@@ -658,12 +661,10 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 				nextID := newID()
 				p.nextTTSID = nextID
 				n.tts[nextID] = p
-				whisper := p.inputWhisper
+				firstSent := p.firstTTSSent
 				n.mu.Unlock()
 				n.wg.Go(func() {
-					if err := n.sendTtsGenerate(p.ctx, nextID, chunk, whisper); err != nil {
-						p.clearNextTTS(n, nextID)
-					}
+					n.sendNextTTSAfterFirst(p, firstSent, nextID, chunk)
 				})
 				return
 			}
@@ -679,20 +680,10 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 					nextID := newID()
 					p.nextTTSID = nextID
 					n.tts[nextID] = p
-					whisper := p.inputWhisper
-					ready := p.streamReady
+					firstSent := p.firstTTSSent
 					n.mu.Unlock()
 					n.wg.Go(func() {
-						if ready != nil {
-							select {
-							case <-ready:
-							case <-p.ctx.Done():
-								return
-							}
-						}
-						if err := n.sendTtsGenerate(p.ctx, nextID, merged, whisper); err != nil {
-							p.clearNextTTS(n, nextID)
-						}
+						n.sendNextTTSAfterFirst(p, firstSent, nextID, merged)
 					})
 					return
 				}
@@ -708,8 +699,8 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 	p.ttsID = ttsID
 	p.ttsInFlight = true
 	n.tts[ttsID] = p
-	whisper := p.inputWhisper
 	ready := p.streamReady
+	firstSent := p.firstTTSSent
 	n.mu.Unlock()
 	n.wg.Go(func() {
 		if ready != nil {
@@ -719,12 +710,47 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 				return
 			}
 		}
+		if firstSent != nil {
+			select {
+			case <-firstSent:
+			case <-p.ctx.Done():
+				return
+			}
+		}
+		n.mu.Lock()
+		canceled := p.canceled || p.ctx.Err() != nil
+		whisper := p.inputWhisper
+		n.mu.Unlock()
+		if canceled {
+			return
+		}
 		if err := n.sendTtsGenerate(p.ctx, ttsID, chunk, whisper); err != nil {
 			p.cancel()
 			return
 		}
 		n.armTTSWatchdog(p, ttsID, chunk, whisper)
 	})
+}
+
+func (n *Native) sendNextTTSAfterFirst(p *nativeRequest, firstSent <-chan struct{}, nextID, text string) {
+	if firstSent != nil {
+		select {
+		case <-firstSent:
+		case <-p.ctx.Done():
+			p.clearNextTTS(n, nextID)
+			return
+		}
+	}
+	n.mu.Lock()
+	if p.canceled || p.ctx.Err() != nil || p.nextTTSID != nextID {
+		n.mu.Unlock()
+		return
+	}
+	whisper := p.inputWhisper
+	n.mu.Unlock()
+	if err := n.sendTtsGenerate(p.ctx, nextID, text, whisper); err != nil {
+		p.clearNextTTS(n, nextID)
+	}
 }
 
 // finishEarlyStream finalizes a turn whose first sentence(s) already streamed to TTS.
@@ -764,13 +790,11 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 				nextID := newID()
 				p.nextTTSID = nextID
 				n.tts[nextID] = p
-				whisper := p.inputWhisper
+				firstSent := p.firstTTSSent
 				n.mu.Unlock()
 				n.serverMu.Unlock()
 				n.wg.Go(func() {
-					if err := n.sendTtsGenerate(p.ctx, nextID, nextText, whisper); err != nil {
-						p.clearNextTTS(n, nextID)
-					}
+					n.sendNextTTSAfterFirst(p, firstSent, nextID, nextText)
 				})
 				return n.deferredPart(p, text, voice, true)
 			}
@@ -803,13 +827,11 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 		nextID := newID()
 		p.nextTTSID = nextID
 		n.tts[nextID] = p
-		whisper := p.inputWhisper
+		firstSent := p.firstTTSSent
 		n.mu.Unlock()
 		n.serverMu.Unlock()
 		n.wg.Go(func() {
-			if err := n.sendTtsGenerate(p.ctx, nextID, merged, whisper); err != nil {
-				p.clearNextTTS(n, nextID)
-			}
+			n.sendNextTTSAfterFirst(p, firstSent, nextID, merged)
 		})
 		return n.deferredPart(p, text, voice, true)
 	}

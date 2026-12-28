@@ -357,6 +357,7 @@ type nativeRequest struct {
 	audioWaitGen                    uint64
 	progressAudioDone               chan struct{}
 	streamReady                     chan struct{}
+	firstTTSSent                    chan struct{}
 	earlyStream                     bool
 	firstDeltaSeen                  atomic.Bool
 	ttsInFlight                     bool
