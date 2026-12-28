@@ -609,3 +609,133 @@ func TestTTSWatchdogRetriesStalledTtsGenerateOnce(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestSpeculativePreTTSPipelinesChunk2BeforeEndOfUtt(t *testing.T) {
+	up := make(chan wire.Frame, 32)
+	down := make(chan wire.Frame, 64)
+	engine := &Engine{LLM: completionFunc(func(ctx context.Context, _ []llm.Message, _ bool) (string, error) {
+		if onDelta := llm.TextDeltaForTest(ctx); onDelta != nil {
+			onDelta("Первое предложение готово. ")
+			onDelta("Второе предложение тоже синтезируется заранее.")
+		}
+		if onDone := llm.TextDoneForTest(ctx); onDone != nil {
+			onDone()
+		}
+		return "Первое предложение готово. Второе предложение тоже синтезируется заранее.", nil
+	})}
+	cfg := DefaultRoutingConfig()
+	cfg.Rules = nil
+	cfg.DefaultRoute = "llm"
+	if err := engine.SetRouting(cfg); err != nil {
+		t.Fatal(err)
+	}
+	n := NewNative(t.Context(), func(_ context.Context, _ websocket.MessageType, data []byte) error {
+		up <- wire.Decode(data, wire.ClientToServer)
+		return nil
+	}, func(_ context.Context, _ websocket.MessageType, data []byte) error {
+		down <- decodeServerFrame(websocket.MessageBinary, data)
+		return nil
+	}, engine)
+	defer n.Close()
+	n.StreamingTTS = true
+	n.SpeculativeASR = true
+	n.SpeculativeIdleDelay = 15 * time.Millisecond
+
+	voiceIn := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "spec-chunk2-req"},
+		Event: &client.TClientMessage_TEvent_VoiceInput{VoiceInput: &request.TAliceRequestProto{
+			Header:  &request.TAliceRequestProto_THeader{RequestId: new("app-spec-chunk2")},
+			Request: &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Type: new(common.EEventType_voice_input)}},
+		}},
+	}}}
+	voiceBytes, err := (wire.Frame{Client: voiceIn, Prefix: []byte("AAPI")}).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Client(t.Context(), websocket.MessageBinary, voiceBytes); err != nil {
+		t.Fatal(err)
+	}
+	<-up // gated VoiceInput
+
+	partial := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "asr-c2-1", RefMessageId: "spec-chunk2-req"},
+		Event: &server.TServerMessage_TEvent_AsrResult{AsrResult: &asr.TAsrResult{
+			ResponseCode: new(recognition.EAsrResponseCode_OK),
+			EndOfUtt:     new(false),
+			Recognition:  []*recognition.TAsrRecognition{{Normalized: new("объясни коротко что такое кэш")}},
+		}},
+	}}}
+	if err := n.Server(t.Context(), websocket.MessageBinary, aa(partial)); err != nil {
+		t.Fatal(err)
+	}
+	<-down
+
+	// Chunk 1 pre-TTS arrives before EndOfUtt.
+	var chunk1ID string
+	select {
+	case f := <-up:
+		if f.Kind() != "TtsGenerate" {
+			t.Fatalf("expected chunk 1 pre-TTS, got %s", f.Kind())
+		}
+		chunk1ID = f.Client.GetEvent().GetHeader().GetMessageId()
+	case <-time.After(2 * time.Second):
+		t.Fatal("chunk 1 pre-TTS did not launch")
+	}
+
+	// Complete chunk 1 TTS before EndOfUtt -> must immediately launch chunk 2 pre-TTS!
+	feedSpeech(t, n, chunk1ID, 195, false)
+
+	var chunk2ID string
+	select {
+	case f := <-up:
+		if f.Kind() != "TtsGenerate" {
+			t.Fatalf("expected pipelined chunk 2 pre-TTS before EndOfUtt, got %s", f.Kind())
+		}
+		chunk2ID = f.Client.GetEvent().GetHeader().GetMessageId()
+		if !strings.Contains(f.Client.GetEvent().GetTtsGenerate().GetText(), "Второе предложение") {
+			t.Fatalf("unexpected chunk 2 text: %q", f.Client.GetEvent().GetTtsGenerate().GetText())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("chunk 2 pre-TTS did not launch before EndOfUtt")
+	}
+
+	// Complete chunk 2 TTS before EndOfUtt too.
+	feedSpeech(t, n, chunk2ID, 197, false)
+
+	// Confirm EndOfUtt -> both chunks must splice onto stream 195 with 0 extra TtsGenerate calls.
+	finalASR := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "asr-c2-2", RefMessageId: "spec-chunk2-req"},
+		Event: &server.TServerMessage_TEvent_AsrResult{AsrResult: &asr.TAsrResult{
+			ResponseCode: new(recognition.EAsrResponseCode_OK),
+			EndOfUtt:     new(true),
+			Recognition:  []*recognition.TAsrRecognition{{Normalized: new("объясни коротко что такое кэш")}},
+		}},
+	}}}
+	if err := n.Server(t.Context(), websocket.MessageBinary, aa(finalASR)); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawSpeak, sawAudio, sawClose bool
+	deadline := time.After(2 * time.Second)
+	for !(sawSpeak && sawAudio && sawClose) {
+		select {
+		case f := <-down:
+			if f.Server == nil && len(f.Raw) > 4 && binary.BigEndian.Uint32(f.Raw[:4]) == 195 {
+				sawAudio = true
+			} else if f.Server != nil && f.Server.GetEvent().GetTtsSpeak() != nil {
+				sawSpeak = true
+			} else if f.Server != nil && f.Server.GetStreamControl().GetClose() != nil {
+				sawClose = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for spliced chunk1+chunk2 delivery: speak=%v audio=%v close=%v", sawSpeak, sawAudio, sawClose)
+		}
+	}
+	// Ensure no redundant 3rd TtsGenerate was issued after EndOfUtt.
+	for len(up) > 0 {
+		f := <-up
+		if f.Kind() == "TtsGenerate" {
+			t.Fatalf("unexpected extra TtsGenerate after chunk1+chunk2 pre-TTS: %q", f.Client.GetEvent().GetTtsGenerate().GetText())
+		}
+	}
+}

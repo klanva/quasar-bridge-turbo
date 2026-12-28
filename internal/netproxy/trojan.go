@@ -240,7 +240,7 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 	go func() {
 		defer wakeWarmActive.Store(false)
 		for attempt := range 2 {
-			timeout := 1200 * time.Millisecond
+			timeout := 450 * time.Millisecond
 			if attempt > 0 {
 				timeout = 4 * time.Second
 			}

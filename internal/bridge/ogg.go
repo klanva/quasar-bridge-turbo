@@ -60,9 +60,28 @@ func (o *oggSpeech) feedTo(out []byte, streamID uint32, withPrefix bool, b []byt
 	if len(s.buffer)+len(b) > 2<<20 {
 		return nil, errors.New("oversized Ogg input")
 	}
-	s.buffer = append(s.buffer, b...)
-	for len(s.buffer) >= 27 {
-		p := s.buffer
+	var src []byte
+	fromInput := false
+	if len(s.buffer) == 0 {
+		src = b
+		fromInput = true
+	} else {
+		s.buffer = append(s.buffer, b...)
+		src = s.buffer
+	}
+	initOut := func() {
+		if out != nil {
+			return
+		}
+		if withPrefix {
+			out = make([]byte, 4, 4+len(b)+64)
+			binary.BigEndian.PutUint32(out[:4], streamID)
+		} else {
+			out = make([]byte, 0, len(b)+64)
+		}
+	}
+	for len(src) >= 27 {
+		p := src
 		if string(p[:4]) != "OggS" || p[4] != 0 {
 			return nil, errors.New("invalid Ogg page")
 		}
@@ -123,10 +142,7 @@ func (o *oggSpeech) feedTo(out []byte, streamID uint32, withPrefix bool, b []byt
 				}
 				if len(o.head) == 0 {
 					o.head = bytes.Clone(packet)
-					if out == nil && withPrefix {
-						out = make([]byte, 4, 4+len(b)+64)
-						binary.BigEndian.PutUint32(out[:4], streamID)
-					}
+					initOut()
 					out = o.appendPage(out, packet, 2, 0)
 				} else if packet[9] != o.head[9] || !bytes.Equal(packet[18:], o.head[18:]) {
 					return nil, errors.New("incompatible Opus segments")
@@ -136,10 +152,7 @@ func (o *oggSpeech) feedTo(out []byte, streamID uint32, withPrefix bool, b []byt
 					return nil, errors.New("missing OpusTags")
 				}
 				if o.sequence == 1 {
-					if out == nil && withPrefix {
-						out = make([]byte, 4, 4+len(b)+64)
-						binary.BigEndian.PutUint32(out[:4], streamID)
-					}
+					initOut()
 					out = o.appendPage(out, packet, 0, 0)
 				}
 			default:
@@ -150,10 +163,7 @@ func (o *oggSpeech) feedTo(out []byte, streamID uint32, withPrefix bool, b []byt
 				if !s.discardAudio {
 					s.samples += samples
 					if o.hasPending {
-						if out == nil && withPrefix {
-							out = make([]byte, 4, 4+len(b)+64)
-							binary.BigEndian.PutUint32(out[:4], streamID)
-						}
+						initOut()
 						out = o.appendFlushPending(out, 0, 0)
 					}
 					o.pending = append(o.pending[:0], packet...)
@@ -170,10 +180,17 @@ func (o *oggSpeech) feedTo(out []byte, streamID uint32, withPrefix bool, b []byt
 				o.trim = s.samples - end
 			}
 		}
-		s.buffer = s.buffer[size:]
-		if len(s.buffer) == 0 {
-			s.buffer = s.buffer[:0]
+		src = src[size:]
+	}
+	if fromInput {
+		if len(src) > 0 {
+			s.buffer = append(s.buffer[:0], src...)
 		}
+	} else if len(src) == 0 {
+		s.buffer = s.buffer[:0]
+	} else if len(src) < len(s.buffer) {
+		n := copy(s.buffer, src)
+		s.buffer = s.buffer[:n]
 	}
 	return out, nil
 }

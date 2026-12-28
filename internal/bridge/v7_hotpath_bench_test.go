@@ -73,6 +73,69 @@ func BenchmarkRoutingPolicyMatchMiss(b *testing.B) {
 	}
 }
 
+func BenchmarkTurboRoutingPolicyMatchMiss(b *testing.B) {
+	cfg := DefaultRoutingConfig()
+	cfg.Rules = []RoutingRule{
+		{Name: "speaker_playback", Route: "yandex", Match: RoutingMatch{Regex: TurboSpeakerPlaybackPattern}},
+		{Name: "tts_whisper", Route: "yandex", Match: RoutingMatch{Regex: ttsNativeWhisperPattern}},
+		{Name: "yandex_actions", Route: "yandex", Match: RoutingMatch{Regex: TurboYandexActionsPattern}},
+		{Name: "yandex_now_playing", Route: "yandex", Match: RoutingMatch{Regex: TurboYandexNowPlayingPattern}},
+		{Name: "yandex_weather_and_utils", Route: "yandex", Match: RoutingMatch{Regex: TurboYandexWeatherUtilsPattern}},
+	}
+	policy, err := CompileRouting(cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const query = "Объясни пожалуйста простыми словами почему небо кажется синим днём"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, ok := policy.match(query, ""); ok {
+			b.Fatal("unexpected match")
+		}
+	}
+}
+
+func TestTurboRoutingPreFilterMatchesPositiveCases(t *testing.T) {
+	cfg := DefaultRoutingConfig()
+	cfg.Rules = []RoutingRule{
+		{Name: "speaker_playback", Route: "yandex", Match: RoutingMatch{Regex: TurboSpeakerPlaybackPattern}},
+		{Name: "yandex_actions", Route: "yandex", Match: RoutingMatch{Regex: TurboYandexActionsPattern}},
+		{Name: "yandex_now_playing", Route: "yandex", Match: RoutingMatch{Regex: TurboYandexNowPlayingPattern}},
+		{Name: "yandex_weather_and_utils", Route: "yandex", Match: RoutingMatch{Regex: TurboYandexWeatherUtilsPattern}},
+	}
+	policy, err := CompileRouting(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		query string
+		rule  string
+	}{
+		{"Алиса, поставь на паузу", "speaker_playback"},
+		{"следующий трек", "speaker_playback"},
+		{"помолчи", "speaker_playback"},
+		{"включи свет", "yandex_actions"},
+		{"орёл или решка", "yandex_actions"},
+		{"орел или решка", "yandex_actions"},
+		{"что сейчас играет", "yandex_now_playing"},
+		{"кто поёт эту песню", "yandex_now_playing"},
+		{"будет ли дождь сегодня", "yandex_weather_and_utils"},
+		{"сколько градусов на улице", "yandex_weather_and_utils"},
+		{"сколько сантиметров в дюйме", "yandex_weather_and_utils"},
+		{"курс доллара", "yandex_weather_and_utils"},
+	}
+	for _, tc := range cases {
+		d, ok := policy.match(tc.query, "")
+		if !ok || d.Rule != tc.rule {
+			t.Errorf("query %q: got (%+v, %v), want rule %q", tc.query, d, ok, tc.rule)
+		}
+	}
+	if _, ok := policy.match("Объясни почему небо синее", ""); ok {
+		t.Fatal("ordinary LLM query unexpectedly matched a Turbo Yandex rule")
+	}
+}
+
 func BenchmarkNeedsWebSearchMiss(b *testing.B) {
 	const query = "Объясни пожалуйста простыми словами почему небо кажется синим днём"
 	b.ReportAllocs()

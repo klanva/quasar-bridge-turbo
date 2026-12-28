@@ -434,7 +434,7 @@ func main() {
 		if prewarmURL != "" || chatGPTStore != nil {
 			proxy.OnConnect = func(c context.Context) {
 				if prewarmURL != "" {
-					netproxy.WarmOnWake(c, lc.HTTP, prewarmURL, 10*time.Second)
+					netproxy.WarmOnWake(c, lc.HTTP, prewarmURL, 25*time.Second)
 				}
 				if chatGPTStore != nil {
 					chatGPTStore.WarmToken(c)
@@ -452,7 +452,7 @@ func main() {
 			if prewarmURL != "" || chatGPTStore != nil {
 				n.OnVoiceWake = func() {
 					if prewarmURL != "" {
-						netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 10*time.Second)
+						netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 25*time.Second)
 					}
 					if chatGPTStore != nil {
 						chatGPTStore.WarmToken(ctx)

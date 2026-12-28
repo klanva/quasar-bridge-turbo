@@ -32,3 +32,19 @@ func TestGatePatchesOnlyApprovalAndPreservesDuplicateRequestFields(t *testing.T)
 		t.Fatal("approval flag not enabled")
 	}
 }
+
+func BenchmarkEnableApproval16KB(b *testing.B) {
+	h, _ := proto.Marshal(&header.TEventHeader{MessageId: "bench-patch"})
+	req := fieldBytes(nil, 13, make([]byte, 8192))
+	req = fieldBytes(req, 14, make([]byte, 8192))
+	event := fieldBytes(fieldBytes(nil, 1, h), 3, req)
+	raw := append([]byte("AAPI"), fieldBytes(nil, 1, event)...)
+	f := Decode(raw, ClientToServer)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := EnableApproval(f); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

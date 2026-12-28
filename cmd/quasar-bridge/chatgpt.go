@@ -25,15 +25,17 @@ func newLLMClient(cfg config, apiKey string) *llm.Client {
 		ChatParameters: cfg.LLMChatParameters,
 		HTTP:           hc,
 	}
+	if cfg.LLMAPI == "chatgpt" || cfg.LLMAPI == "responses" {
+		c.PromptCacheKey = "quasar-bridge-voice-v1"
+		c.TextVerbosity = "low"
+		c.SearchContextSize = "low"
+		c.WebSearchLocation = webSearchLocationFromEnv(cfg.AssistantTools.Timezone)
+	}
 	if cfg.LLMAPI == "chatgpt" {
 		store := &chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: hc}
 		c.AccessToken = store.Token
 		c.OnUnauthorized = store.InvalidateCache
 		c.APIKey = ""
-		c.PromptCacheKey = "quasar-bridge-voice-v1"
-		c.TextVerbosity = "low"
-		c.SearchContextSize = "low"
-		c.WebSearchLocation = webSearchLocationFromEnv(cfg.AssistantTools.Timezone)
 	}
 	return c
 }

@@ -86,15 +86,21 @@ type speculativeRun struct {
 	telemetry        llm.ResponseTelemetry
 
 	// Pre-synthesized TTS state (guarded by Native.mu).
-	preTTSID       string
-	preTTSStream   uint32
-	preTTSSpeak    *server.TServerMessage
-	preTTSBuf      [][]byte
-	preTTSBytes    int
-	preTTSClosed   bool
-	preTTSUsed     bool
-	whisperChecked bool
-	whisper        bool
+	preTTSID         string
+	preTTSStream     uint32
+	preTTSSpeak      *server.TServerMessage
+	preTTSBuf        [][]byte
+	preTTSBytes      int
+	preTTSClosed     bool
+	preTTSUsed       bool
+	preNextTTSID     string
+	preNextTTSStream uint32
+	preNextTTSBuf    [][]byte
+	preNextTTSBytes  int
+	preNextTTSReady  bool
+	preNextTTSClosed bool
+	whisperChecked   bool
+	whisper          bool
 
 	result Resolution
 	err    error
@@ -143,7 +149,7 @@ func (s *speculativeRun) abort() {
 	s.cancel()
 }
 
-func (s *speculativeRun) handleDeltaWithPreTTS(delta string, launchFirst func(string)) {
+func (s *speculativeRun) handleDeltaWithPreTTS(delta string, launchFirst func(string), onQueued func()) {
 	if delta == "" {
 		return
 	}
@@ -165,6 +171,7 @@ func (s *speculativeRun) handleDeltaWithPreTTS(delta string, launchFirst func(st
 	chunks := s.preSplitter.Feed(delta)
 	var firstChunk string
 	var liveChunks []string
+	queuedAdded := false
 	onChunk := s.onPreChunk
 	for _, c := range chunks {
 		if onChunk != nil {
@@ -174,18 +181,22 @@ func (s *speculativeRun) handleDeltaWithPreTTS(delta string, launchFirst func(st
 			firstChunk = c
 		} else {
 			s.preChunks = append(s.preChunks, c)
+			queuedAdded = true
 		}
 	}
 	s.deliveryMu.Unlock()
 	if firstChunk != "" && launchFirst != nil {
 		launchFirst(firstChunk)
 	}
+	if queuedAdded && onQueued != nil {
+		onQueued()
+	}
 	for _, c := range liveChunks {
 		onChunk(c)
 	}
 }
 
-func (s *speculativeRun) handleTextDone(launchFirst func(string)) {
+func (s *speculativeRun) handleTextDone(launchFirst func(string), onQueued func()) {
 	s.deliveryMu.Lock()
 	if s.preTextDone {
 		s.deliveryMu.Unlock()
@@ -203,12 +214,14 @@ func (s *speculativeRun) handleTextDone(launchFirst func(string)) {
 	}
 	onChunk := s.onPreChunk
 	var firstChunk string
+	queuedAdded := false
 	if onChunk == nil {
 		if !s.preStarted {
 			s.preStarted = true
 			firstChunk = rem
 		} else {
 			s.preChunks = append(s.preChunks, rem)
+			queuedAdded = true
 		}
 	}
 	s.deliveryMu.Unlock()
@@ -216,6 +229,36 @@ func (s *speculativeRun) handleTextDone(launchFirst func(string)) {
 		onChunk(rem)
 	} else if firstChunk != "" && launchFirst != nil {
 		launchFirst(firstChunk)
+	} else if queuedAdded && onQueued != nil {
+		onQueued()
+	}
+}
+
+func (s *speculativeRun) takePreChunks() []string {
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
+	if s.onPreChunk != nil || len(s.preChunks) == 0 {
+		return nil
+	}
+	chunks := s.preChunks
+	s.preChunks = nil
+	return chunks
+}
+
+func (s *speculativeRun) requeueOrDispatchPreChunks(chunks []string) {
+	if len(chunks) == 0 {
+		return
+	}
+	s.deliveryMu.Lock()
+	fn := s.onPreChunk
+	if fn == nil {
+		s.preChunks = append(chunks, s.preChunks...)
+		s.deliveryMu.Unlock()
+		return
+	}
+	s.deliveryMu.Unlock()
+	for _, c := range chunks {
+		fn(c)
 	}
 }
 
@@ -457,7 +500,28 @@ func (n *Native) stopSpecLocked(p *nativeRequest) {
 }
 
 func (n *Native) cleanupSpecPreTTSLocked(s *speculativeRun) {
-	if s == nil || s.preTTSID == "" || s.preTTSUsed {
+	if s == nil {
+		return
+	}
+	if s.preNextTTSID != "" {
+		nextID := s.preNextTTSID
+		nextStream := s.preNextTTSStream
+		nextClosed := s.preNextTTSClosed
+		delete(n.tts, nextID)
+		if nextStream != 0 {
+			delete(n.streams, nextStream)
+		}
+		s.preNextTTSID = ""
+		s.preNextTTSStream = 0
+		s.preNextTTSBuf = nil
+		s.preNextTTSBytes = 0
+		s.preNextTTSReady = false
+		s.preNextTTSClosed = false
+		if !nextClosed {
+			n.wg.Go(func() { _ = n.sendCancel(n.ctx, nextID) })
+		}
+	}
+	if s.preTTSID == "" || s.preTTSUsed {
 		return
 	}
 	id := s.preTTSID
@@ -811,6 +875,18 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				n.mu.Unlock()
 				return nil
 			}
+			if p != nil && p.spec != nil && p.spec.preNextTTSID != "" && streamID == p.spec.preNextTTSStream && !drop {
+				const maxSpecPreNextTTSBytes = 256 * 1024
+				payload := data[4:]
+				if len(payload) > 0 && p.spec.preNextTTSBytes+len(payload) <= maxSpecPreNextTTSBytes {
+					cp := make([]byte, len(payload))
+					copy(cp, payload)
+					p.spec.preNextTTSBuf = append(p.spec.preNextTTSBuf, cp)
+					p.spec.preNextTTSBytes += len(cp)
+				}
+				n.mu.Unlock()
+				return nil
+			}
 			if p != nil && p.earlyStream && p.nextTTSID != "" && streamID == p.nextTTSStream && !drop {
 				const maxLookaheadBytes = 512 * 1024
 				payload := data[4:]
@@ -877,6 +953,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 			delete(n.streams, uint32(sc.GetStreamId()))
 		}
 		if p != nil && p.spec != nil && p.spec.preTTSID != "" && !p.spec.preTTSUsed && ((sc.GetMessageId() != "" && sc.GetMessageId() == p.spec.preTTSID) || (p.spec.preTTSStream != 0 && uint32(sc.GetStreamId()) == p.spec.preTTSStream)) {
+			var launchNextSpec *speculativeRun
 			if sc.GetClose() != nil {
 				delete(n.tts, p.spec.preTTSID)
 				if sc.GetClose().GetReason() != stream.TStreamControl_TActionClose_OK {
@@ -888,6 +965,27 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 					p.spec.preTTSClosed = false
 				} else {
 					p.spec.preTTSClosed = true
+					launchNextSpec = p.spec
+				}
+			}
+			n.mu.Unlock()
+			if launchNextSpec != nil {
+				n.maybeLaunchSpecPreTTSNext(p, launchNextSpec)
+			}
+			return nil
+		}
+		if p != nil && p.spec != nil && p.spec.preNextTTSID != "" && ((sc.GetMessageId() != "" && sc.GetMessageId() == p.spec.preNextTTSID) || (p.spec.preNextTTSStream != 0 && uint32(sc.GetStreamId()) == p.spec.preNextTTSStream)) {
+			if sc.GetClose() != nil {
+				delete(n.tts, p.spec.preNextTTSID)
+				if sc.GetClose().GetReason() != stream.TStreamControl_TActionClose_OK {
+					p.spec.preNextTTSID = ""
+					p.spec.preNextTTSStream = 0
+					p.spec.preNextTTSBuf = nil
+					p.spec.preNextTTSBytes = 0
+					p.spec.preNextTTSReady = false
+					p.spec.preNextTTSClosed = false
+				} else {
+					p.spec.preNextTTSClosed = true
 				}
 			}
 			n.mu.Unlock()
@@ -1212,6 +1310,20 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				n.mu.Unlock()
 				return nil
 			}
+			if p.spec != nil && p.spec.preNextTTSID != "" && (p.spec.preNextTTSID == h.GetRefMessageId() || p.spec.preNextTTSID == ref.GetMessageId() || p.spec.preNextTTSID == ref.GetRequestId()) {
+				delete(n.tts, p.spec.preNextTTSID)
+				if p.spec.preNextTTSStream != 0 {
+					delete(n.streams, p.spec.preNextTTSStream)
+				}
+				p.spec.preNextTTSID = ""
+				p.spec.preNextTTSStream = 0
+				p.spec.preNextTTSBuf = nil
+				p.spec.preNextTTSBytes = 0
+				p.spec.preNextTTSReady = false
+				p.spec.preNextTTSClosed = false
+				n.mu.Unlock()
+				return nil
+			}
 			if p.nextTTSID != "" && (p.nextTTSID == h.GetRefMessageId() || p.nextTTSID == ref.GetMessageId() || p.nextTTSID == ref.GetRequestId()) {
 				delete(n.tts, p.nextTTSID)
 				if p.nextTTSStream != 0 {
@@ -1250,6 +1362,20 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				p.spec.preTTSStream = uint32(h.GetStreamId())
 				p.spec.preTTSSpeak = proto.Clone(f.Server).(*server.TServerMessage)
 				n.streams[p.spec.preTTSStream] = p
+				n.mu.Unlock()
+				return nil
+			}
+			if p.spec != nil && p.spec.preNextTTSID != "" && (p.spec.preNextTTSID == h.GetRefMessageId() || p.spec.preNextTTSID == ref.GetMessageId() || p.spec.preNextTTSID == ref.GetRequestId()) {
+				if e.GetTtsSpeak().GetFormat() != "audio/opus" {
+					delete(n.tts, p.spec.preNextTTSID)
+					p.spec.preNextTTSID = ""
+					p.spec.preNextTTSReady = false
+					n.mu.Unlock()
+					return nil
+				}
+				p.spec.preNextTTSStream = uint32(h.GetStreamId())
+				p.spec.preNextTTSReady = true
+				n.streams[p.spec.preNextTTSStream] = p
 				n.mu.Unlock()
 				return nil
 			}
@@ -2320,6 +2446,65 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 	})
 }
 
+// maybeLaunchSpecPreTTSNext pipelines chunk 2 TTS during EPD silence once chunk 1's
+// pre-TTS has closed, eliminating mid-sentence WAN TTS gaps on speculative hits.
+func (n *Native) maybeLaunchSpecPreTTSNext(p *nativeRequest, spec *speculativeRun) {
+	if spec == nil {
+		return
+	}
+	n.mu.Lock()
+	eligible := !p.started && !p.canceled && p.spec == spec && !spec.aborted.Load() &&
+		spec.preTTSID != "" && spec.preTTSClosed && !spec.preTTSUsed &&
+		spec.preNextTTSID == "" && p.ctx.Err() == nil
+	n.mu.Unlock()
+	if !eligible {
+		return
+	}
+	chunks := spec.takePreChunks()
+	if len(chunks) == 0 {
+		return
+	}
+	merged := strings.TrimSpace(speechText(strings.Join(chunks, " ")))
+	if merged == "" || strings.Contains(merged, "<speaker") {
+		return
+	}
+	n.mu.Lock()
+	if p.started || p.canceled || p.spec != spec || spec.aborted.Load() ||
+		spec.preTTSID == "" || !spec.preTTSClosed || spec.preTTSUsed ||
+		spec.preNextTTSID != "" || p.ctx.Err() != nil {
+		n.mu.Unlock()
+		if !p.canceled && !spec.aborted.Load() && p.ctx.Err() == nil {
+			spec.requeueOrDispatchPreChunks(chunks)
+		}
+		return
+	}
+	preNextID := newID()
+	spec.preNextTTSID = preNextID
+	n.tts[preNextID] = p
+	w := spec.whisper
+	n.mu.Unlock()
+
+	n.wg.Go(func() {
+		slog.Info("native_speculative_pre_tts_next", "request", p.reqTag(), "chunk_bytes", len(merged), "whisper", w)
+		if err := n.sendTtsGenerate(spec.ctx, preNextID, merged, w); err != nil {
+			n.mu.Lock()
+			if spec.preNextTTSID == preNextID {
+				delete(n.tts, preNextID)
+				if spec.preNextTTSStream != 0 {
+					delete(n.streams, spec.preNextTTSStream)
+				}
+				spec.preNextTTSID = ""
+				spec.preNextTTSStream = 0
+				spec.preNextTTSBuf = nil
+				spec.preNextTTSBytes = 0
+				spec.preNextTTSReady = false
+				spec.preNextTTSClosed = false
+			}
+			n.mu.Unlock()
+		}
+	})
+}
+
 // promoteSpecPreTTS transitions a pre-synthesized (in-flight or buffered) speculative
 // TTS stream into the confirmed live turn right after EndOfUtt for near-0ms first audio.
 func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun) bool {
@@ -2337,6 +2522,22 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun) bool 
 	p.responseID = newID()
 	p.ttsID = preID
 	p.ttsInFlight = true
+	if spec.preNextTTSID != "" && p.nextTTSID == "" {
+		// Hand off in-flight or buffered speculative chunk 2 immediately so
+		// serverFrameResolved routes any arriving frames even after p.spec = nil.
+		p.nextTTSID = spec.preNextTTSID
+		p.nextTTSStream = spec.preNextTTSStream
+		p.nextTTSBuf = spec.preNextTTSBuf
+		p.nextTTSBytes = spec.preNextTTSBytes
+		p.nextTTSReady = spec.preNextTTSReady
+		p.nextTTSClosed = spec.preNextTTSClosed
+		spec.preNextTTSID = ""
+		spec.preNextTTSStream = 0
+		spec.preNextTTSBuf = nil
+		spec.preNextTTSBytes = 0
+		spec.preNextTTSReady = false
+		spec.preNextTTSClosed = false
+	}
 	ready := make(chan struct{})
 	p.streamReady = ready
 	gated := p.gated
@@ -2426,10 +2627,58 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun) bool 
 			return false
 		}
 		outAudio = append(outAudio, p.audio.flushPending(0, 0)...)
-		p.ttsInFlight = false
-		if !p.audioWaiting {
-			p.audioWaiting = true
-			n.waitAudioAfter(p, 1200*time.Millisecond)
+		if p.nextTTSID != "" {
+			nextID := p.nextTTSID
+			nextReady := p.nextTTSReady
+			nextClosed := p.nextTTSClosed
+			nextBuf := p.nextTTSBuf
+			p.nextTTSID = ""
+			p.nextTTSStream = 0
+			p.nextTTSBuf = nil
+			p.nextTTSBytes = 0
+			p.nextTTSReady = false
+			p.nextTTSClosed = false
+			if nextReady {
+				p.audio.next()
+				p.audio.source.discardAudio = false
+				for _, raw := range nextBuf {
+					chunkOut, feedErr := p.audio.feed(raw)
+					if feedErr != nil {
+						n.mu.Unlock()
+						p.cancel()
+						return false
+					}
+					outAudio = append(outAudio, chunkOut...)
+				}
+			}
+			if nextClosed {
+				if err := p.audio.endSource(); err != nil {
+					n.mu.Unlock()
+					p.cancel()
+					return false
+				}
+				outAudio = append(outAudio, p.audio.flushPending(0, 0)...)
+				p.ttsInFlight = false
+				if !p.audioWaiting {
+					p.audioWaiting = true
+					n.waitAudioAfter(p, 1200*time.Millisecond)
+				}
+			} else {
+				p.ttsID = nextID
+				if nextReady {
+					p.ttsSpeakID = nextID
+				} else if !p.audioWaiting {
+					p.audioWaiting = true
+					n.waitAudioAfter(p, 800*time.Millisecond)
+				}
+				p.ttsInFlight = true
+			}
+		} else {
+			p.ttsInFlight = false
+			if !p.audioWaiting {
+				p.audioWaiting = true
+				n.waitAudioAfter(p, 1200*time.Millisecond)
+			}
 		}
 	}
 	n.mu.Unlock()
@@ -2527,10 +2776,14 @@ func (n *Native) tryLaunchSpeculative(p *nativeRequest, text, norm, canonical st
 		spec.setTelemetry(rt)
 	})
 	resolveCtx = llm.WithTextDelta(resolveCtx, func(delta string) {
-		spec.handleDeltaWithPreTTS(delta, launchPreTTS)
+		spec.handleDeltaWithPreTTS(delta, launchPreTTS, func() {
+			n.maybeLaunchSpecPreTTSNext(p, spec)
+		})
 	})
 	resolveCtx = llm.WithTextDone(resolveCtx, func() {
-		spec.handleTextDone(launchPreTTS)
+		spec.handleTextDone(launchPreTTS, func() {
+			n.maybeLaunchSpecPreTTSNext(p, spec)
+		})
 	})
 	spec.result, spec.err = routed.ResolveDecision(resolveCtx, text, decision)
 	if spec.err == nil && strings.TrimSpace(spec.result.Answer) != "" && n.streamingTTSEnabled() {
