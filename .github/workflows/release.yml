@@ -64,6 +64,7 @@ jobs:
           for arch in arm64 armv7; do
             sha256sum --check "quasar-bridge-linux-$arch.tar.gz.sha256"
             sha256sum --check "fast-ntp-linux-$arch.sha256"
+            sha256sum --check "qb-fastpath-linux-$arch.sha256"
           done
           sha256sum --check quasar-bridge-source.tar.gz.sha256
 
@@ -85,6 +86,8 @@ jobs:
             ./tune-mini2.sh \
             ./fast-ntp-linux-arm64 ./fast-ntp-linux-arm64.sha256 \
             ./fast-ntp-linux-armv7 ./fast-ntp-linux-armv7.sha256 \
+            ./qb-fastpath-linux-arm64 ./qb-fastpath-linux-arm64.sha256 \
+            ./qb-fastpath-linux-armv7 ./qb-fastpath-linux-armv7.sha256 \
             ./quasar-bridge-source.tar.gz ./quasar-bridge-source.tar.gz.sha256 \
             ./quasar-bridge-linux-arm64.tar.gz ./quasar-bridge-linux-arm64.tar.gz.sha256 \
             ./quasar-bridge-linux-armv7.tar.gz ./quasar-bridge-linux-armv7.tar.gz.sha256
