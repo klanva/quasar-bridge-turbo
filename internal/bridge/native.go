@@ -1922,21 +1922,23 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				defer close(done)
 				inputBytes := len(rawAudio)
 				var m whisperMetrics
+				var diag whisperDiag
 				var decErr error
 				if streamDec != nil {
-					m, decErr = streamDec.Finish()
+					m, diag, decErr = streamDec.FinishWithDiag()
 				} else {
 					var pcm []float32
 					pcm, decErr = decodeWhisperOpus(rawAudio)
 					if decErr == nil {
 						m = acousticWhisper(pcm)
+						diag.PCMMS = len(pcm) * 1000 / 16000
 					}
 				}
 				if decErr == nil {
 					n.mu.Lock()
 					p.inputWhisper = m.Whisper
 					n.mu.Unlock()
-					slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced)
+					slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams, "tail_whisper", diag.Tail.Whisper, "tail_active", diag.Tail.Active, "tail_zcr", diag.Tail.ZCR, "tail_periodicity", diag.Tail.Periodicity, "tail_voiced", diag.Tail.Voiced)
 				} else {
 					slog.Info("acoustic_whisper_unavailable", "request", p.reqTag(), "audio_bytes", inputBytes, "reason", decErr.Error())
 				}
@@ -1973,19 +1975,66 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			if specHit {
 				n.mu.Lock()
 				hasPreTTS := spec.preTTSID != ""
-				if !hasPreTTS && p.spec == spec {
-					p.spec = nil
-				}
 				whisperChecked := spec.whisperChecked
 				specWhisper := spec.whisper
-				if whisperChecked {
-					p.inputWhisper = specWhisper
+				n.mu.Unlock()
+
+				// When speculative Pre-TTS was synthesized mid-utterance, verify final
+				// full-utterance whisper synchronously via incremental whisperStream
+				// (~5-15ms, Opus already decoded) so a pre-roll/early snapshot never
+				// plays a loud pre-TTS over a whispered request.
+				if hasPreTTS && n.autoWhisperEnabled() && (ws != nil || len(audioInput) > 0) {
+					var m whisperMetrics
+					var diag whisperDiag
+					var decErr error
+					if ws != nil {
+						m, diag, decErr = ws.FinishWithDiag()
+					} else {
+						var pcm []float32
+						pcm, decErr = decodeWhisperOpus(audioInput)
+						if decErr == nil {
+							m = acousticWhisper(pcm)
+							diag.PCMMS = len(pcm) * 1000 / 16000
+						}
+					}
 					audioInput = nil
 					ws = nil
-				}
-				n.mu.Unlock()
-				if !whisperChecked {
-					startParallelWhisper()
+					if decErr == nil {
+						slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams, "tail_whisper", diag.Tail.Whisper, "tail_active", diag.Tail.Active, "tail_zcr", diag.Tail.ZCR, "tail_periodicity", diag.Tail.Periodicity, "tail_voiced", diag.Tail.Voiced, "pre_tts_whisper", specWhisper)
+						n.mu.Lock()
+						p.inputWhisper = m.Whisper
+						whisperChecked = true
+						if m.Whisper != specWhisper {
+							// Discard mismatched pre-TTS so the reply is synthesized with final whisper mode.
+							n.cleanupSpecPreTTSLocked(spec)
+							if p.spec == spec {
+								p.spec = nil
+							}
+							hasPreTTS = false
+						}
+						n.mu.Unlock()
+					} else {
+						slog.Info("acoustic_whisper_unavailable", "request", p.reqTag(), "reason", decErr.Error(), "pre_tts_whisper", specWhisper)
+						if whisperChecked {
+							n.mu.Lock()
+							p.inputWhisper = specWhisper
+							n.mu.Unlock()
+						}
+					}
+				} else {
+					n.mu.Lock()
+					if !hasPreTTS && p.spec == spec {
+						p.spec = nil
+					}
+					if whisperChecked {
+						p.inputWhisper = specWhisper
+						audioInput = nil
+						ws = nil
+					}
+					n.mu.Unlock()
+					if !whisperChecked {
+						startParallelWhisper()
+					}
 				}
 				slog.Info("native_speculative_hit", "request", p.reqTag(), "route", spec.decision.Route, "headstart_ms", turnStarted.Sub(spec.started).Milliseconds())
 				specAlreadyDone := false
@@ -3005,14 +3054,20 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 	n.wg.Go(func() {
 		w := whisper
 		checked := false
+		var snap whisperMetrics
+		var snapDiag whisperDiag
 		if ws != nil {
-			if m, ok := ws.SnapshotMetrics(); ok {
+			if m, d, ok := ws.SnapshotMetricsWithDiag(); ok {
+				snap = m
+				snapDiag = d
 				w = m.Whisper
 				checked = true
 			}
 		} else if len(audioSnap) > 0 {
 			if pcm, err := decodeWhisperOpus(audioSnap); err == nil {
-				w = acousticWhisper(pcm).Whisper
+				snap = acousticWhisper(pcm)
+				snapDiag.PCMMS = len(pcm) * 1000 / 16000
+				w = snap.Whisper
 				checked = true
 			}
 		}
@@ -3032,7 +3087,7 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 			n.mu.Unlock()
 			return
 		}
-		slog.Info("native_speculative_pre_tts", "request", p.reqTag(), "chunk_bytes", len(chunk), "whisper", w)
+		slog.Info("native_speculative_pre_tts", "request", p.reqTag(), "chunk_bytes", len(chunk), "whisper", w, "checked", checked, "active_frames", snap.Active, "zcr", snap.ZCR, "periodicity", snap.Periodicity, "voiced_fraction", snap.Voiced, "pcm_ms", snapDiag.PCMMS, "streams", snapDiag.Streams, "tail_whisper", snapDiag.Tail.Whisper, "tail_zcr", snapDiag.Tail.ZCR, "tail_periodicity", snapDiag.Tail.Periodicity, "tail_voiced", snapDiag.Tail.Voiced)
 		if err := n.sendTtsGenerate(spec.ctx, preID, chunk, w); err != nil {
 			n.mu.Lock()
 			used := spec.preTTSUsed

@@ -182,6 +182,12 @@ type whisperMetrics struct {
 	Whisper                  bool
 }
 
+type whisperDiag struct {
+	PCMMS   int
+	Streams int
+	Tail    whisperMetrics
+}
+
 // whisperStream incrementally parses complete CRC-verified Ogg pages, decodes
 // Opus packets to 16kHz PCM, and maintains exact 80-sample block energy prefix
 // sums while speech is arriving. Final classification at EndOfUtt still uses
@@ -190,19 +196,21 @@ type whisperStream struct {
 	inMu       sync.Mutex
 	pendingRaw []byte
 
-	decMu   sync.Mutex
-	dec     opus.Decoder
-	hasDec  bool
-	scratch []float32
-	raw     []byte
-	packet  []byte
-	headers int
-	totalIn int
-	capped  bool
-	failed  error
-	pcm     []float32
-	sumSq   []float64
-	blks    int
+	decMu           sync.Mutex
+	dec             opus.Decoder
+	hasDec          bool
+	scratch         []float32
+	raw             []byte
+	packet          []byte
+	headers         int
+	streams         int
+	lastStreamStart int
+	totalIn         int
+	capped          bool
+	failed          error
+	pcm             []float32
+	sumSq           []float64
+	blks            int
 }
 
 func newWhisperStream() *whisperStream {
@@ -295,6 +303,8 @@ func (s *whisperStream) drainLocked() {
 				s.dec = d
 				s.hasDec = true
 				s.headers = 0
+				s.streams++
+				s.lastStreamStart = len(s.pcm)
 			} else if bytes.HasPrefix(s.packet, []byte("OpusTags")) {
 				if s.headers == 0 {
 					s.failed = errors.New("tags before head")
@@ -369,33 +379,63 @@ func (s *whisperStream) updateSumSqLocked() {
 // SnapshotMetrics evaluates whisper metrics on all complete CRC-verified pages
 // decoded so far (used by speculative Pre-TTS before EndOfUtt).
 func (s *whisperStream) SnapshotMetrics() (whisperMetrics, bool) {
+	m, _, ok := s.SnapshotMetricsWithDiag()
+	return m, ok
+}
+
+func (s *whisperStream) SnapshotMetricsWithDiag() (whisperMetrics, whisperDiag, bool) {
 	s.decMu.Lock()
 	defer s.decMu.Unlock()
 	s.drainLocked()
 	if s.failed != nil || s.headers < 3 || len(s.pcm) < 16000/2 {
-		return whisperMetrics{}, false
+		return whisperMetrics{}, whisperDiag{}, false
 	}
-	return acousticWhisperWithSumSq(s.pcm, s.sumSq), true
+	m, d := s.computeMetricsLocked()
+	return m, d, true
 }
 
 // Finish drains any remaining queued bytes, validates exact Ogg EOF parity
 // with decodeWhisperOpus, and computes exact full-utterance whisper metrics.
 func (s *whisperStream) Finish() (whisperMetrics, error) {
+	m, _, err := s.FinishWithDiag()
+	return m, err
+}
+
+func (s *whisperStream) FinishWithDiag() (whisperMetrics, whisperDiag, error) {
 	s.decMu.Lock()
 	defer s.decMu.Unlock()
 	s.drainLocked()
 	if s.failed != nil {
-		return whisperMetrics{}, s.failed
+		return whisperMetrics{}, whisperDiag{}, s.failed
 	}
 	if !s.capped {
 		if len(s.raw) != 0 || len(s.packet) != 0 {
-			return whisperMetrics{}, errors.New("truncated ogg stream")
+			return whisperMetrics{}, whisperDiag{}, errors.New("truncated ogg stream")
 		}
 		if s.headers < 3 {
-			return whisperMetrics{}, errors.New("no audio")
+			return whisperMetrics{}, whisperDiag{}, errors.New("no audio")
 		}
 	}
-	return acousticWhisperWithSumSq(s.pcm, s.sumSq), nil
+	m, d := s.computeMetricsLocked()
+	return m, d, nil
+}
+
+func (s *whisperStream) computeMetricsLocked() (whisperMetrics, whisperDiag) {
+	m := acousticWhisperWithSumSq(s.pcm, s.sumSq)
+	d := whisperDiag{
+		Streams: s.streams,
+		PCMMS:   len(s.pcm) * 1000 / 16000,
+	}
+	tailStart := -1
+	if s.streams > 1 && len(s.pcm)-s.lastStreamStart >= 16000/2 {
+		tailStart = s.lastStreamStart
+	} else if len(s.pcm) >= 16000 {
+		tailStart = len(s.pcm) / 2
+	}
+	if tailStart > 0 && tailStart < len(s.pcm) {
+		d.Tail = acousticWhisper(s.pcm[tailStart:])
+	}
+	return m, d
 }
 
 func dotFloat32(x, y []float32) float32 {
