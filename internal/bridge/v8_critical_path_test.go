@@ -614,6 +614,26 @@ func TestCanonicalSpecKeyITNSymbolsBrandsOrdinalsAndCompounds(t *testing.T) {
 	if !specCanonMatch(canonicalSpecKey("купить он лайн"), canonicalSpecKey("купить онлайн")) {
 		t.Fatal("split compound 'он лайн' did not match 'онлайн'")
 	}
+	// Repeated Cyrillic letter ASR jitter (e.g. маздам vs мааздам) matches, while digits never collapse.
+	if !specCanonMatch(canonicalSpecKey("Вкусный ли маздам"), canonicalSpecKey("Вкусный ли мааздам")) {
+		t.Fatal("double-letter ASR jitter 'маздам' vs 'мааздам' did not match")
+	}
+	if specCanonMatch(canonicalSpecKey("число 100"), canonicalSpecKey("число 10")) {
+		t.Fatal("digit collapse must NEVER equate 100 and 10")
+	}
+	// Bare 'Лайк' / 'Лайкни' / 'Дизлайкни' must match TurboSpeakerPlaybackPattern -> yandex.
+	likeCfg := DefaultRoutingConfig()
+	likeCfg.DefaultRoute = "llm"
+	likeCfg.Rules = []RoutingRule{{Name: "speaker_playback", Route: "yandex", Match: RoutingMatch{Regex: TurboSpeakerPlaybackPattern}}}
+	pol, err := CompileRouting(likeCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phrase := range []string{"Лайк", "Алиса, лайк", "лайкни", "дизлайкни"} {
+		if m, ok := pol.match(phrase, ""); !ok || m.Route != "yandex" {
+			t.Fatalf("%q did not route to yandex via TurboSpeakerPlaybackPattern: ok=%v m=%+v", phrase, ok, m)
+		}
+	}
 }
 
 func TestEngineDecideReturnsFastPathDirectly(t *testing.T) {

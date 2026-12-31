@@ -2858,6 +2858,20 @@ func canonicalSpecKeyFromNorm(norm string) string {
 	return strings.Join(brandFields[start:end], " ")
 }
 
+func collapseRepeatedLetters(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	var prev rune
+	for _, r := range s {
+		if unicode.IsLetter(r) && r == prev {
+			continue
+		}
+		b.WriteRune(r)
+		prev = r
+	}
+	return b.String()
+}
+
 func specCanonMatch(a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -2867,7 +2881,12 @@ func specCanonMatch(a, b string) bool {
 	}
 	ca := strings.ReplaceAll(a, " ", "")
 	cb := strings.ReplaceAll(b, " ", "")
-	return ca == cb && utf8.RuneCountInString(ca) >= 4
+	if ca == cb && utf8.RuneCountInString(ca) >= 4 {
+		return true
+	}
+	da := collapseRepeatedLetters(ca)
+	db := collapseRepeatedLetters(cb)
+	return da == db && utf8.RuneCountInString(da) >= 4
 }
 
 // handleSpeculativePartialLocked inspects non-final AsrResult frames under n.mu.

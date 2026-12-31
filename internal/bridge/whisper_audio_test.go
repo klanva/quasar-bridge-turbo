@@ -303,6 +303,9 @@ func TestWhisperMultiPageOggFullPreservationAndParallelEndOfUtt(t *testing.T) {
 			srv.resolver = resolverFunc(func(context.Context, string) (Resolution, error) {
 				return Resolution{Route: "llm", Answer: "Готово."}, nil
 			})
+			srv.maybeResolve(p)
+			// Trailing chunks arriving right after EndOfUtt (while the parallel
+			// whisper goroutine is running) must be ignored cleanly without racing.
 			doneTrailing := make(chan struct{})
 			go func() {
 				defer close(doneTrailing)
@@ -311,7 +314,6 @@ func TestWhisperMultiPageOggFullPreservationAndParallelEndOfUtt(t *testing.T) {
 					srv.collectWhisperAudio(trailing)
 				}
 			}()
-			srv.maybeResolve(p)
 			<-doneTrailing
 
 			generated := nextSoundFrame(t, up).Client.GetEvent()
