@@ -86,6 +86,7 @@ func isDeliveredJournalCandidate(data []byte) bool {
 }
 
 type Proxy struct {
+	Voice         func() (VoicePolicy, <-chan struct{})
 	Journal       *journal.Writer
 	Subscriptions *SubscriptionMonitor
 	Upstream      string
@@ -169,6 +170,42 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			protocols = append(protocols, value)
 		}
 	}
+	var policy VoicePolicy
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	defer cancel()
+	if p.Voice != nil && p.NewSession != nil {
+		var changed <-chan struct{}
+		policy, changed = p.Voice()
+		go func() {
+			select {
+			case <-changed:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	if policy.Offline() {
+		down, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: protocols, OriginPatterns: []string{u.Hostname()}})
+		if err != nil {
+			return
+		}
+		defer down.CloseNow()
+		down.SetReadLimit(8 << 20)
+		session := p.NewSession(ctx, func(context.Context, websocket.MessageType, []byte) error { return nil }, down.Write)
+		defer session.Close()
+		if n, ok := session.(*Native); ok {
+			n.voice = policy
+			primer, fastAudio := p.sharedAudioCaches()
+			n.opusPrimer = primer
+			n.fastAudio = fastAudio
+		}
+		for {
+			k, data, err := down.Read(ctx)
+			if err != nil || session.Client(ctx, k, data) != nil {
+				return
+			}
+		}
+	}
 	if p.OnConnect != nil {
 		p.OnConnect(r.Context())
 	}
@@ -195,8 +232,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer down.CloseNow()
 	down.SetReadLimit(8 << 20)
 	up.SetReadLimit(8 << 20)
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
-	defer cancel()
 	var session Session
 	var nativeSession *Native
 	var private privatePrompts
@@ -222,11 +257,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		session = p.NewSession(ctx, up.Write, downSend)
 		if n, ok := session.(*Native); ok {
 			nativeSession = n
+			n.voice = policy
 			primer, fastAudio := p.sharedAudioCaches()
 			n.opusPrimer = primer
 			n.fastAudio = fastAudio
 			if trace != nil {
 				n.OnRoute = trace.route
+				n.onLocalText = func(id, text string) {
+					trace.emit(id, journal.Event{Event: "transcript", Kind: "AsrResult", Text: text})
+				}
 			}
 		}
 	}
@@ -250,7 +289,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			rawAudio := isRawBinaryStreamFrame(kind, data)
 			if rawAudio {
-				if p.Observer != nil && p.FrameObserver == nil {
+				visible := !(direction == "client" && policy.privateInput())
+				if visible && p.Observer != nil && p.FrameObserver == nil {
 					if !private.hiddenFrame(data, dir, wire.Frame{Raw: data}) {
 						p.Observer(direction, kind, data)
 					}
@@ -287,6 +327,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Decode non-audio protobuf frames ONCE and share across journal, observer,
 			// subscription monitor, and native session (cuts ARM64 decode CPU ~3.5x).
 			decoded := wire.Decode(data, dir)
+			visible := true
+			if direction == "client" && policy.privateInput() {
+				switch decoded.Kind() {
+				case "VoiceInput", "SpeechInput", "LogSpotter", "MatchedUser", "opaque":
+					visible = false
+				}
+			}
 			// Register/check private confirmation speech BEFORE forwarding so upstream
 			// replies cannot race registration; costs 1 atomic load when inactive.
 			hidden := private.hiddenFrame(data, dir, decoded)
@@ -298,7 +345,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						trace.serverFrame(decoded, false)
 					}
 				}
-				if p.Observer != nil && p.FrameObserver == nil {
+				if visible && p.Observer != nil && p.FrameObserver == nil {
 					p.Observer(direction, kind, data)
 				}
 			}
@@ -323,7 +370,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			// Run heavy FrameObserver (packet cloning + stderr slog) AFTER forwarding
 			// so logging never adds latency before the frame leaves the socket.
-			if !hidden && p.FrameObserver != nil {
+			if !hidden && visible && p.FrameObserver != nil {
 				p.FrameObserver(direction, kind, data, decoded)
 			}
 			if err != nil {

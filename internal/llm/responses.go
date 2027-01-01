@@ -5,6 +5,8 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
+	"slices"
 	"strings"
 )
 
@@ -242,11 +244,12 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	if !subscription {
 		request.MaxOutputTokens = &budget
 	}
-	effort := c.ReasoningEffort
+	auto := (!structured && c.ReasoningEffort == "" && ctx.Value(simpleRequestKey{}) == true) || (c.Classifier && c.ReasoningEffort == "auto")
+	effort, source := c.chooseEffort(model, c.ReasoningEffort, auto)
 	if override, ok := reasoningEffortFromContext(ctx); ok {
-		effort = override
-	} else if structured {
-		effort = "none"
+		effort, source = override, "context"
+	} else if structured && !c.Classifier && ctx.Value(probeKey{}) != true {
+		effort, source = "none", "structured"
 	}
 	if effort != "none" && len(tools) > 0 {
 		request.Include = includeEncryptedReasoning
@@ -258,6 +261,11 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 		request.Text = responsesTextJSONFormat
 	} else if !structured && c.TextVerbosity != "" {
 		request.Text = &responsesText{Verbosity: c.TextVerbosity}
+	}
+	cache := c.PromptCache && c.PromptCacheKey == "" && !structured
+	if cache {
+		tools = slices.Clone(tools)
+		slices.SortStableFunc(tools, func(a, b Tool) int { return strings.Compare(a.Function.Name, b.Function.Name) })
 	}
 	var definitions []any
 	if len(tools) > 0 {
@@ -324,7 +332,36 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	if len(tools) > 0 {
 		request.ParallelToolCalls = &responsesBoolFalse
 	}
-	return c.postResponses(ctx, &request, streamResponses)
+	if cache {
+		key, err := promptKey(ctx, model, messages, definitions)
+		if err != nil {
+			return Message{}, err
+		}
+		request.PromptCacheKey = key
+	}
+	for {
+		logEffort(ctx, model, effort, source, c.Classifier, auto, request.PromptCacheKey != "")
+		msg, err := c.postResponses(ctx, &request, streamResponses)
+		switch {
+		case cache && errors.Is(err, errCacheUnsupported):
+			cache = false
+			request.PromptCacheKey = ""
+			slog.Info("llm_optional_parameter_rejected", "param", "prompt_cache_key")
+		case (auto || c.Classifier) && effort != "" && errors.Is(err, errEffortUnsupported):
+			c.recordEffort(model, effort, -1)
+			effort, source = "", "rejected"
+			auto = false
+			request.Reasoning = nil
+			if len(tools) > 0 {
+				request.Include = includeEncryptedReasoning
+			}
+			slog.Info("llm_optional_parameter_rejected", "param", "reasoning.effort")
+		case err != nil:
+			return Message{}, err
+		default:
+			return msg, nil
+		}
+	}
 }
 
 type completedResponse struct {
@@ -337,7 +374,8 @@ type completedResponse struct {
 	Usage struct {
 		InputTokens        int `json:"input_tokens"`
 		InputTokensDetails struct {
-			CachedTokens int `json:"cached_tokens"`
+			CachedTokens     *int `json:"cached_tokens"`
+			CacheWriteTokens *int `json:"cache_write_tokens"`
 		} `json:"input_tokens_details"`
 	} `json:"usage"`
 }
@@ -369,6 +407,7 @@ func parseCompletedResponse(response *completedResponse) (Message, error) {
 		var item struct {
 			Type      string `json:"type"`
 			Role      string `json:"role"`
+			Phase     string `json:"phase"`
 			Status    string `json:"status"`
 			CallID    string `json:"call_id"`
 			Name      string `json:"name"`
@@ -383,6 +422,9 @@ func parseCompletedResponse(response *completedResponse) (Message, error) {
 		}
 		switch item.Type {
 		case "message":
+			if item.Phase == "commentary" {
+				continue
+			}
 			if item.Status != "" && item.Status != "completed" {
 				return Message{}, errors.New("LLM message incomplete")
 			}
@@ -412,4 +454,15 @@ func parseCompletedResponse(response *completedResponse) (Message, error) {
 		return Message{}, errors.New("LLM returned no answer")
 	}
 	return message, nil
+}
+
+func logEffort(ctx context.Context, model, effort, source string, classifier, auto, cache bool) {
+	tag, _ := ctx.Value(traceTagKey{}).(string)
+	if tag == "" && !classifier {
+		return
+	}
+	if effort == "" {
+		effort = "default"
+	}
+	slog.Info("llm_generation", "request", tag, "model", model, "classifier", classifier, "effort", effort, "effort_source", source, "auto_simple", auto && !classifier, "cache_key", cache)
 }

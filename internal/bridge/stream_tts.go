@@ -1,3 +1,4 @@
+// Sentence boundaries adapted from klanva's quasar-bridge PR #149 (25466ad).
 package bridge
 
 import (
@@ -20,6 +21,27 @@ import (
 	client "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/client"
 	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
 )
+
+// Called under n.mu only after forwarding a real Opus packet.
+func (p *nativeRequest) noteFirstAudio() {
+	if (p.earlyStream || p.earlyAudio) && p.firstSpeechAt.IsZero() {
+		p.firstSpeechAt = time.Now()
+		if !p.streamStart.IsZero() {
+			slog.Info("native_stream_first_audio", "request", p.reqTag(), "elapsed_ms", p.firstSpeechAt.Sub(p.streamStart).Milliseconds())
+		}
+	}
+}
+
+func (n *Native) canStream(p *nativeRequest) bool {
+	if !n.streamingTTSEnabled() || n.voice.Offline() || p.offline() {
+		return false
+	}
+	if n.extensions == nil {
+		return true
+	}
+	voices, ok := n.extensions.(interface{ HasTTS() bool })
+	return ok && !voices.HasTTS()
+}
 
 const (
 	firstSentenceMinRunes  = 4
@@ -209,7 +231,6 @@ func (s *sentenceSplitter) Flush() (remaining string, emittedCount int, aborted 
 	s.buf = ""
 	return rem, s.emitted, s.aborted
 }
-
 // danglingClauseWords are short prepositions/conjunctions where a mid-sentence
 // word-boundary split would break natural Russian prosody.
 var danglingClauseWords = map[string]bool{
@@ -222,7 +243,45 @@ var danglingClauseWords = map[string]bool{
 	"через": true, "между": true, "перед": true, "после": true, "около": true,
 }
 
+func canSpeakBoundary(part string, slow bool) bool {
+	if strings.HasSuffix(part, "\n") {
+		return true
+	}
+	end := strings.TrimSpace(part)
+	last, size := utf8.DecodeLastRuneInString(end)
+	switch last {
+	case '!', '?', '…':
+		return true
+	case '.':
+		return slow && isSafeCyrillicSentenceDot(end, len(end)-size)
+	case ',', ';', ':', '—':
+		return slow && !isPrecededByDigit(end, len(end)-size)
+	}
+	return false
+}
+
+func sentenceCut(s string, isFirst, slow bool) int {
+	minRunes, clauseMin, wordMin := 36, 36, 96
+	if isFirst {
+		minRunes = 8
+		if slow {
+			minRunes, clauseMin, wordMin = 6, 22, 54
+		}
+	}
+	return findSentenceCutLimits(s, minRunes, clauseMin, wordMin, isFirst, isFirst)
+}
+
 func findSentenceCut(s string, minRunes int, isFirst bool) int {
+	clauseMin := firstClauseMinRunes
+	wordMin := firstWordFallbackRunes
+	if !isFirst {
+		clauseMin = nextClauseMinRunes
+		wordMin = nextWordFallbackRunes
+	}
+	return findSentenceCutLimits(s, minRunes, clauseMin, wordMin, isFirst, true)
+}
+
+func findSentenceCutLimits(s string, minRunes, clauseMin, wordMin int, isFirst, allowClause bool) int {
 	runes := 0
 	clauseCut := -1
 	wordCut := -1
@@ -255,8 +314,8 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 			}
 		}
 		balanced := parenDepth == 0 && bracketDepth == 0 && boldCount%2 == 0
-		if runes >= minRunes {
-			if r == '\n' && balanced {
+		if balanced && runes >= minRunes {
+			if r == '\n' {
 				return next
 			}
 			if r == '!' || r == '?' || r == '…' {
@@ -299,13 +358,7 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 				}
 			}
 		}
-		clauseMin := firstClauseMinRunes
-		wordMin := firstWordFallbackRunes
-		if !isFirst {
-			clauseMin = nextClauseMinRunes
-			wordMin = nextWordFallbackRunes
-		}
-		if balanced && runes >= clauseMin && clauseCut < 0 {
+		if allowClause && balanced && runes >= clauseMin && clauseCut < 0 {
 			if r == ',' || r == ';' || r == ':' || r == '—' {
 				if next < len(s) {
 					after, _ := utf8.DecodeRuneInString(s[next:])
@@ -318,17 +371,17 @@ func findSentenceCut(s string, minRunes int, isFirst bool) int {
 				}
 			}
 		}
-		if balanced && runes >= wordMin && wordCut < 0 && unicode.IsSpace(r) {
+		if allowClause && balanced && runes >= wordMin && wordCut < 0 && unicode.IsSpace(r) {
 			if !endsWithDanglingWord(s[:i]) && !endsWithBareNumber(s[:i]) {
 				wordCut = i
 			}
 		}
 		i = next
 	}
-	if clauseCut > 0 {
+	if allowClause && clauseCut > 0 {
 		return clauseCut
 	}
-	if wordCut > 0 {
+	if allowClause && wordCut > 0 {
 		return wordCut
 	}
 	return -1
@@ -415,7 +468,6 @@ func isDotFalseBoundary(s string, dotIdx int) bool {
 	}
 	return commonAbbrevs[strings.ToLower(word)]
 }
-
 // sendTtsGenerate sends a TtsGenerate event directly without touching n.mu.
 func (n *Native) sendTtsGenerate(ctx context.Context, ttsID, text string, whisper bool) error {
 	if whisper {

@@ -68,22 +68,6 @@ func (s *Store) Replay(ctx context.Context, ticket Ticket) (ReplaySnapshot, bool
 	return out, out.Question != ""
 }
 
-func (s *Store) trimReplay(turns []turn) []turn {
-	chars := 0
-	for _, t := range turns {
-		chars += utf8.RuneCountInString(t.user) + utf8.RuneCountInString(t.answer)
-	}
-	first := 0
-	for first < len(turns) && (len(turns)-first > s.cfg.MaxTurns || chars > s.cfg.MaxChars) {
-		chars -= utf8.RuneCountInString(turns[first].user) + utf8.RuneCountInString(turns[first].answer)
-		first++
-	}
-	if first > 0 {
-		return slices.Clone(turns[first:])
-	}
-	return turns
-}
-
 // CaptureReplay is called only after a response was delivered. Intermediate
 // streaming fragments stay pending and never become repeatable questions.
 func (s *Store) CaptureReplay(ctx context.Context, ticket Ticket, question, text string, final, action, private, retry bool) {
@@ -141,7 +125,7 @@ func (s *Store) CaptureReplay(ctx context.Context, ticket Ticket, question, text
 		question = ticket.replay.turns[len(ticket.replay.turns)-1].user
 	}
 	e.replay = append(e.replay, turn{user: question, answer: e.replayPartial, private: private})
-	e.replay = s.trimReplay(e.replay)
+	e.replay = s.trimTurns(e.replay)
 	e.replayReady = len(e.replay) > 0
 	e.replayPartial = ""
 	e.at = s.now()
@@ -159,7 +143,7 @@ func (s *Store) CommitRetry(ctx context.Context, ticket Ticket, answer string) b
 	e := s.entries[ticket.key]
 	turns := slices.Clone(ticket.replay.turns)
 	turns[len(turns)-1].answer = answer
-	e.turns = s.trimReplay(turns)
+	e.turns = s.trimTurns(turns)
 	e.retryAnswered = true
 	e.pending = false
 	e.at = s.now()

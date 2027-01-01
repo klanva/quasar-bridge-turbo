@@ -50,7 +50,6 @@ func TestReadResponseStreamFastPathEdgeCases(t *testing.T) {
 	if _, err := readResponseStreamWithCallbacks(strings.NewReader(bad), nil, nil); err == nil {
 		t.Fatal("expected error on malformed delta JSON")
 	}
-
 	// Escaped key/type and nested "error":null in response.created must work identically.
 	edgeStream := strings.Join([]string{
 		`data: {"type":"response.created","response":{"id":"r1","status":"in_progress","error":null}}`,
@@ -89,7 +88,6 @@ func BenchmarkReadResponseStream(b *testing.B) {
 		}
 	}
 }
-
 type benchRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f benchRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -337,7 +337,10 @@ func (n *Native) deferredPart(p *nativeRequest, text, voice string, last bool) e
 	if err := n.writeDeferredPart(p, base, voice, last); err != nil {
 		return err
 	}
-	n.captureDelivered(p, text, last, len(base.Directives) > 0, true)
+	if last && p.soundRequest != nil && (p.soundRequest.URL != "" || p.soundRequest.Command != "") && len(base.Directives) > 0 {
+		n.notify(p, "media.changed")
+	}
+	n.captureDelivered(p, text, last, p.afterSpeech || len(base.Directives) > 0, true)
 	return nil
 }
 func (n *Native) writeDeferredPart(p *nativeRequest, base *deferred.TDeferedAliceResponseProto_TBaseResponse, voice string, last bool) error {
@@ -373,11 +376,21 @@ func (n *Native) finishDeferred(p *nativeRequest, text, voice, speech string) er
 		}
 		return n.deferredPart(p, text, voice, true)
 	}
+	if p.spokenPrefix != "" && speech == "" {
+		if err := n.deferredPart(p, text, voice, true); err != nil {
+			return err
+		}
+		return n.finishSilentAudio(p)
+	}
 	n.mu.Lock()
+	if p.earlyAudio {
+		delete(n.tts, p.ttsID)
+		p.earlyAudio = false
+	}
 	p.ttsID = newID()
 	n.tts[p.ttsID] = p
 	n.mu.Unlock()
-	if err := n.deferredPart(p, text, voice, true); err != nil {
+	if err := n.deferredPart(p, text, voice, !p.afterSpeech); err != nil {
 		return err
 	}
 	return n.synthesize(p, speech)
@@ -434,9 +447,10 @@ func keepaliveDelay(sentAudio time.Duration, startedAt time.Time, maxDelay time.
 
 // waitAudioAfter must be called under n.mu. A monotonic generation token
 // prevents stale initialDelay timers from stacking concurrent silence pumps.
-// When p.audioOpenedAt is recorded, silence pacing is anchored to wall-clock
-// time with a +260ms positive lead so Cortex-A53 timer jitter never lets the
-// Ogg granule timeline fall behind GStreamer/alsasink and drop opening syllables.
+// When p.audioOpenedAt (or first speech timestamp) is recorded, silence pacing
+// is anchored to wall-clock time with a +260ms positive lead so Cortex-A53
+// timer jitter never lets the Ogg granule timeline fall behind GStreamer/alsasink
+// and drop opening syllables.
 func (n *Native) waitAudioAfter(p *nativeRequest, initialDelay time.Duration) {
 	p.audioWaitGen++
 	gen := p.audioWaitGen
@@ -465,7 +479,7 @@ func (n *Native) waitAudioAfter(p *nativeRequest, initialDelay time.Duration) {
 					return
 				}
 				audioStream := p.audioStream
-				openedAt := p.audioOpenedAt
+				openedAt := p.audioClockStart()
 				n.mu.Unlock()
 
 				bursts := 1

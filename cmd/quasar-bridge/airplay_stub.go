@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/skrashevich/quasar-bridge/internal/assistant"
+	"github.com/skrashevich/quasar-bridge/internal/plugins"
 )
 
 type airPlayConfig struct {
@@ -23,25 +23,32 @@ type airPlayConfig struct {
 
 func (c *airPlayConfig) defaults() {}
 
-func (c airPlayConfig) receiverConfig() (struct{}, error) {
+func (c airPlayConfig) validate() error {
 	if c.OutputDelayMS != nil && (*c.OutputDelayMS < 0 || *c.OutputDelayMS > 5000) {
-		return struct{}{}, errors.New("airplay.output_delay_ms must be between 0 and 5000")
+		return errors.New("airplay.output_delay_ms must be between 0 and 5000")
 	}
-	return struct{}{}, nil
+	return nil
 }
 
-type airPlayControl struct{}
+type airPlayProcess struct {
+	config airPlayConfig
+	store  *plugins.Store
+}
+
+type airPlayControl struct {
+	receiver any
+}
 
 func newAirPlayControl(_ context.Context, _ airPlayConfig) (*airPlayControl, error) {
 	return nil, nil
 }
 
-func (c *airPlayControl) Control(_ context.Context, _ string) (string, error) {
-	return "AirPlay отключён в этой сборке.", nil
+func (c *airPlayControl) Available() bool {
+	return false
 }
 
-func (c *airPlayControl) Status(_ context.Context) (assistant.AirPlayStatus, error) {
-	return assistant.AirPlayStatus{Enabled: false, State: "disabled"}, nil
+func (c *airPlayControl) Control(_ context.Context, _ string) (string, error) {
+	return "AirPlay отключён в этой сборке.", nil
 }
 
 func airPlayHealth(_ *airPlayControl) map[string]any {

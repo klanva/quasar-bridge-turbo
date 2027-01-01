@@ -85,7 +85,6 @@ func (s *Store) lockInProc(ctx context.Context, path string) (func(), error) {
 		return nil, fmt.Errorf("ChatGPT credential lock: %w", ctx.Err())
 	}
 }
-
 type credentials struct {
 	Version      int       `json:"version"`
 	HostID       string    `json:"ext_agent_host_id"`
@@ -176,6 +175,7 @@ func (s *Store) saveFile(c credentials) error {
 	if err != nil || closeErr != nil || os.Rename(temporary, path) != nil {
 		return errors.New("cannot save ChatGPT credentials")
 	}
+	s.invalidateCache()
 	return nil
 }
 
@@ -200,6 +200,7 @@ func (s *Store) invalidateCache() {
 	storeCacheMu.Lock()
 	if e := storeCaches[path]; e != nil {
 		e.cachedValid = false
+		e.cached = credentials{}
 		e.lastStat = time.Time{}
 	}
 	storeCacheMu.Unlock()
@@ -323,7 +324,18 @@ func (s *Store) ForceRefresh(ctx context.Context, rejectedToken string) (string,
 		return "", err
 	}
 	s.invalidateCache()
-	return s.refreshLocked(ctx, nil, time.Minute, rejectedToken, true)
+	return s.refreshLocked(ctx, nil, time.Minute, rejectedToken, true, false)
+}
+
+// RefreshRejected retries only the credential actually rejected, never a different login.
+func (s *Store) RefreshRejected(ctx context.Context, rejected string) (string, error) {
+	if rejected == "" {
+		return "", errors.New("missing rejected token")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.refreshLocked(ctx, nil, 0, rejected, true, true)
 }
 
 func nextRefresherWait(err error, expiresAt time.Time, backoff time.Duration) (wait, nextBackoff time.Duration) {
@@ -379,7 +391,7 @@ func (s *Store) StartRefresher(ctx context.Context) {
 				return
 			}
 			stepCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_, expiresAt, err := s.refreshLockedWithExpiry(stepCtx, nil, proactiveRefreshLead, "", false)
+			_, expiresAt, err := s.refreshLockedWithExpiry(stepCtx, nil, proactiveRefreshLead, "", false, false)
 			cancel()
 
 			var wait time.Duration
@@ -436,7 +448,7 @@ func (s *Store) WarmToken(ctx context.Context) {
 		}
 		bgCtx, cancel := context.WithTimeout(parent, 15*time.Second)
 		defer cancel()
-		_, _ = s.refreshLocked(bgCtx, nil, 10*time.Minute, "", false)
+		_, _ = s.refreshLocked(bgCtx, nil, 10*time.Minute, "", false, false)
 	}()
 }
 
@@ -464,20 +476,20 @@ func (s *Store) TokenForAccount(ctx context.Context, account *Status) (string, e
 				}()
 				bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				_, _ = s.refreshLocked(bgCtx, accountCopy, 10*time.Minute, "", false)
+				_, _ = s.refreshLocked(bgCtx, accountCopy, 10*time.Minute, "", false, false)
 			}()
 		}
 		return tok, nil
 	}
-	return s.refreshLocked(ctx, account, time.Minute, "", false)
+	return s.refreshLocked(ctx, account, time.Minute, "", false, false)
 }
 
-func (s *Store) refreshLocked(ctx context.Context, account *Status, threshold time.Duration, rejectedToken string, force bool) (string, error) {
-	tok, _, err := s.refreshLockedWithExpiry(ctx, account, threshold, rejectedToken, force)
+func (s *Store) refreshLocked(ctx context.Context, account *Status, threshold time.Duration, rejectedToken string, force, strictRejected bool) (string, error) {
+	tok, _, err := s.refreshLockedWithExpiry(ctx, account, threshold, rejectedToken, force, strictRejected)
 	return tok, err
 }
 
-func (s *Store) refreshLockedWithExpiry(ctx context.Context, account *Status, threshold time.Duration, rejectedToken string, force bool) (string, time.Time, error) {
+func (s *Store) refreshLockedWithExpiry(ctx context.Context, account *Status, threshold time.Duration, rejectedToken string, force, strictRejected bool) (string, time.Time, error) {
 	unlock, err := s.lock(ctx)
 	if err != nil {
 		return "", time.Time{}, err
@@ -495,11 +507,15 @@ func (s *Store) refreshLockedWithExpiry(ctx context.Context, account *Status, th
 		return "", time.Time{}, errors.New("ChatGPT account changed")
 	}
 	path, _ := s.filename()
-	if !force && time.Until(c.ExpiresAt) > threshold {
+	if strictRejected && rejectedToken != "" {
+		if c.AccessToken != rejectedToken {
+			return "", time.Time{}, errors.New("ChatGPT credentials changed")
+		}
+		s.invalidateCache()
+	} else if !force && time.Until(c.ExpiresAt) > threshold {
 		s.updateCache(path, c)
 		return c.AccessToken, c.ExpiresAt, nil
-	}
-	if force && rejectedToken != "" && c.AccessToken != rejectedToken && time.Until(c.ExpiresAt) > threshold {
+	} else if force && rejectedToken != "" && c.AccessToken != rejectedToken && time.Until(c.ExpiresAt) > threshold {
 		s.updateCache(path, c)
 		return c.AccessToken, c.ExpiresAt, nil
 	}

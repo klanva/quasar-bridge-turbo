@@ -25,8 +25,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ ]]; then
-            echo 'Release tag must be vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH.TURBO.' >&2
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)|-(beta|rc)[1-9][0-9]*(\.(0|[1-9][0-9]*))?)?$ ]]; then
+            echo 'Release tag must be vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH.N, or vMAJOR.MINOR.PATCH-(beta|rc)N[.M].' >&2
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,6 +42,12 @@ jobs:
       - run: CGO_ENABLED=0 go build -trimpath -tags "noairplay,nomcp" -o /tmp/quasar-bridge-slim ./cmd/quasar-bridge
       - run: CGO_ENABLED=0 go build -trimpath -o /tmp/fast-ntp ./cmd/fast-ntp
       - run: CGO_ENABLED=0 go build -trimpath -o /tmp/qb-fastpath ./cmd/qb-fastpath
+      - name: Keep receiver and codecs out of Bridge
+        run: |
+          deps=$(go list -deps ./cmd/quasar-bridge)
+          if grep -E '/(station-airplay|go-aac|saprobe-alac)(/|$)' <<< "$deps"; then
+            exit 1
+          fi
       - name: Cross-platform compilation matrix
         shell: bash
         run: |
@@ -57,7 +63,6 @@ jobs:
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOARM=7 go build -trimpath -o "/tmp/fast-ntp-$os-$arch$ext" ./cmd/fast-ntp
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOARM=7 go build -trimpath -o "/tmp/qb-fastpath-$os-$arch$ext" ./cmd/qb-fastpath
           done
-      - run: CGO_ENABLED=0 go build -trimpath -o /tmp/station-pcm-package github.com/skrashevich/station-airplay/cmd/station-pcm-package
       - name: Check shell syntax
         run: |
           for script in install.sh tune-mini2.sh packaging/speaker/*.sh packaging/speaker/S96quasar-bridge; do
@@ -66,8 +71,7 @@ jobs:
       - name: Test standalone installation with BusyBox
         run: |
           docker run --rm -v "$PWD:/src:ro" -v /tmp/quasar-bridge:/test-binary:ro \
-            -v /tmp/station-pcm-package:/pcm-package-tool:ro \
-            -e QUASAR_TEST_BINARY=/test-binary -e STATION_PCM_PACKAGE_TOOL=/pcm-package-tool \
+            -e QUASAR_TEST_BINARY=/test-binary \
             -w /src python:3.13-alpine \
             python3 scripts/test-speaker-package.py
       - name: Build source archive

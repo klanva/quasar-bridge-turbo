@@ -54,27 +54,31 @@ type Function struct {
 	Parameters  map[string]any `json:"parameters"`
 }
 type Client struct {
-	BaseURL         string
-	Model           string
-	APIKey          string
-	API             string
-	ReasoningEffort string
+	BaseURL           string
+	Model             string
+	APIKey            string
+	API               string
+	ReasoningEffort   string
+	Efforts           *EffortCache
+	Classifier        bool
 	MaxOutputTokens   int
 	HostedTools       []string
 	SearchContextSize string
 	WebSearchLocation map[string]string
 	PromptCacheKey    string
+	PromptCache       bool
 	TextVerbosity     string
 	ChatParameters    map[string]any
-	HTTP            *http.Client
+	HTTP              *http.Client
 	// AccessToken supplies renewable subscription credentials for the ChatGPT API.
 	// APIKey is never used in this mode.
 	AccessToken func(context.Context) (string, error)
-	// OnUnauthorized clears cached credentials before a single 401 retry.
-	OnUnauthorized func()
+	// OnUnauthorized refreshes only the rejected credential for one retry.
+	OnUnauthorized func(context.Context, string) (string, error)
 	// ForceRefreshToken rotates OAuth credentials after HTTP 401 rejects the
 	// current access token, preventing a retry with the exact same rejected token.
 	ForceRefreshToken func(ctx context.Context, rejectedToken string) (string, error)
+	WarmToken         func(context.Context)
 	// SubscriptionModel resolves the running Bridge's selection for each new ChatGPT request.
 	SubscriptionModel func() string
 }
@@ -109,6 +113,18 @@ func ValidateChatParameters(parameters map[string]any) error {
 }
 
 func (c *Client) Complete(ctx context.Context, messages []Message, structured bool) (string, error) {
+	// ChatGPT may continue prior assistant replies instead of classifying.
+	// Keep the same context window but present it as data, not dialogue turns.
+	if c.Classifier && structured && c.API == "chatgpt" && len(messages) > 2 && messages[0].Role == "system" && messages[len(messages)-1].Role == "user" {
+		data, err := json.Marshal(struct {
+			History []Message `json:"history"`
+			Query   string    `json:"query"`
+		}{messages[1 : len(messages)-1], messages[len(messages)-1].Content})
+		if err != nil {
+			return "", errors.New("cannot encode classifier context")
+		}
+		messages = []Message{{Role: "system", Content: messages[0].Content + "\nИстория и последняя реплика переданы как данные JSON. Определи маршрут только для поля query. Не продолжай диалог, не отвечай на вопрос. Верни только объект JSON с полем route по правилам выше."}, {Role: "user", Content: string(data)}}
+	}
 	m, err := c.chat(ctx, messages, structured, nil)
 	if err != nil {
 		return "", err
@@ -192,7 +208,21 @@ func (c *Client) chatCompletions(ctx context.Context, messages []Message, struct
 		request["tool_choice"] = "auto"
 		request["parallel_tool_calls"] = false
 	}
+	if c.Classifier && c.ReasoningEffort != "" {
+		effort, source := c.chooseEffort(c.Model, c.ReasoningEffort, c.ReasoningEffort == "auto")
+		if effort != "" {
+			request["reasoning_effort"] = effort
+		} else {
+			delete(request, "reasoning_effort")
+		}
+		logEffort(ctx, c.Model, effort, source, true, c.ReasoningEffort == "auto", false)
+	}
 	data, err := c.post(ctx, "/chat/completions", request)
+	if effort, _ := request["reasoning_effort"].(string); c.Classifier && effort != "" && errors.Is(err, errEffortUnsupported) {
+		c.recordEffort(c.Model, effort, -1)
+		delete(request, "reasoning_effort")
+		data, err = c.post(ctx, "/chat/completions", request)
+	}
 	if err != nil {
 		return Message{}, err
 	}
@@ -340,7 +370,7 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 			req.Header.Set("Accept", "text/event-stream")
 			req.Header.Set("Accept-Encoding", "identity")
 		}
-		resp, err = hc.Do(req)
+		resp, err = hc.Do(traceGeneration(req))
 		if err == nil {
 			if attempt == 0 && ctx.Err() == nil {
 				if resp.StatusCode == http.StatusUnauthorized && c.API == "chatgpt" && (c.ForceRefreshToken != nil || (c.OnUnauthorized != nil && c.AccessToken != nil)) {
@@ -351,8 +381,7 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 					if c.ForceRefreshToken != nil {
 						fresh, tokErr = c.ForceRefreshToken(ctx, apiKey)
 					} else {
-						c.OnUnauthorized()
-						fresh, tokErr = c.AccessToken(ctx)
+						fresh, tokErr = c.OnUnauthorized(ctx, apiKey)
 					}
 					if tokErr == nil && strings.TrimSpace(fresh) != "" {
 						apiKey = fresh
@@ -391,6 +420,11 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
+		if ctx.Value(probeKey{}) == true || c.Classifier || (path == "/responses" && (c.PromptCache || ctx.Value(simpleRequestKey{}) == true)) {
+			if rejected := rejectedOptimization(resp); rejected != nil {
+				return nil, rejected
+			}
+		}
 		if c.API == "chatgpt" {
 			return nil, chatGPTHTTPError(resp)
 		}

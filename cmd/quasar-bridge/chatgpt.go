@@ -20,7 +20,7 @@ func newLLMClient(cfg config, apiKey string) *llm.Client {
 	hc := netproxy.DefaultHTTPClient()
 	c := &llm.Client{
 		BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, APIKey: apiKey,
-		API: cfg.LLMAPI, ReasoningEffort: cfg.LLMReasoningEffort,
+		API: cfg.LLMAPI, ReasoningEffort: cfg.LLMReasoningEffort, PromptCache: cfg.LLMPromptCache,
 		MaxOutputTokens: cfg.LLMMaxOutputTokens, HostedTools: cfg.LLMHostedTools,
 		ChatParameters: cfg.LLMChatParameters,
 		HTTP:           hc,
@@ -31,11 +31,20 @@ func newLLMClient(cfg config, apiKey string) *llm.Client {
 		c.SearchContextSize = "low"
 		c.WebSearchLocation = webSearchLocationFromEnv(cfg.AssistantTools.Timezone)
 	}
+	if c.ReasoningEffort == "auto" {
+		c.ReasoningEffort = ""
+	}
 	if cfg.LLMAPI == "chatgpt" {
+		trojan := netproxy.ConfigFromEnv()
+		if override := chatGPTHTTPClient(); override != nil && (trojan.Addr == "" || trojan.Password == "") {
+			hc = override
+			c.HTTP = override
+		}
 		store := &chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: hc}
 		c.AccessToken = store.Token
-		c.OnUnauthorized = store.InvalidateCache
+		c.OnUnauthorized = store.RefreshRejected
 		c.ForceRefreshToken = store.ForceRefresh
+		c.WarmToken = store.WarmToken
 		c.APIKey = ""
 	}
 	return c
@@ -76,6 +85,10 @@ func runChatGPTAuth(ctx context.Context, action, path, address string, out io.Wr
 		}
 	}
 	hc := netproxy.DefaultHTTPClient()
+	trojan := netproxy.ConfigFromEnv()
+	if override := chatGPTHTTPClient(); override != nil && (trojan.Addr == "" || trojan.Password == "") {
+		hc = override
+	}
 	store := &chatgpt.Store{Path: path, HTTP: hc}
 	switch action {
 	case "login":
@@ -101,7 +114,7 @@ func runChatGPTAuth(ctx context.Context, action, path, address string, out io.Wr
 		if err := printChatGPTStatus(ctx, store, out); err != nil {
 			return err
 		}
-		return listChatGPTModels(ctx, store.Token, hc, out)
+		return listChatGPTModels(ctx, store.Token, store.HTTP, out)
 	default:
 		return errors.New("chatgpt-auth must be login, status, logout or models")
 	}

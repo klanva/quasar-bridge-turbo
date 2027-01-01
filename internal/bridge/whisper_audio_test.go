@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	header "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/common/event_header"
@@ -562,5 +563,39 @@ func TestWhisperStreamExactParityWithBatch(t *testing.T) {
 	}
 	if _, err := wsPartial.Finish(); err == nil {
 		t.Fatal("Finish must reject truncated trailing page just like decodeWhisperOpus")
+	}
+}
+
+func TestWhisperWaitOnlyAtSynthesis(t *testing.T) {
+	for _, test := range []string{"whisper", "canceled"} {
+		t.Run(test, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n, up, _ := soundSession(t, nil)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				p := &nativeRequest{ctx: ctx, id: "test", ttsID: "tts", whisperDone: make(chan struct{})}
+				done := make(chan error, 1)
+				go func() { done <- n.synthesize(p, "Тихо.") }()
+				synctest.Wait()
+				if len(up) != 0 || len(done) != 0 {
+					t.Fatal("synthesis did not wait for audio analysis")
+				}
+				if test == "canceled" {
+					cancel()
+					if err := <-done; err != context.Canceled || len(up) != 0 {
+						t.Fatalf("unexpected canceled synthesis: %v", err)
+					}
+					return
+				}
+				p.inputWhisper = true
+				close(p.whisperDone)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if got := nextSoundFrame(t, up).Client.GetEvent().GetTtsGenerate().GetText(); got != `<speaker is_whisper="true">Тихо.` {
+					t.Fatalf("synthesis = %q", got)
+				}
+			})
+		})
 	}
 }

@@ -41,10 +41,13 @@ func isRetryableStreamErr(err error) bool {
 // ResponseTelemetry captures per-turn token, prompt-cache, and hosted web_search
 // telemetry extracted from OpenAI Responses SSE frames.
 type ResponseTelemetry struct {
-	InputTokens    int
-	CachedTokens   int
-	WebSearchCalls int
-	WebSearchMS    int64
+	InputTokens        int
+	CachedTokens       int
+	CacheReported      bool
+	CacheWriteTokens   int
+	CacheWriteReported bool
+	WebSearchCalls     int
+	WebSearchMS        int64
 }
 
 type textDeltaKey struct{}
@@ -106,6 +109,13 @@ func WithResponseTelemetry(ctx context.Context, fn func(ResponseTelemetry)) cont
 func responseTelemetryFromContext(ctx context.Context) func(ResponseTelemetry) {
 	fn, _ := ctx.Value(responseTelemetryKey{}).(func(ResponseTelemetry))
 	return fn
+}
+
+// WithoutSpeech prevents a private or tool-backed response from being spoken
+// before the whole answer and its directives have been checked.
+func WithoutSpeech(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, textDoneKey{}, (func())(nil))
+	return context.WithValue(ctx, textDeltaKey{}, (func(string))(nil))
 }
 
 // TextDeltaForTest exposes the registered text-delta callback for cross-package tests.
@@ -180,7 +190,6 @@ const (
 	sseEvDone
 	sseEvWSStart
 	sseEvWSCompleted
-	sseEvOutputAdded
 	sseEvHeavy
 )
 
@@ -194,11 +203,9 @@ func classifySSEEventType(raw []byte) sseEventKind {
 		return sseEvDone
 	case "response.web_search_call.in_progress", "response.web_search_call.searching":
 		return sseEvWSStart
-	case "response.output_item.added":
-		return sseEvOutputAdded
 	case "response.web_search_call.completed":
 		return sseEvWSCompleted
-	case "response.completed", "response.output_item.done", "response.failed", "response.incomplete", "error":
+	case "response.completed", "response.output_item.added", "response.output_item.done", "response.failed", "response.incomplete", "error":
 		return sseEvHeavy
 	default:
 		return sseEvIgnore
@@ -336,9 +343,9 @@ func scanSSEEventDecoder(dec *jsontext.Decoder, br *bytes.Reader, payload []byte
 
 // scanSSEEventFast parses an SSE JSON object in a zero-allocation byte pass
 // paired with strict RFC 8259 validation via jsontext.Value.IsValid. Heavy
-// events (response.completed, response.output_item.done, response.failed,
-// response.incomplete, error) bail immediately after reading "type" (~25 B) so
-// the caller can unmarshal the full payload once.
+// events (response.completed, response.output_item.added, response.output_item.done,
+// response.failed, response.incomplete, error) bail immediately after reading
+// "type" (~25 B) so the caller can unmarshal the full payload once.
 func scanSSEEventFast(dec *jsontext.Decoder, br *bytes.Reader, payload []byte, wantDelta bool) (kind sseEventKind, delta string, ok bool) {
 	i := skipJSONSpace(payload, 0)
 	if i >= len(payload) || payload[i] != '{' {
@@ -485,12 +492,21 @@ func emitCompletedTelemetry(completed *completedResponse, onTelemetry func(Respo
 	} else if elapsed == 0 && !wsFirstStart.IsZero() {
 		elapsed = time.Since(wsFirstStart)
 	}
-	onTelemetry(ResponseTelemetry{
-		InputTokens:    completed.Usage.InputTokens,
-		CachedTokens:   completed.Usage.InputTokensDetails.CachedTokens,
-		WebSearchCalls: calls,
-		WebSearchMS:    elapsed.Milliseconds(),
-	})
+	details := completed.Usage.InputTokensDetails
+	m := ResponseTelemetry{
+		InputTokens:        completed.Usage.InputTokens,
+		CacheReported:      details.CachedTokens != nil,
+		CacheWriteReported: details.CacheWriteTokens != nil,
+		WebSearchCalls:     calls,
+		WebSearchMS:        elapsed.Milliseconds(),
+	}
+	if details.CachedTokens != nil {
+		m.CachedTokens = *details.CachedTokens
+	}
+	if details.CacheWriteTokens != nil {
+		m.CacheWriteTokens = *details.CacheWriteTokens
+	}
+	onTelemetry(m)
 }
 
 func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([]byte, Message, error) {
@@ -527,6 +543,8 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		wsItemCalls   int
 		sawTextDelta  bool
 	)
+	// Status messages and function arguments never belong to the spoken reply.
+	allowSpeech := true
 	currentIdleTimeout := func() time.Duration {
 		if !wsActiveStart.IsZero() {
 			return sseWebSearchIdleTimeout
@@ -603,33 +621,32 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 			data.Reset()
 			return true, nil, Message{}, streamErr("LLM response stream not completed")
 		}
-		evKind, delta, ok := scanSSEEventFast(sseDec, sseReader, payload, hooks.onDelta != nil)
+		evKind, delta, ok := scanSSEEventFast(sseDec, sseReader, payload, allowSpeech && hooks.onDelta != nil)
 		if !ok {
 			data.Reset()
 			return true, nil, Message{}, errors.New("invalid LLM response stream")
 		}
 		if evKind != sseEvHeavy {
-			isWSAdded := evKind == sseEvOutputAdded && bytes.Contains(payload, sseWebSearchTag)
 			data.Reset()
 			switch evKind {
 			case sseEvDelta:
-				if hooks.onDelta == nil || delta != "" {
-					sawTextDelta = true
-				}
-				resetIdleTimer()
-				if hooks.onDelta != nil && delta != "" {
-					hooks.onDelta(delta)
+				if allowSpeech {
+					if hooks.onDelta == nil || delta != "" {
+						sawTextDelta = true
+					}
+					resetIdleTimer()
+					if hooks.onDelta != nil && delta != "" {
+						hooks.onDelta(delta)
+					}
+				} else {
+					resetIdleTimer()
 				}
 			case sseEvDone:
-				if hooks.onDone != nil {
+				if allowSpeech && hooks.onDone != nil {
 					hooks.onDone()
 				}
 			case sseEvWSStart:
 				recordWebSearchStart()
-			case sseEvOutputAdded:
-				if isWSAdded {
-					recordWebSearchStart()
-				}
 			case sseEvWSCompleted:
 				recordWebSearchCompleted()
 			}
@@ -640,6 +657,7 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 			Response    jsontext.Value `json:"response"`
 			OutputIndex *int           `json:"output_index"`
 			Item        jsontext.Value `json:"item"`
+			Delta       string         `json:"delta"`
 		}
 		err := json.Unmarshal(payload, &event)
 		if err != nil || event.Type == "" {
@@ -647,6 +665,50 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 			return true, nil, Message{}, errors.New("invalid LLM response stream")
 		}
 		switch event.Type {
+		case "response.output_text.delta":
+			data.Reset()
+			if allowSpeech {
+				if hooks.onDelta == nil || event.Delta != "" {
+					sawTextDelta = true
+				}
+				resetIdleTimer()
+				if hooks.onDelta != nil && event.Delta != "" {
+					hooks.onDelta(event.Delta)
+				}
+			} else {
+				resetIdleTimer()
+			}
+			return false, nil, Message{}, nil
+		case "response.output_text.done":
+			data.Reset()
+			if allowSpeech && hooks.onDone != nil {
+				hooks.onDone()
+			}
+			return false, nil, Message{}, nil
+		case "response.web_search_call.in_progress", "response.web_search_call.searching":
+			data.Reset()
+			recordWebSearchStart()
+			return false, nil, Message{}, nil
+		case "response.web_search_call.completed":
+			data.Reset()
+			recordWebSearchCompleted()
+			return false, nil, Message{}, nil
+		case "response.output_item.added":
+			var item struct {
+				Type  string `json:"type"`
+				Role  string `json:"role"`
+				Phase string `json:"phase"`
+			}
+			if json.Unmarshal(event.Item, &item) == nil {
+				if item.Type == "web_search_call" {
+					recordWebSearchStart()
+				}
+				allowSpeech = item.Type == "message" && item.Role == "assistant" && (item.Phase == "" || item.Phase == "final_answer")
+			} else {
+				allowSpeech = false
+			}
+			data.Reset()
+			return false, nil, Message{}, nil
 		case "response.output_item.done":
 			if event.OutputIndex == nil || *event.OutputIndex < 0 {
 				data.Reset()

@@ -5,18 +5,17 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
+	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/skrashevich/quasar-bridge/internal/assistant"
-	airplay "github.com/skrashevich/station-airplay"
 )
 
+// Legacy config reader and HTTP diagnostics only. The service owns its settings.
 type airPlayConfig struct {
 	Disabled        bool     `json:"disabled"`
 	Name            string   `json:"name"`
@@ -29,6 +28,25 @@ type airPlayConfig struct {
 	InitialVolumeDB *float64 `json:"initial_volume_db"`
 }
 
+type airPlayState string
+
+const (
+	airPlayStopped  airPlayState = "stopped"
+	airPlayStarting airPlayState = "starting"
+	airPlayRunning  airPlayState = "running"
+	airPlayStopping airPlayState = "stopping"
+)
+
+type airPlayStatus struct {
+	State     airPlayState `json:"state"`
+	Name      string       `json:"name"`
+	Address   string       `json:"address"`
+	Error     string       `json:"error"`
+	Connected bool         `json:"connected"`
+	Playing   bool         `json:"playing"`
+	VolumeDB  float64      `json:"volume_db"`
+}
+
 func (c *airPlayConfig) defaults() {
 	if c.DataDir == "" {
 		state := os.Getenv("QUASAR_DATA_DIR")
@@ -39,28 +57,27 @@ func (c *airPlayConfig) defaults() {
 	}
 }
 
-func (c airPlayConfig) buildConfig() (airplay.Config, error) {
-	cfg := airplay.Config{Name: c.Name, Interface: c.Interface, ListenAddress: c.ListenAddress, DataDir: c.DataDir, Aplay: c.Aplay, Device: c.Device, InitialVolumeDB: c.InitialVolumeDB, Logger: slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo)}
-	if c.OutputDelayMS != nil {
-		if *c.OutputDelayMS < 0 || *c.OutputDelayMS > 5000 {
-			return cfg, errors.New("airplay.output_delay_ms must be between 0 and 5000")
-		}
-		cfg.OutputDelay = new(time.Duration(*c.OutputDelayMS) * time.Millisecond)
+func (c airPlayConfig) validate() error {
+	if c.OutputDelayMS != nil && (*c.OutputDelayMS < 0 || *c.OutputDelayMS > 5000) {
+		return errors.New("airplay.output_delay_ms must be between 0 and 5000")
 	}
-	return cfg, nil
-}
-
-func (c airPlayConfig) receiverConfig() (airplay.Config, error) {
-	cfg, err := c.buildConfig()
-	if err != nil {
-		return cfg, err
+	if c.Disabled {
+		return nil
 	}
-	if !c.Disabled {
-		if _, err := airplay.New(cfg); err != nil {
-			return cfg, fmt.Errorf("invalid airplay settings: %w", err)
-		}
+	if c.InitialVolumeDB != nil && (math.IsNaN(*c.InitialVolumeDB) || *c.InitialVolumeDB < -144 || *c.InitialVolumeDB > 0) {
+		return errors.New("airplay.initial_volume_db must be between -144 and 0")
 	}
-	return cfg, nil
+	if c.Name != "" && (len(c.Name) > 63 || strings.TrimSpace(c.Name) == "" || strings.ContainsAny(c.Name, "\r\n\x00")) {
+		return errors.New("invalid AirPlay receiver name")
+	}
+	if strings.TrimSpace(c.DataDir) == "" {
+		return errors.New("AirPlay data directory is required")
+	}
+	if c.ListenAddress != "" {
+		_, _, err := net.SplitHostPort(c.ListenAddress)
+		return err
+	}
+	return nil
 }
 
 type airPlayReceiver interface {
@@ -68,7 +85,7 @@ type airPlayReceiver interface {
 	Stop(context.Context) error
 	Control(context.Context, string) error
 	SetVolume(context.Context, float64) error
-	Status() airplay.Status
+	Status() airPlayStatus
 }
 
 type airPlayControl struct {
@@ -80,15 +97,19 @@ func newAirPlayControl(app context.Context, cfg airPlayConfig) (*airPlayControl,
 	if cfg.Disabled {
 		return nil, nil
 	}
-	options, err := cfg.buildConfig()
-	if err != nil {
+	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	receiver, err := airplay.New(options)
-	if err != nil {
-		return nil, fmt.Errorf("invalid airplay settings: %w", err)
+	return &airPlayControl{receiver: &airPlayProcess{config: cfg}, app: app}, nil
+}
+
+// Available can change while the panel, voice engine and tools are running.
+func (c *airPlayControl) Available() bool {
+	if c == nil {
+		return false
 	}
-	return &airPlayControl{receiver: receiver, app: app}, nil
+	proc, ok := c.receiver.(*airPlayProcess)
+	return !ok || proc.available()
 }
 
 func (c *airPlayControl) Control(ctx context.Context, action string) (string, error) {
@@ -113,11 +134,11 @@ func (c *airPlayControl) Control(ctx context.Context, action string) (string, er
 	case "status":
 		state := c.receiver.Status()
 		switch state.State {
-		case airplay.StateRunning:
+		case airPlayRunning:
 			return "AirPlay включён и готов к подключению.", nil
-		case airplay.StateStarting:
+		case airPlayStarting:
 			return "AirPlay запускается.", nil
-		case airplay.StateStopping:
+		case airPlayStopping:
 			return "AirPlay выключается.", nil
 		default:
 			if state.Error != "" {
@@ -130,22 +151,13 @@ func (c *airPlayControl) Control(ctx context.Context, action string) (string, er
 	}
 }
 
-func (c *airPlayControl) Status(ctx context.Context) (assistant.AirPlayStatus, error) {
-	if err := ctx.Err(); err != nil {
-		return assistant.AirPlayStatus{}, err
-	}
-	state := c.receiver.Status()
-	return assistant.AirPlayStatus{
-		Enabled: true, State: string(state.State), Name: state.Name,
-		Connected: state.Connected, Playing: state.Playing, VolumeDB: state.VolumeDB,
-		Error: state.Error,
-	}, nil
-}
-
 // airPlayHealth reports receiver readiness, not whether a sender is playing audio.
 func airPlayHealth(c *airPlayControl) map[string]any {
 	if c == nil {
 		return map[string]any{"enabled": false, "state": "stopped"}
+	}
+	if !c.Available() {
+		return map[string]any{"enabled": false, "state": "stopped", "plugin_required": true}
 	}
 	state := c.receiver.Status()
 	return map[string]any{"enabled": true, "state": state.State, "name": state.Name, "address": state.Address, "error": state.Error, "connected": state.Connected, "playing": state.Playing, "volume_db": state.VolumeDB}
@@ -156,7 +168,7 @@ func (c *airPlayControl) Active(ctx context.Context) bool {
 		return false
 	}
 	state := c.receiver.Status()
-	return state.State == airplay.StateRunning && state.Connected
+	return state.State == airPlayRunning && state.Connected
 }
 
 func (c *airPlayControl) ControlMedia(ctx context.Context, action string) (string, error) {
