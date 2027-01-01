@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skrashevich/quasar-bridge/internal/bridge"
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 )
@@ -213,5 +214,51 @@ func TestHydrateDialogueFromJournal(t *testing.T) {
 	}
 	if n := hydrateDialogueFromJournal(dialogue.New(dlgCfg), journal.Config{Enabled: true, Path: dir}, dlgCfg); n != 0 {
 		t.Fatalf("directory path returned %d, want 0", n)
+	}
+}
+
+func TestTuneTurboRoutingDialogueRecall(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	stock := `{
+  "listen": "127.0.0.1:8443",
+  "mode": "hybrid",
+  "llm_api": "chatgpt",
+  "llm_model": "gpt-5-mini",
+  "llm_chatgpt_auth_file": "/data/opt/quasar-bridge/chatgpt-auth.json",
+  "allowed_ips": ["127.0.0.1", "::1"]
+}`
+	if err := os.WriteFile(cfgPath, []byte(stock), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTuneAction("bridge-config", "", "", cfgPath, "Москва"); err != nil {
+		t.Fatalf("bridge-config patch failed: %v", err)
+	}
+	cfg, err := readConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("readConfig failed: %v", err)
+	}
+	eng := &bridge.Engine{}
+	if err := eng.SetRouting(cfg.Routing); err != nil {
+		t.Fatalf("SetRouting failed: %v", err)
+	}
+
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{"Алиса напомни что я у тебя спрашивал", "llm"},
+		{"Напомни о чём мы говорили", "llm"},
+		{"Про что мы общались", "llm"},
+		{"Что ты ответила в тот раз", "llm"},
+		{"Напомни про что мы общались", "llm"},
+		{"Что я спрашивал в прошлый раз", "llm"},
+		{"Напомни купить хлеб в 7 вечера", "yandex"},
+	}
+	for _, tc := range cases {
+		dec := eng.Decide(context.Background(), tc.query)
+		if dec.Route != tc.want {
+			t.Errorf("Decide(%q) = route %q (rule=%q source=%q), want %q", tc.query, dec.Route, dec.Rule, dec.Source, tc.want)
+		}
 	}
 }
