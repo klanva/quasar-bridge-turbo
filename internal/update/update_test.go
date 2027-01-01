@@ -54,6 +54,9 @@ func TestCheckComparesStableVersions(t *testing.T) {
 		newer, known bool
 	}{
 		{"v1.2.4", "1.2.3", true, true}, {"v1.10.0", "1.9.9", true, true},
+		{"v0.8.2.1", "0.8.2", true, true}, {"v0.8.2.1", "0.8.2.1", false, true},
+		{"v0.8.2.10", "0.8.2.2", true, true}, {"v0.8.3", "0.8.2.9", true, true},
+		{"v0.8.2", "0.8.2.1", false, true},
 		{"v1.2.3", "v1.2.3", false, true}, {"v1.2.2", "1.2.3", false, true},
 		{"v1.2.4", "dev", false, false},
 	} {

@@ -35,7 +35,7 @@ const maxArchive = 32 << 20
 const maxExtracted = 96 << 20
 
 var getStableVersion = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+	return regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$`)
 })
 
 type Status struct {
@@ -111,11 +111,19 @@ func (u *Updater) Check(ctx context.Context) (Status, error) {
 	latest := getStableVersion().FindStringSubmatch(release.Tag)
 	status := Status{CurrentVersion: u.currentVersion, CurrentVersionKnown: current != nil, LatestVersion: strings.TrimPrefix(release.Tag, "v"), ReleaseURL: repository + "/releases/tag/" + release.Tag}
 	if current != nil {
-		for i := 1; i <= 3; i++ {
-			if current[i] == latest[i] {
+		for i := 1; i <= 4; i++ {
+			curPart := current[i]
+			if curPart == "" {
+				curPart = "0"
+			}
+			latPart := latest[i]
+			if latPart == "" {
+				latPart = "0"
+			}
+			if curPart == latPart {
 				continue
 			}
-			status.UpdateAvailable = len(latest[i]) > len(current[i]) || len(latest[i]) == len(current[i]) && latest[i] > current[i]
+			status.UpdateAvailable = len(latPart) > len(curPart) || len(latPart) == len(curPart) && latPart > curPart
 			break
 		}
 	}
