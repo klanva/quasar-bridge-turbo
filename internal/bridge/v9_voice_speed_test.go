@@ -587,6 +587,7 @@ func TestWebSearchCueSplicesOntoOpenProgressStream(t *testing.T) {
 		nil,
 	)
 	defer n.Close()
+	n.SearchCues = true
 	n.webCues = cache
 
 	pctx, pcancel := context.WithCancel(t.Context())
@@ -786,6 +787,7 @@ func TestEarlyCueTimerFiresEarlyCancelsOnDeltaAndNeverDoubleFires(t *testing.T) 
 		nil,
 	)
 	defer n.Close()
+	n.SearchCues = true
 	n.webCues = cache
 	n.EarlyCueDelay = 25 * time.Millisecond
 	n.SlowCueDelay = 120 * time.Millisecond
@@ -922,6 +924,7 @@ func TestWebSearchCueRotatesAndSynthesizesLiveWhenProgressStreamAlreadyOpen(t *t
 
 	n := NewNative(t.Context(), up, down, nil)
 	defer n.Close()
+	n.SearchCues = true
 	n.webCues = newWebCueCache()
 	// Pre-populate only phrase 0 in cache, then simulate two turns where progress
 	// priming already opened the stream (p.streaming=true, p.audioStarted=true).
@@ -961,5 +964,35 @@ func TestWebSearchCueRotatesAndSynthesizesLiveWhenProgressStreamAlreadyOpen(t *t
 	defer mu.Unlock()
 	if len(sentTexts) != 1 || sentTexts[0] != webSearchCueTexts[1] {
 		t.Fatalf("expected live TTS synthesis for rotated phrase %q on open progress stream, got %v", webSearchCueTexts[1], sentTexts)
+	}
+}
+
+func TestSearchCuesDisabledByDefaultAndControlledByTuning(t *testing.T) {
+	var emitted atomic.Int32
+	n := NewNative(t.Context(),
+		func(context.Context, websocket.MessageType, []byte) error { emitted.Add(1); return nil },
+		func(context.Context, websocket.MessageType, []byte) error { emitted.Add(1); return nil },
+		nil,
+	)
+	defer n.Close()
+	n.EarlyCueDelay = 10 * time.Millisecond
+	n.SlowCueDelay = 20 * time.Millisecond
+	n.Tuning = &RuntimeTuning{} // SearchCues zero-value == false
+
+	pctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := &nativeRequest{id: "off-1", requestID: "r-off", ctx: pctx, cancel: cancel}
+	n.mu.Lock()
+	n.requests[p.id] = p
+	n.listenTurn = p
+	n.mu.Unlock()
+
+	stop := n.startEarlyCueTimer(p, "Какой курс доллара сегодня?")
+	n.triggerWebSearchCue(p)
+	time.Sleep(50 * time.Millisecond)
+	stop()
+
+	if got := emitted.Load(); got != 0 {
+		t.Fatalf("search cues must stay completely silent by default, got %d emitted frames", got)
 	}
 }

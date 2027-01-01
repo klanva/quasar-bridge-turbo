@@ -142,6 +142,9 @@ func (n *Native) cueCache() *webCueCache {
 // emitting its first text token (SlowCueDelay). Cancelled immediately on the
 // first text delta or turn completion so fast replies stay completely clean.
 func (n *Native) startEarlyCueTimer(p *nativeRequest, text string) func() {
+	if !n.searchCuesEnabled() {
+		return func() {}
+	}
 	var delay time.Duration
 	if needsWebSearch(text) {
 		delay = n.EarlyCueDelay
@@ -185,6 +188,9 @@ func (n *Native) startEarlyCueTimer(p *nativeRequest, text string) func() {
 // live web_search, eliminating 1.5-3.5s of dead air while keeping the Ogg Opus
 // stream open for 0ms splicing of the real answer.
 func (n *Native) triggerWebSearchCue(p *nativeRequest) {
+	if !n.searchCuesEnabled() {
+		return
+	}
 	n.mu.Lock()
 	if p.canceled || p.ctx.Err() != nil || p.soundRequest != nil || p.inputWhisper || p.firstDeltaSeen.Load() || p.cueFired {
 		n.mu.Unlock()

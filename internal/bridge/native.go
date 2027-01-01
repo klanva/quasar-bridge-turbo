@@ -497,6 +497,7 @@ type Native struct {
 	SpeculativeIdleDelay time.Duration
 	SkipListenOnMusic    bool
 	DecisionDelay        time.Duration
+	SearchCues           bool
 	EarlyCueDelay        time.Duration
 	SlowCueDelay         time.Duration
 	ProgressAfter     time.Duration
@@ -508,6 +509,13 @@ func (n *Native) streamingTTSEnabled() bool {
 		return n.Tuning.StreamingTTS.Load()
 	}
 	return n.StreamingTTS
+}
+
+func (n *Native) searchCuesEnabled() bool {
+	if n.Tuning != nil {
+		return n.Tuning.SearchCues.Load()
+	}
+	return n.SearchCues
 }
 
 func (n *Native) skipListenOnMusicEnabled() bool {

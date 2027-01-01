@@ -15,6 +15,7 @@ type RuntimeTuning struct {
 	SpeculativeASR    atomic.Bool
 	SkipListenOnMusic atomic.Bool
 	AutoWhisper       atomic.Bool
+	SearchCues        atomic.Bool
 }
 
 // TurnMetric captures latency and routing telemetry for a single voice/text turn.

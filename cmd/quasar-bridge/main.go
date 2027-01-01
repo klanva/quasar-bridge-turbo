@@ -303,12 +303,15 @@ func main() {
 	startedAt := time.Now()
 	smartWebSearch := strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SMART_WEB_SEARCH")), "1") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SMART_WEB_SEARCH")), "true")
+	searchCues := strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SEARCH_CUES")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SEARCH_CUES")), "true")
 	tuning := &bridge.RuntimeTuning{}
 	tuning.StreamingTTS.Store((cfg.LLMAPI == "chatgpt" || cfg.LLMAPI == "responses") && !cfg.LLMTTSMarkup && !cfg.AssistantTools.Enabled)
 	tuning.SmartWebSearch.Store(smartWebSearch)
 	tuning.SpeculativeASR.Store(true)
 	tuning.SkipListenOnMusic.Store(true)
 	tuning.AutoWhisper.Store(true)
+	tuning.SearchCues.Store(searchCues)
 	metrics := bridge.NewMetricsStore(20)
 	lc := newLLMClient(cfg, os.Getenv("QUASAR_LLM_API_KEY"))
 	engine := &bridge.Engine{
@@ -523,6 +526,7 @@ func main() {
 			n.GateText = false
 			n.ShouldListen = cfg.ListenAfterReply
 			n.StreamingTTS = tuning.StreamingTTS.Load()
+			n.SearchCues = tuning.SearchCues.Load()
 			n.EarlyCueDelay = 350 * time.Millisecond
 			n.SlowCueDelay = 850 * time.Millisecond
 			n.SkipListenOnMusic = tuning.SkipListenOnMusic.Load()
@@ -588,6 +592,7 @@ func main() {
 			"speculative_asr":      tuning.SpeculativeASR.Load(),
 			"skip_listen_on_music": tuning.SkipListenOnMusic.Load(),
 			"auto_whisper":         tuning.AutoWhisper.Load(),
+			"search_cues":          tuning.SearchCues.Load(),
 		}
 		return result
 	}

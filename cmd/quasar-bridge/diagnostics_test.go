@@ -238,7 +238,10 @@ func TestDiagnosticsTuningEndpoint(t *testing.T) {
 	mux := http.NewServeMux()
 	registerDiagnosticsAPI(mux, diagnosticControl{Tuning: tuning})
 
-	req := httptest.NewRequest("POST", "http://localhost:2704/diagnostics/api/tuning", strings.NewReader(`{"streaming_tts":false,"auto_whisper":true}`))
+	if tuning.SearchCues.Load() {
+		t.Fatal("search_cues must default to false")
+	}
+	req := httptest.NewRequest("POST", "http://localhost:2704/diagnostics/api/tuning", strings.NewReader(`{"streaming_tts":false,"auto_whisper":true,"search_cues":true}`))
 	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -246,8 +249,8 @@ func TestDiagnosticsTuningEndpoint(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("tuning update failed: %d %s", w.Code, w.Body.String())
 	}
-	if tuning.StreamingTTS.Load() || !tuning.SmartWebSearch.Load() || !tuning.AutoWhisper.Load() {
-		t.Fatalf("tuning flags not updated cleanly: stream=%v ws=%v whisper=%v", tuning.StreamingTTS.Load(), tuning.SmartWebSearch.Load(), tuning.AutoWhisper.Load())
+	if tuning.StreamingTTS.Load() || !tuning.SmartWebSearch.Load() || !tuning.AutoWhisper.Load() || !tuning.SearchCues.Load() {
+		t.Fatalf("tuning flags not updated cleanly: stream=%v ws=%v whisper=%v cues=%v", tuning.StreamingTTS.Load(), tuning.SmartWebSearch.Load(), tuning.AutoWhisper.Load(), tuning.SearchCues.Load())
 	}
 }
 

@@ -80,6 +80,7 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 			SpeculativeASR    *bool `json:"speculative_asr"`
 			SkipListenOnMusic *bool `json:"skip_listen_on_music"`
 			AutoWhisper       *bool `json:"auto_whisper"`
+			SearchCues        *bool `json:"search_cues"`
 		}
 		if !readDiagnosticJSON(w, r, &req) {
 			return
@@ -102,6 +103,9 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 		if req.AutoWhisper != nil {
 			control.Tuning.AutoWhisper.Store(*req.AutoWhisper)
 		}
+		if req.SearchCues != nil {
+			control.Tuning.SearchCues.Store(*req.SearchCues)
+		}
 		writeDiagnosticJSON(w, http.StatusOK, map[string]any{
 			"tuning": map[string]bool{
 				"streaming_tts":        control.Tuning.StreamingTTS.Load(),
@@ -109,6 +113,7 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 				"speculative_asr":      control.Tuning.SpeculativeASR.Load(),
 				"skip_listen_on_music": control.Tuning.SkipListenOnMusic.Load(),
 				"auto_whisper":         control.Tuning.AutoWhisper.Load(),
+				"search_cues":          control.Tuning.SearchCues.Load(),
 			},
 		})
 	})

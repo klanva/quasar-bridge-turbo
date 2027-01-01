@@ -290,6 +290,7 @@ func TestWebSearchCueLiveCaptureCachedSpliceAndWhisperSkip(t *testing.T) {
 		}, engine)
 		defer n.Close()
 		n.StreamingTTS = true
+		n.SearchCues = true
 		n.Metrics = metrics
 		n.webCues = cueCache
 		n.ProgressAfter = 2 * time.Second
