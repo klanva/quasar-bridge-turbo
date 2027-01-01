@@ -14,6 +14,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +52,7 @@ var (
 	}
 
 	warmColdTimeout       = 3500 * time.Millisecond
-	warmReusedTimeout     = 900 * time.Millisecond
+	warmReusedTimeout     = 550 * time.Millisecond
 	trojanOuterTLSTimeout = 5 * time.Second
 
 	trojanDNSSoftTTL = 10 * time.Minute
@@ -121,6 +122,23 @@ func closeIdleConns(client *http.Client) {
 		return
 	}
 	client.CloseIdleConnections()
+}
+
+func forceCloseConn(conn net.Conn) {
+	now := time.Now()
+	for conn != nil {
+		_ = conn.SetDeadline(now)
+		_ = conn.Close()
+		unwrapper, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			return
+		}
+		next := unwrapper.NetConn()
+		if next == conn {
+			return
+		}
+		conn = next
+	}
 }
 
 // GlobalTunnelHealth returns the latest recorded outbound tunnel health snapshot.
@@ -321,6 +339,7 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 			reqCtx, cancel := context.WithTimeout(ctx, warmColdTimeout)
 			var reusedTimerMu sync.Mutex
 			var reusedTimer *time.Timer
+			var reusedConn net.Conn
 			var done atomic.Bool
 			if attempt == 0 {
 				trace := &httptrace.ClientTrace{
@@ -329,12 +348,22 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 							return
 						}
 						reusedTimerMu.Lock()
-						if !done.Load() && reusedTimer == nil {
-							reusedTimer = time.AfterFunc(warmReusedTimeout, func() {
-								if !done.Load() {
+						if !done.Load() {
+							reusedConn = info.Conn
+							if reusedTimer == nil {
+								reusedTimer = time.AfterFunc(warmReusedTimeout, func() {
+									reusedTimerMu.Lock()
+									if done.Load() {
+										reusedTimerMu.Unlock()
+										return
+									}
+									conn := reusedConn
+									reusedConn = nil
+									reusedTimerMu.Unlock()
+									forceCloseConn(conn)
 									cancel()
-								}
-							})
+								})
+							}
 						}
 						reusedTimerMu.Unlock()
 					},
@@ -349,14 +378,19 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 			req.Header.Set("Accept-Encoding", "identity")
 			start := time.Now()
 			resp, err := client.Do(req)
-			done.Store(true)
 			reusedTimerMu.Lock()
+			done.Store(true)
 			if reusedTimer != nil {
 				reusedTimer.Stop()
 			}
+			conn := reusedConn
+			reusedConn = nil
 			reusedTimerMu.Unlock()
 			rtt := time.Since(start)
 			if err != nil {
+				if ctx.Err() == nil {
+					forceCloseConn(conn)
+				}
 				cancel()
 				recordTunnelProbe("", 0, rtt, err)
 				if attempt == 0 && ctx.Err() == nil {
@@ -375,8 +409,60 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 	}()
 }
 
+const maxCachedIPv4Addrs = 4
+
+func formatIPv4Addrs(ips []net.IP, port string) []string {
+	addrs := make([]string, 0, min(len(ips), maxCachedIPv4Addrs))
+	for _, ip := range ips {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			continue
+		}
+		a := net.JoinHostPort(ip4.String(), port)
+		if slices.Contains(addrs, a) {
+			continue
+		}
+		addrs = append(addrs, a)
+		if len(addrs) >= maxCachedIPv4Addrs {
+			break
+		}
+	}
+	return addrs
+}
+
+func promoteAddr(addrs []string, working string) []string {
+	idx := slices.Index(addrs, working)
+	if idx <= 0 {
+		return addrs
+	}
+	reordered := make([]string, len(addrs))
+	reordered[0] = working
+	copy(reordered[1:], addrs[:idx])
+	copy(reordered[idx+1:], addrs[idx+1:])
+	return reordered
+}
+
+func dialIPv4Addrs(ctx context.Context, dialer *net.Dialer, addrs []string, tried []string) (net.Conn, string, []string, error) {
+	var lastErr error
+	for _, a := range addrs {
+		if slices.Contains(tried, a) {
+			continue
+		}
+		tried = append(tried, a)
+		conn, err := dialer.DialContext(ctx, "tcp4", a)
+		if err == nil {
+			return conn, a, tried, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, "", tried, err
+		}
+	}
+	return nil, "", tried, lastErr
+}
+
 type cachedHostEntry struct {
-	addr       string
+	addrs      []string
 	softExp    time.Time
 	hardExp    time.Time
 	refreshing atomic.Bool
@@ -405,7 +491,7 @@ func NewCachingDialer(dialer *net.Dialer, ttl time.Duration) func(ctx context.Co
 	var mu sync.RWMutex
 	cache := make(map[string]*cachedHostEntry, 4)
 
-	updateEntry := func(addr, resolved string) {
+	updateEntry := func(addr string, resolved []string) {
 		now := time.Now()
 		mu.Lock()
 		e := cache[addr]
@@ -413,9 +499,16 @@ func NewCachingDialer(dialer *net.Dialer, ttl time.Duration) func(ctx context.Co
 			e = &cachedHostEntry{}
 			cache[addr] = e
 		}
-		e.addr = resolved
+		e.addrs = resolved
 		e.softExp = now.Add(softTTL)
 		e.hardExp = now.Add(hardTTL)
+		mu.Unlock()
+	}
+	promoteEntry := func(addr, working string) {
+		mu.Lock()
+		if e := cache[addr]; e != nil {
+			e.addrs = promoteAddr(e.addrs, working)
+		}
 		mu.Unlock()
 	}
 
@@ -430,10 +523,10 @@ func NewCachingDialer(dialer *net.Dialer, ttl time.Duration) func(ctx context.Co
 		now := time.Now()
 		mu.RLock()
 		e := cache[addr]
-		var cached string
+		var cached []string
 		var withinHard, stale bool
-		if e != nil && e.addr != "" && now.Before(e.hardExp) {
-			cached = e.addr
+		if e != nil && len(e.addrs) > 0 && now.Before(e.hardExp) {
+			cached = e.addrs
 			withinHard = true
 			stale = !now.Before(e.softExp)
 		}
@@ -445,35 +538,58 @@ func NewCachingDialer(dialer *net.Dialer, ttl time.Duration) func(ctx context.Co
 					defer entry.refreshing.Store(false)
 					bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
-					if ips, lookupErr := resolveIPv4(bgCtx, host); lookupErr == nil && len(ips) > 0 {
-						updateEntry(addr, net.JoinHostPort(ips[0].String(), port))
+					if ips, lookupErr := resolveIPv4(bgCtx, host); lookupErr == nil {
+						if resolved := formatIPv4Addrs(ips, port); len(resolved) > 0 {
+							updateEntry(addr, resolved)
+						}
 					}
 				}(e)
 			}
-			raw, dialErr := dialer.DialContext(ctx, "tcp4", cached)
+			raw, used, tried, dialErr := dialIPv4Addrs(ctx, dialer, cached, nil)
 			if dialErr == nil {
+				if used != cached[0] {
+					promoteEntry(addr, used)
+				}
 				return raw, nil
 			}
 			if ctx.Err() != nil {
 				return nil, dialErr
 			}
 			ips, lookupErr := resolveIPv4(ctx, host)
-			if lookupErr != nil || len(ips) == 0 {
+			if lookupErr != nil {
 				return nil, dialErr
 			}
-			resolved := net.JoinHostPort(ips[0].String(), port)
+			resolved := formatIPv4Addrs(ips, port)
+			if len(resolved) == 0 {
+				return nil, dialErr
+			}
 			updateEntry(addr, resolved)
-			if resolved == cached {
-				return nil, dialErr
+			raw, used, _, retryErr := dialIPv4Addrs(ctx, dialer, resolved, tried)
+			if raw != nil {
+				if used != resolved[0] {
+					promoteEntry(addr, used)
+				}
+				return raw, nil
 			}
-			return dialer.DialContext(ctx, "tcp4", resolved)
+			if retryErr != nil {
+				return nil, retryErr
+			}
+			return nil, dialErr
 		}
 
 		ips, lookupErr := resolveIPv4(ctx, host)
-		if lookupErr == nil && len(ips) > 0 {
-			resolved := net.JoinHostPort(ips[0].String(), port)
-			updateEntry(addr, resolved)
-			return dialer.DialContext(ctx, "tcp4", resolved)
+		if lookupErr == nil {
+			if resolved := formatIPv4Addrs(ips, port); len(resolved) > 0 {
+				updateEntry(addr, resolved)
+				raw, used, _, dialErr := dialIPv4Addrs(ctx, dialer, resolved, nil)
+				if dialErr == nil {
+					if used != resolved[0] {
+						promoteEntry(addr, used)
+					}
+					return raw, nil
+				}
+				return nil, dialErr
+			}
 		}
 		return dialer.DialContext(ctx, network, addr)
 	}
@@ -489,7 +605,7 @@ type trojanDialer struct {
 	tlsConfig *tls.Config
 
 	resolveMu     sync.RWMutex
-	resolvedAddr  string
+	resolvedAddrs []string
 	resolvedSoft  time.Time
 	resolvedHard  time.Time
 	dnsRefreshing atomic.Bool
@@ -518,12 +634,18 @@ func newTrojanDialer(cfg Config, dialer *net.Dialer) *trojanDialer {
 	}
 }
 
-func (d *trojanDialer) updateResolved(resolved string) {
+func (d *trojanDialer) updateResolved(resolved []string) {
 	now := time.Now()
 	d.resolveMu.Lock()
-	d.resolvedAddr = resolved
+	d.resolvedAddrs = resolved
 	d.resolvedSoft = now.Add(trojanDNSSoftTTL)
 	d.resolvedHard = now.Add(trojanDNSHardTTL)
+	d.resolveMu.Unlock()
+}
+
+func (d *trojanDialer) promoteResolved(working string) {
+	d.resolveMu.Lock()
+	d.resolvedAddrs = promoteAddr(d.resolvedAddrs, working)
 	d.resolveMu.Unlock()
 }
 
@@ -533,8 +655,8 @@ func (d *trojanDialer) dialAddr(ctx context.Context) (net.Conn, error) {
 	}
 	now := time.Now()
 	d.resolveMu.RLock()
-	cached := d.resolvedAddr
-	withinHard := cached != "" && now.Before(d.resolvedHard)
+	cached := d.resolvedAddrs
+	withinHard := len(cached) > 0 && now.Before(d.resolvedHard)
 	stale := !now.Before(d.resolvedSoft)
 	d.resolveMu.RUnlock()
 
@@ -544,35 +666,58 @@ func (d *trojanDialer) dialAddr(ctx context.Context) (net.Conn, error) {
 				defer d.dnsRefreshing.Store(false)
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				if ips, lookupErr := resolveIPv4(bgCtx, d.host); lookupErr == nil && len(ips) > 0 {
-					d.updateResolved(net.JoinHostPort(ips[0].String(), d.port))
+				if ips, lookupErr := resolveIPv4(bgCtx, d.host); lookupErr == nil {
+					if resolved := formatIPv4Addrs(ips, d.port); len(resolved) > 0 {
+						d.updateResolved(resolved)
+					}
 				}
 			}()
 		}
-		raw, dialErr := d.dialer.DialContext(ctx, "tcp4", cached)
+		raw, used, tried, dialErr := dialIPv4Addrs(ctx, d.dialer, cached, nil)
 		if dialErr == nil {
+			if used != cached[0] {
+				d.promoteResolved(used)
+			}
 			return raw, nil
 		}
 		if ctx.Err() != nil {
 			return nil, dialErr
 		}
 		ips, lookupErr := resolveIPv4(ctx, d.host)
-		if lookupErr != nil || len(ips) == 0 {
+		if lookupErr != nil {
 			return nil, dialErr
 		}
-		resolved := net.JoinHostPort(ips[0].String(), d.port)
+		resolved := formatIPv4Addrs(ips, d.port)
+		if len(resolved) == 0 {
+			return nil, dialErr
+		}
 		d.updateResolved(resolved)
-		if resolved == cached {
-			return nil, dialErr
+		raw, used, _, retryErr := dialIPv4Addrs(ctx, d.dialer, resolved, tried)
+		if raw != nil {
+			if used != resolved[0] {
+				d.promoteResolved(used)
+			}
+			return raw, nil
 		}
-		return d.dialer.DialContext(ctx, "tcp4", resolved)
+		if retryErr != nil {
+			return nil, retryErr
+		}
+		return nil, dialErr
 	}
 
 	ips, lookupErr := resolveIPv4(ctx, d.host)
-	if lookupErr == nil && len(ips) > 0 {
-		resolved := net.JoinHostPort(ips[0].String(), d.port)
-		d.updateResolved(resolved)
-		return d.dialer.DialContext(ctx, "tcp4", resolved)
+	if lookupErr == nil {
+		if resolved := formatIPv4Addrs(ips, d.port); len(resolved) > 0 {
+			d.updateResolved(resolved)
+			raw, used, _, dialErr := dialIPv4Addrs(ctx, d.dialer, resolved, nil)
+			if dialErr == nil {
+				if used != resolved[0] {
+					d.promoteResolved(used)
+				}
+				return raw, nil
+			}
+			return nil, dialErr
+		}
 	}
 	return d.dialer.DialContext(ctx, "tcp", d.addr)
 }
@@ -655,6 +800,10 @@ type trojanConn struct {
 	headerSent atomic.Bool
 	mu         sync.Mutex
 	header     []byte
+}
+
+func (c *trojanConn) NetConn() net.Conn {
+	return c.Conn
 }
 
 func (c *trojanConn) Write(p []byte) (int, error) {

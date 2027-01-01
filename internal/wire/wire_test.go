@@ -125,3 +125,44 @@ func TestDecodeServerCloseWithoutMessageID(t *testing.T) {
 		t.Fatal("Close changed during round trip")
 	}
 }
+
+func TestDecodeFastRejectsLowFirstByteAndFailedAAPI(t *testing.T) {
+	audioSamples := [][]byte{
+		{},
+		{0x00, 0x00, 0x00, 0x01, 'O', 'p', 'u', 's'},
+		{0x01, 0x02, 0x03, 0x04},
+		{0x07, 0xff, 0xaa},
+	}
+	for _, sample := range audioSamples {
+		for _, dir := range []Direction{ClientToServer, ServerToClient} {
+			f := Decode(sample, dir)
+			if f.Kind() != "opaque" || f.Client != nil || f.Server != nil || f.Legacy != nil {
+				t.Fatalf("sample %x misdecoded as %q", sample, f.Kind())
+			}
+			if !bytes.Equal(f.Raw, sample) {
+				t.Fatalf("raw mismatch: got %x want %x", f.Raw, sample)
+			}
+		}
+	}
+
+	audioFrame := []byte{0x00, 0x00, 0x00, 0x03, 0x99, 0x88, 0x77, 0x66}
+	if allocs := testing.AllocsPerRun(50, func() {
+		f := Decode(audioFrame, ClientToServer)
+		if f.Kind() != "opaque" {
+			t.Fatal("unexpected non-opaque")
+		}
+	}); allocs != 0 {
+		t.Fatalf("low-byte audio Decode allocated %v times, want 0", allocs)
+	}
+
+	for _, raw := range [][]byte{
+		[]byte("AAPI"),
+		append([]byte("AAPI"), 0x00, 0x01, 0x02, 0x03),
+		[]byte("AAPInot-a-valid-protobuf"),
+	} {
+		f := Decode(raw, ClientToServer)
+		if f.Kind() != "opaque" || f.Prefix != nil || !bytes.Equal(f.Raw, raw) {
+			t.Fatalf("failed AAPI decode %q -> kind=%q prefix=%q raw=%q", raw, f.Kind(), f.Prefix, f.Raw)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,6 +20,23 @@ const (
 	sseInitScanBufSize = 16 << 10
 	sseMaxPooledBuf    = 64 << 10
 )
+
+var (
+	ssePreDeltaIdleTimeout   = 12 * time.Second
+	sseWebSearchIdleTimeout  = 20 * time.Second
+	sseInterDeltaIdleTimeout = 10 * time.Second
+)
+
+type retryableStreamError struct {
+	msg string
+}
+
+func (e *retryableStreamError) Error() string { return e.msg }
+
+func isRetryableStreamErr(err error) bool {
+	_, ok := errors.AsType[*retryableStreamError](err)
+	return ok
+}
 
 // ResponseTelemetry captures per-turn token, prompt-cache, and hosted web_search
 // telemetry extracted from OpenAI Responses SSE frames.
@@ -504,7 +522,51 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		wsElapsed     time.Duration
 		wsCalls       int
 		wsItemCalls   int
+		sawTextDelta  bool
 	)
+	currentIdleTimeout := func() time.Duration {
+		if !wsActiveStart.IsZero() {
+			return sseWebSearchIdleTimeout
+		}
+		if sawTextDelta {
+			return sseInterDeltaIdleTimeout
+		}
+		return ssePreDeltaIdleTimeout
+	}
+	var (
+		idleTimer   *time.Timer
+		idleStalled atomic.Bool
+		streamDone  atomic.Bool
+	)
+	if closer, ok := body.(io.Closer); ok {
+		if d := currentIdleTimeout(); d > 0 {
+			idleTimer = time.AfterFunc(d, func() {
+				if streamDone.Load() {
+					return
+				}
+				idleStalled.Store(true)
+				_ = closer.Close()
+			})
+			defer func() {
+				streamDone.Store(true)
+				idleTimer.Stop()
+			}()
+		}
+	}
+	resetIdleTimer := func() {
+		if idleTimer == nil {
+			return
+		}
+		if d := currentIdleTimeout(); d > 0 {
+			idleTimer.Reset(d)
+		}
+	}
+	streamErr := func(msg string) error {
+		if !sawTextDelta {
+			return &retryableStreamError{msg: msg}
+		}
+		return errors.New(msg)
+	}
 	recordWebSearchStart := func() {
 		now := time.Now()
 		if wsFirstStart.IsZero() {
@@ -513,6 +575,7 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		if wsActiveStart.IsZero() {
 			wsActiveStart = now
 		}
+		resetIdleTimer()
 		if !wsNotified {
 			wsNotified = true
 			if hooks.onWebSearchStart != nil {
@@ -526,6 +589,7 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 			wsElapsed += time.Since(wsActiveStart)
 			wsActiveStart = time.Time{}
 		}
+		resetIdleTimer()
 	}
 	consume := func() (bool, []byte, Message, error) {
 		if data.Len() == 0 {
@@ -534,7 +598,7 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		payload := data.Bytes()
 		if bytes.Equal(payload, sseDoneMarker) {
 			data.Reset()
-			return true, nil, Message{}, errors.New("LLM response stream not completed")
+			return true, nil, Message{}, streamErr("LLM response stream not completed")
 		}
 		evKind, delta, ok := scanSSEEventFast(sseDec, sseReader, payload, hooks.onDelta != nil)
 		if !ok {
@@ -545,6 +609,10 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 			data.Reset()
 			switch evKind {
 			case sseEvDelta:
+				if hooks.onDelta == nil || delta != "" {
+					sawTextDelta = true
+				}
+				resetIdleTimer()
 				if hooks.onDelta != nil && delta != "" {
 					hooks.onDelta(delta)
 				}
@@ -661,6 +729,7 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		}
 	}
 	for scanner.Scan() {
+		resetIdleTimer()
 		if limited.N <= 0 {
 			return nil, Message{}, errors.New("LLM response exceeded size limit")
 		}
@@ -687,16 +756,19 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		}
 		data.Write(value)
 	}
+	if idleStalled.Load() {
+		return nil, Message{}, streamErr("LLM response stream stalled")
+	}
 	if limited.N <= 0 {
 		return nil, Message{}, errors.New("LLM response exceeded size limit")
 	}
 	if scanner.Err() != nil {
-		return nil, Message{}, errors.New("cannot read LLM response stream")
+		return nil, Message{}, streamErr("cannot read LLM response stream")
 	}
 	if done, response, msg, err := consume(); done || err != nil {
 		return response, msg, err
 	}
-	return nil, Message{}, errors.New("LLM response stream not completed")
+	return nil, Message{}, streamErr("LLM response stream not completed")
 }
 
 // Only documented error codes are surfaced; upstream messages may contain

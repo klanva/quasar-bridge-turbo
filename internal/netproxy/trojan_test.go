@@ -422,6 +422,186 @@ func (nopNetConn) SetDeadline(time.Time) error        { return nil }
 func (nopNetConn) SetReadDeadline(time.Time) error    { return nil }
 func (nopNetConn) SetWriteDeadline(time.Time) error   { return nil }
 
+type closeOrderConn struct {
+	nopNetConn
+	inner       net.Conn
+	deadlineSet atomic.Bool
+	closed      atomic.Bool
+	onClose     func()
+}
+
+func (c *closeOrderConn) NetConn() net.Conn { return c.inner }
+
+func (c *closeOrderConn) SetDeadline(time.Time) error {
+	c.deadlineSet.Store(true)
+	return nil
+}
+
+func (c *closeOrderConn) Close() error {
+	c.closed.Store(true)
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return nil
+}
+
+func TestWarmOnWakeForceClosesReusedConnBeforeCancel(t *testing.T) {
+	if warmReusedTimeout != 550*time.Millisecond {
+		t.Fatalf("warmReusedTimeout = %v, want 550ms", warmReusedTimeout)
+	}
+	origReused := warmReusedTimeout
+	warmReusedTimeout = 100 * time.Millisecond
+	defer func() { warmReusedTimeout = origReused }()
+
+	var attempts atomic.Int32
+	var closedBeforeCancel atomic.Bool
+	var innerClosedBeforeCancel atomic.Bool
+	inner := &closeOrderConn{}
+	outer := &closeOrderConn{inner: inner}
+
+	rt := &evictTrackingRoundTripper{rt: func(r *http.Request) (*http.Response, error) {
+		if attempts.Add(1) == 1 {
+			if tr := httptrace.ContextClientTrace(r.Context()); tr != nil && tr.GotConn != nil {
+				tr.GotConn(httptrace.GotConnInfo{Reused: true, Conn: outer})
+			}
+			<-r.Context().Done()
+			closedBeforeCancel.Store(outer.deadlineSet.Load() && outer.closed.Load())
+			innerClosedBeforeCancel.Store(inner.deadlineSet.Load() && inner.closed.Load())
+			return nil, r.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Proto:      "HTTP/2.0",
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	}}
+	hc := &http.Client{Transport: rt}
+	recordHostActivity("force-close.example.invalid", time.Now().Add(-5*time.Minute).UnixNano())
+	WarmOnWake(t.Context(), hc, "https://force-close.example.invalid/v1/models", 10*time.Second)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if attempts.Load() >= 2 && !wakeWarmActive.Load() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if attempts.Load() != 2 || rt.closed.Load() != 1 {
+		t.Fatalf("attempts=%d closed=%d, want 2 and 1", attempts.Load(), rt.closed.Load())
+	}
+	if !closedBeforeCancel.Load() || !innerClosedBeforeCancel.Load() {
+		t.Fatalf("expected reused outer+inner conns to be force-closed before cancel (outer=%v inner=%v)",
+			closedBeforeCancel.Load(), innerClosedBeforeCancel.Load())
+	}
+}
+
+func TestMultiIPv4FailoverCachingDialerAndTrojanDialer(t *testing.T) {
+	// Verify formatIPv4Addrs caps at 4 unique IPv4s and ignores IPv6.
+	got := formatIPv4Addrs([]net.IP{
+		net.ParseIP("::1"),
+		net.ParseIP("127.0.0.1"),
+		net.ParseIP("127.0.0.2"),
+		net.ParseIP("127.0.0.2"), // duplicate
+		net.ParseIP("127.0.0.3"),
+		net.ParseIP("127.0.0.4"),
+		net.ParseIP("127.0.0.5"), // exceeds cap of 4
+	}, "443")
+	if len(got) != 4 || got[0] != "127.0.0.1:443" || got[3] != "127.0.0.4:443" {
+		t.Fatalf("formatIPv4Addrs = %v, want 4 unique IPv4 addrs", got)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	// 127.0.0.2:<port> has no listener (listener is bound specifically to 127.0.0.1),
+	// so dial must fail over to ips[1] (127.0.0.1) and promote it for subsequent dials.
+	origResolve := resolveIPv4
+	var lookups atomic.Int32
+	resolveIPv4 = func(ctx context.Context, host string) ([]net.IP, error) {
+		lookups.Add(1)
+		return []net.IP{net.ParseIP("127.0.0.2"), net.ParseIP("127.0.0.1")}, nil
+	}
+	defer func() { resolveIPv4 = origResolve }()
+
+	t.Run("NewCachingDialer", func(t *testing.T) {
+		lookups.Store(0)
+		dial := NewCachingDialer(&net.Dialer{Timeout: 120 * time.Millisecond}, 5*time.Minute)
+		target := net.JoinHostPort("multi-a.example.invalid", port)
+
+		c, err := dial(t.Context(), "tcp", target)
+		if err != nil {
+			t.Fatalf("cold multi-A failover failed: %v", err)
+		}
+		_ = c.Close()
+		if lookups.Load() != 1 {
+			t.Fatalf("lookups = %d, want 1", lookups.Load())
+		}
+
+		// Subsequent dial uses promoted working IP immediately (fast, no extra lookup).
+		start := time.Now()
+		c, err = dial(t.Context(), "tcp", target)
+		if err != nil {
+			t.Fatalf("promoted dial failed: %v", err)
+		}
+		_ = c.Close()
+		if lookups.Load() != 1 {
+			t.Fatalf("unexpected lookup on promoted cache hit: %d", lookups.Load())
+		}
+		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+			t.Fatalf("promoted IP was not tried first: took %v", elapsed)
+		}
+	})
+
+	t.Run("trojanDialer", func(t *testing.T) {
+		lookups.Store(0)
+		td := newTrojanDialer(Config{
+			Addr:     net.JoinHostPort("trojan-multi-a.example.invalid", port),
+			Password: "secret",
+			SNI:      "example.com",
+		}, &net.Dialer{Timeout: 120 * time.Millisecond})
+
+		c, err := td.dialAddr(t.Context())
+		if err != nil {
+			t.Fatalf("trojanDialer cold multi-A failover failed: %v", err)
+		}
+		_ = c.Close()
+		if lookups.Load() != 1 {
+			t.Fatalf("lookups = %d, want 1", lookups.Load())
+		}
+
+		// Promoted working IP should now be index 0.
+		td.resolveMu.RLock()
+		first := td.resolvedAddrs[0]
+		td.resolveMu.RUnlock()
+		if first != net.JoinHostPort("127.0.0.1", port) {
+			t.Fatalf("resolvedAddrs[0] = %q, want 127.0.0.1:%s", first, port)
+		}
+
+		start := time.Now()
+		c, err = td.dialAddr(t.Context())
+		if err != nil {
+			t.Fatalf("trojanDialer promoted dial failed: %v", err)
+		}
+		_ = c.Close()
+		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+			t.Fatalf("trojanDialer promoted IP was not tried first: took %v", elapsed)
+		}
+	})
+}
+
 func BenchmarkTrojanConnWriteSteady(b *testing.B) {
 	sum := sha256.Sum224([]byte("secret"))
 	passHash := []byte(hex.EncodeToString(sum[:]))

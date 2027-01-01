@@ -219,12 +219,25 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	if subscription && c.SubscriptionModel != nil {
 		model = c.SubscriptionModel()
 	}
+	withoutHosted := ctx.Value(withoutHostedToolsKey{}) == true
+	includeHosted := !structured && len(c.HostedTools) > 0 && !withoutHosted
+	promptCacheKey := ""
+	if c.PromptCacheKey != "" && !structured {
+		switch {
+		case includeHosted:
+			promptCacheKey = c.PromptCacheKey + "-ws"
+		case withoutHosted:
+			promptCacheKey = c.PromptCacheKey + "-fast"
+		default:
+			promptCacheKey = c.PromptCacheKey
+		}
+	}
 	request := responsesRequest{
 		Model:          model,
 		Input:          input,
 		Stream:         streamResponses,
 		Store:          false,
-		PromptCacheKey: c.PromptCacheKey,
+		PromptCacheKey: promptCacheKey,
 	}
 	if !subscription {
 		request.MaxOutputTokens = &budget
@@ -285,7 +298,7 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 			}
 		}
 	}
-	if !structured && len(c.HostedTools) > 0 && ctx.Value(withoutHostedToolsKey{}) != true {
+	if includeHosted {
 		if definitions == nil {
 			definitions = make([]any, 0, len(c.HostedTools))
 		}

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strings"
@@ -247,7 +248,25 @@ func isTransientTransportErr(err error) bool {
 		strings.Contains(msg, "http2: client connection force closed") ||
 		strings.Contains(msg, "http2: server sent GOAWAY") ||
 		strings.Contains(msg, "http2: server closed idle connection") ||
+		strings.Contains(msg, "timeout awaiting response headers") ||
 		strings.Contains(msg, "connection reset by peer")
+}
+
+func forceCloseConn(conn net.Conn) {
+	now := time.Now()
+	for conn != nil {
+		_ = conn.SetDeadline(now)
+		_ = conn.Close()
+		unwrapper, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			return
+		}
+		next := unwrapper.NetConn()
+		if next == conn {
+			return
+		}
+		conn = next
+	}
 }
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -274,7 +293,7 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 			return nil, errors.New("ChatGPT sign-in is required")
 		}
 	}
-	body, err := json.Marshal(request)
+	body, err := json.Marshal(request, json.Deterministic(true))
 	if err != nil {
 		return nil, errors.New("cannot encode LLM request")
 	}
@@ -295,7 +314,21 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 	}
 	var resp *http.Response
 	for attempt := range 2 {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
+		reqCtx := ctx
+		var reusedMu sync.Mutex
+		var reusedConn net.Conn
+		if attempt == 0 {
+			reqCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					if info.Reused && info.Conn != nil {
+						reusedMu.Lock()
+						reusedConn = info.Conn
+						reusedMu.Unlock()
+					}
+				},
+			})
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpointURL, bytes.NewReader(body))
 		if err != nil {
 			return nil, errors.New("invalid LLM endpoint")
 		}
@@ -343,6 +376,11 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 			break
 		}
 		if attempt == 0 && ctx.Err() == nil && isTransientTransportErr(err) {
+			reusedMu.Lock()
+			conn := reusedConn
+			reusedConn = nil
+			reusedMu.Unlock()
+			forceCloseConn(conn)
 			// Stale keep-alive / idle H2 edge close: re-dial immediately with 0ms backoff.
 			continue
 		}
@@ -402,36 +440,71 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 func (c *Client) postResponses(ctx context.Context, request any, streamingSSE bool) (Message, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	resp, err := c.doPost(ctx, "/responses", request, streamingSSE)
-	if err != nil {
-		return Message{}, err
+	origOnDelta := textDeltaFromContext(ctx)
+	onDone := textDoneFromContext(ctx)
+	origOnWSStart := webSearchStartFromContext(ctx)
+	onTelemetry := responseTelemetryFromContext(ctx)
+	var wsStartFired bool
+	var wrappedWSStart func()
+	if origOnWSStart != nil {
+		wrappedWSStart = func() {
+			if wsStartFired {
+				return
+			}
+			wsStartFired = true
+			origOnWSStart()
+		}
 	}
-	defer resp.Body.Close()
-	if streamingSSE {
+	for streamAttempt := range 2 {
+		resp, err := c.doPost(ctx, "/responses", request, streamingSSE)
+		if err != nil {
+			return Message{}, err
+		}
+		if !streamingSSE {
+			const maxResponseBytes = 2 << 20
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				if ctx.Err() != nil {
+					return Message{}, fmt.Errorf("LLM transport: %w", ctx.Err())
+				}
+				return Message{}, errors.New("cannot read LLM response")
+			}
+			if len(data) > maxResponseBytes {
+				return Message{}, errors.New("LLM response exceeded size limit")
+			}
+			return parseResponse(data)
+		}
+		var deltaEmitted bool
+		var wrappedDelta func(string)
+		if origOnDelta != nil {
+			wrappedDelta = func(delta string) {
+				if delta != "" {
+					deltaEmitted = true
+				}
+				origOnDelta(delta)
+			}
+		}
 		msg, err := readParsedResponseStream(resp.Body, streamHooks{
-			onDelta:          textDeltaFromContext(ctx),
-			onDone:           textDoneFromContext(ctx),
-			onWebSearchStart: webSearchStartFromContext(ctx),
-			onTelemetry:      responseTelemetryFromContext(ctx),
+			onDelta:          wrappedDelta,
+			onDone:           onDone,
+			onWebSearchStart: wrappedWSStart,
+			onTelemetry:      onTelemetry,
 		})
 		if err == nil && resp.ProtoMajor < 2 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
 		}
-		if err != nil && ctx.Err() != nil {
-			return Message{}, fmt.Errorf("LLM transport: %w", ctx.Err())
+		_ = resp.Body.Close()
+		if err != nil {
+			if streamAttempt == 0 && !deltaEmitted && ctx.Err() == nil && isRetryableStreamErr(err) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return Message{}, fmt.Errorf("LLM transport: %w", ctx.Err())
+			}
+			return Message{}, err
 		}
-		return msg, err
+		return msg, nil
 	}
-	const maxResponseBytes = 2 << 20
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil {
-		if ctx.Err() != nil {
-			return Message{}, fmt.Errorf("LLM transport: %w", ctx.Err())
-		}
-		return Message{}, errors.New("cannot read LLM response")
-	}
-	if len(data) > maxResponseBytes {
-		return Message{}, errors.New("LLM response exceeded size limit")
-	}
-	return parseResponse(data)
+	return Message{}, errors.New("cannot read LLM response stream")
 }

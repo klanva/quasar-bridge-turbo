@@ -373,6 +373,106 @@ func TestExchangeRetriesTransientTransportErrorOnce(t *testing.T) {
 	}
 }
 
+func TestTryCachedTokenWindowAndAsyncTrigger(t *testing.T) {
+	s := fixtureStore(t)
+	seed := func(remain time.Duration) {
+		c := activeCredentials()
+		c.ExpiresAt = time.Now().Add(remain)
+		storeCacheMu.Lock()
+		e := tokenCacheFor(s.Path)
+		e.cached = c
+		e.cachedValid = true
+		e.lastStat = time.Now()
+		e.bgRefreshing = false
+		storeCacheMu.Unlock()
+	}
+
+	// 90s remaining (>15s, <10m): serve cached token immediately and trigger async refresh.
+	seed(90 * time.Second)
+	tok, ok, trigger := s.tryCachedToken(nil)
+	if !ok || tok != "access-secret" || !trigger {
+		t.Fatalf("90s remaining: ok=%v tok=%q trigger=%v, want true/access-secret/true", ok, tok, trigger)
+	}
+	// Second concurrent call while bgRefreshing is already true still serves token without duplicate trigger.
+	tok, ok, trigger = s.tryCachedToken(nil)
+	if !ok || tok != "access-secret" || trigger {
+		t.Fatalf("90s remaining (refreshing): ok=%v tok=%q trigger=%v, want true/access-secret/false", ok, tok, trigger)
+	}
+
+	// 10s remaining (<=15s): must reject cache and force synchronous refresh.
+	seed(10 * time.Second)
+	tok, ok, trigger = s.tryCachedToken(nil)
+	if ok || tok != "" || trigger {
+		t.Fatalf("10s remaining: ok=%v tok=%q trigger=%v, want false/empty/false", ok, tok, trigger)
+	}
+
+	// 20m remaining (>=10m): serve cached token without triggering refresh.
+	seed(20 * time.Minute)
+	tok, ok, trigger = s.tryCachedToken(nil)
+	if !ok || tok != "access-secret" || trigger {
+		t.Fatalf("20m remaining: ok=%v tok=%q trigger=%v, want true/access-secret/false", ok, tok, trigger)
+	}
+}
+
+func TestRefresherWaitAndBackoffCaps(t *testing.T) {
+	if proactiveMaxSleep != 5*time.Minute || proactiveMaxBackoff != 2*time.Minute || proactiveInitialDelay != 500*time.Millisecond || cachedTokenMinRemain != 15*time.Second {
+		t.Fatalf("unexpected defaults: sleep=%v backoff=%v delay=%v minRemain=%v",
+			proactiveMaxSleep, proactiveMaxBackoff, proactiveInitialDelay, cachedTokenMinRemain)
+	}
+
+	// Far expiry is capped at 5m monotonic sleep so NTP jumps cannot oversleep past expiry.
+	wait, next := nextRefresherWait(nil, time.Now().Add(time.Hour), time.Minute)
+	if wait != 5*time.Minute || next != proactiveMinWait {
+		t.Fatalf("far expiry: wait=%v next=%v, want 5m/%v", wait, next, proactiveMinWait)
+	}
+
+	// Near expiry floors at proactiveMinWait.
+	wait, next = nextRefresherWait(nil, time.Now().Add(5*time.Minute), time.Minute)
+	if wait != proactiveMinWait || next != proactiveMinWait {
+		t.Fatalf("near expiry: wait=%v next=%v, want %v", wait, next, proactiveMinWait)
+	}
+
+	// Error backoff caps at 2m.
+	b := proactiveMinWait
+	wantWaits := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 2 * time.Minute}
+	for i, want := range wantWaits {
+		wait, b = nextRefresherWait(errors.New("transient"), time.Time{}, b)
+		if wait != want {
+			t.Fatalf("step %d: wait=%v, want %v", i, wait, want)
+		}
+	}
+}
+
+func TestExchangeRetriesResponseHeaderTimeout(t *testing.T) {
+	for _, msg := range []string{
+		"http2: timeout awaiting response headers",
+		"net/http: timeout awaiting response headers",
+	} {
+		t.Run(msg, func(t *testing.T) {
+			if !isTransientExchangeErr(errors.New(msg)) {
+				t.Fatalf("isTransientExchangeErr(%q) = false, want true", msg)
+			}
+			var attempts atomic.Int32
+			s := &Store{
+				tokenURL: "https://auth.example.invalid/oauth/token",
+				HTTP: &http.Client{Transport: authorizationTransportFunc(func(r *http.Request) (*http.Response, error) {
+					if attempts.Add(1) == 1 {
+						return nil, errors.New(msg)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{"access_token":"ok-access","refresh_token":"ok-refresh","token_type":"Bearer","expires_in":3600}`)),
+					}, nil
+				})},
+			}
+			tok, err := s.exchange(t.Context(), map[string][]string{"grant_type": {"refresh_token"}})
+			if err != nil || tok.AccessToken != "ok-access" || attempts.Load() != 2 {
+				t.Fatalf("exchange retry: tok=%+v err=%v attempts=%d", tok, err, attempts.Load())
+			}
+		})
+	}
+}
+
 func BenchmarkStoreTokenCached(b *testing.B) {
 	s := &Store{Path: filepath.Join(b.TempDir(), "private", "chatgpt.json")}
 	if err := s.save(activeCredentials()); err != nil {

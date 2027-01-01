@@ -56,10 +56,13 @@ var (
 	storeCacheMu sync.RWMutex
 	storeCaches  = map[string]*tokenCacheEntry{}
 
-	statCacheTTL         = 5 * time.Second
-	proactiveRefreshLead = 10 * time.Minute
-	proactiveMinWait     = 30 * time.Second
-	proactiveMaxBackoff  = 10 * time.Minute
+	statCacheTTL          = 5 * time.Second
+	proactiveRefreshLead  = 10 * time.Minute
+	proactiveMinWait      = 30 * time.Second
+	proactiveMaxSleep     = 5 * time.Minute
+	proactiveMaxBackoff   = 2 * time.Minute
+	proactiveInitialDelay = 500 * time.Millisecond
+	cachedTokenMinRemain  = 15 * time.Second
 )
 
 func tokenCacheFor(path string) *tokenCacheEntry {
@@ -257,10 +260,10 @@ func (s *Store) tryCachedToken(account *Status) (token string, ok bool, triggerR
 		return "", false, false
 	}
 	remaining := time.Until(c.ExpiresAt)
-	if remaining <= 2*time.Minute {
+	if remaining <= cachedTokenMinRemain {
 		return "", false, false
 	}
-	if remaining < 10*time.Minute && !bgRefreshing {
+	if remaining < proactiveRefreshLead && !bgRefreshing {
 		storeCacheMu.Lock()
 		if cur := storeCaches[path]; cur != nil && cur.cachedValid && !cur.bgRefreshing {
 			cur.bgRefreshing = true
@@ -323,9 +326,31 @@ func (s *Store) ForceRefresh(ctx context.Context, rejectedToken string) (string,
 	return s.refreshLocked(ctx, nil, time.Minute, rejectedToken, true)
 }
 
+func nextRefresherWait(err error, expiresAt time.Time, backoff time.Duration) (wait, nextBackoff time.Duration) {
+	if err == nil {
+		wait = time.Until(expiresAt) - proactiveRefreshLead
+		if wait < proactiveMinWait {
+			wait = proactiveMinWait
+		}
+		if proactiveMaxSleep > 0 && wait > proactiveMaxSleep {
+			wait = proactiveMaxSleep
+		}
+		return wait, proactiveMinWait
+	}
+	if backoff > proactiveMaxBackoff {
+		backoff = proactiveMaxBackoff
+	}
+	wait = backoff
+	nextBackoff = backoff * 2
+	if nextBackoff > proactiveMaxBackoff {
+		nextBackoff = proactiveMaxBackoff
+	}
+	return wait, nextBackoff
+}
+
 // StartRefresher loads and warms the token immediately, then sleeps on a single
-// timer until ExpiresAt - 10m (with bounded backoff on error) so wake-up turns
-// incur zero OAuth latency.
+// timer until ExpiresAt - 10m (capped to proactiveMaxSleep with bounded backoff
+// on error) so wake-up turns incur zero OAuth latency even across NTP clock jumps.
 func (s *Store) StartRefresher(ctx context.Context) {
 	if s == nil {
 		return
@@ -341,6 +366,14 @@ func (s *Store) StartRefresher(ctx context.Context) {
 				timer.Stop()
 			}
 		}()
+		if proactiveInitialDelay > 0 {
+			timer = time.NewTimer(proactiveInitialDelay)
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+		}
 		for {
 			if ctx.Err() != nil {
 				return
@@ -350,19 +383,7 @@ func (s *Store) StartRefresher(ctx context.Context) {
 			cancel()
 
 			var wait time.Duration
-			if err == nil {
-				backoff = proactiveMinWait
-				wait = time.Until(expiresAt) - proactiveRefreshLead
-				if wait < proactiveMinWait {
-					wait = proactiveMinWait
-				}
-			} else {
-				wait = backoff
-				backoff *= 2
-				if backoff > proactiveMaxBackoff {
-					backoff = proactiveMaxBackoff
-				}
-			}
+			wait, backoff = nextRefresherWait(err, expiresAt, backoff)
 
 			if timer == nil {
 				timer = time.NewTimer(wait)
@@ -610,6 +631,7 @@ func isTransientExchangeErr(err error) bool {
 		strings.Contains(msg, "http2: client connection force closed") ||
 		strings.Contains(msg, "http2: server sent GOAWAY") ||
 		strings.Contains(msg, "http2: server closed idle connection") ||
+		strings.Contains(msg, "timeout awaiting response headers") ||
 		strings.Contains(msg, "connection reset by peer")
 }
 

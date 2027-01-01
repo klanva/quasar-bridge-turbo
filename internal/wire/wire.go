@@ -30,18 +30,22 @@ type Frame struct {
 }
 
 func Decode(data []byte, d Direction) Frame {
-	if len(data) > 4 && data[0] == 'A' && data[1] == 'A' && data[2] == 'P' && data[3] == 'I' {
+	if len(data) >= 4 && data[0] == 'A' && data[1] == 'A' && data[2] == 'P' && data[3] == 'I' {
 		f := decodeBare(data[4:], d)
 		if f.Kind() != "opaque" {
 			f.Raw = data
 			f.Prefix = data[:4]
 			return f
 		}
+		return Frame{Raw: data}
 	}
 	return decodeBare(data, d)
 }
 
 func decodeBare(data []byte, d Direction) Frame {
+	if len(data) == 0 || data[0] < 0x08 {
+		return Frame{Raw: data}
+	}
 	f := Frame{Raw: data}
 	if d == ClientToServer {
 		var m client.TClientMessage
