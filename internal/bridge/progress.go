@@ -166,11 +166,13 @@ func (n *Native) primeDeferredLocal(p *nativeRequest, primer *cachedOpusPrimer) 
 	}
 	p.audioStream = streamID
 	p.audioStarted = true
+	p.audioOpenedAt = time.Now()
 	p.audioIsProgress = true
 	p.ttsInFlight = false
 	n.mu.Unlock()
 
-	// p.audio is owned by n.serverMu; construct Ogg header + 20ms silence outside n.mu.
+	// p.audio is owned by n.serverMu; construct Ogg header + 220ms silence
+	// (>160ms ALSA dmix_spk buffer) outside n.mu so GStreamer never underruns on tick 0.
 	p.audio.next()
 	p.audio.source.discardAudio = false
 	outAudio, err := p.audio.feed(primer.rawPages)
@@ -181,6 +183,8 @@ func (n *Native) primeDeferredLocal(p *nativeRequest, primer *cachedOpusPrimer) 
 		return err
 	}
 	outAudio = append(outAudio, p.audio.flushPending(0, 0)...)
+	outAudio = append(outAudio, p.audio.silence()...)
+	outAudio = append(outAudio, p.audio.silence()...)
 
 	if err := n.downForTurn(p.ctx, websocket.MessageBinary, speakBytes); err != nil {
 		return err
@@ -430,6 +434,9 @@ func keepaliveDelay(sentAudio time.Duration, startedAt time.Time, maxDelay time.
 
 // waitAudioAfter must be called under n.mu. A monotonic generation token
 // prevents stale initialDelay timers from stacking concurrent silence pumps.
+// When p.audioOpenedAt is recorded, silence pacing is anchored to wall-clock
+// time with a +260ms positive lead so Cortex-A53 timer jitter never lets the
+// Ogg granule timeline fall behind GStreamer/alsasink and drop opening syllables.
 func (n *Native) waitAudioAfter(p *nativeRequest, initialDelay time.Duration) {
 	p.audioWaitGen++
 	gen := p.audioWaitGen
@@ -443,7 +450,7 @@ func (n *Native) waitAudioAfter(p *nativeRequest, initialDelay time.Duration) {
 			case <-timer.C:
 			}
 		}
-		ticker := time.NewTicker(100 * time.Millisecond)
+		ticker := time.NewTicker(80 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -458,9 +465,30 @@ func (n *Native) waitAudioAfter(p *nativeRequest, initialDelay time.Duration) {
 					return
 				}
 				audioStream := p.audioStream
+				openedAt := p.audioOpenedAt
 				n.mu.Unlock()
-				b := p.audio.silenceWithPrefix(audioStream)
-				err := n.downForTurn(p.ctx, websocket.MessageBinary, b)
+
+				bursts := 1
+				if !openedAt.IsZero() {
+					const leadBuffer = 260 * time.Millisecond
+					target := time.Since(openedAt) + leadBuffer
+					deficit := target - p.audio.duration()
+					if deficit <= 0 {
+						n.serverMu.Unlock()
+						continue
+					}
+					bursts = int((deficit + 99*time.Millisecond) / (100 * time.Millisecond))
+					if bursts > 3 {
+						bursts = 3
+					}
+				}
+				var err error
+				for range bursts {
+					b := p.audio.silenceWithPrefix(audioStream)
+					if err = n.downForTurn(p.ctx, websocket.MessageBinary, b); err != nil {
+						break
+					}
+				}
 				n.serverMu.Unlock()
 				if err != nil {
 					p.cancel()

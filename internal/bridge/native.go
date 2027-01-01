@@ -383,6 +383,7 @@ type nativeRequest struct {
 	audio                           oggSpeech
 	audioIsProgress                 bool
 	audioStarted                    bool
+	audioOpenedAt                   time.Time
 	audioStream                     uint32
 	audioWaiting                    bool
 	audioWaitGen                    uint64
@@ -449,6 +450,16 @@ func (p *nativeRequest) getTelemetry() llm.ResponseTelemetry {
 	p.telemetryMu.Lock()
 	defer p.telemetryMu.Unlock()
 	return p.telemetry
+}
+
+// audioClockStart returns the wall-clock instant when the active Ogg output
+// stream began (including any progress primer or web-search cue), falling back
+// to firstTTSAt for legacy paths. Must be called under n.mu.
+func (p *nativeRequest) audioClockStart() time.Time {
+	if !p.audioOpenedAt.IsZero() {
+		return p.audioOpenedAt
+	}
+	return p.firstTTSAt
 }
 
 type Native struct {
@@ -738,6 +749,8 @@ func (n *Native) ClientFrameWithState(ctx context.Context, k websocket.MessageTy
 		}
 		playerState := nativePlaybackStateFrom(deviceState)
 		pctx = sound.WithPlaybackState(pctx, playerState)
+		moment := nativeTurnMomentFrom(deviceState, time.Now())
+		pctx = withTurnMoment(pctx, moment)
 		reqTag := requestTag(id)
 		slog.Info("native_player_state", "request", reqTag, "present", playerState.Present, "player_state", playerState.PlayerState, "offset_known", playerState.OffsetKnown, "offset_ms", playerState.OffsetMS, "has_stream", playerState.StreamID != "", "stream_tag", requestTag(playerState.StreamID))
 		reqHdr := req.GetHeader()
@@ -753,7 +766,7 @@ func (n *Native) ClientFrameWithState(ctx context.Context, k websocket.MessageTy
 			ctx:            pctx,
 			cancel:         cancel,
 			outputPending:  true,
-			musicPlaying:   nativeMusicPlayingFrom(deviceState, time.Now()),
+			musicPlaying:   moment.MusicPlaying,
 			header:         proto.Clone(e.GetHeader()).(*header.TEventHeader),
 			isText:         isText,
 			gated:          gated,
@@ -1268,7 +1281,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 								if wasProgress {
 									n.waitAudio(p)
 								} else {
-									n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.firstTTSAt, 800*time.Millisecond))
+									n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.audioClockStart(), 800*time.Millisecond))
 								}
 							}
 							p.ttsInFlight = true
@@ -1348,7 +1361,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 							if wasProgress {
 								n.waitAudio(p)
 							} else {
-								n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.firstTTSAt, 1000*time.Millisecond))
+								n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.audioClockStart(), 1000*time.Millisecond))
 							}
 						}
 						n.mu.Unlock()
@@ -1724,6 +1737,9 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				}
 				p.audioStream = uint32(e.Header.GetStreamId())
 				p.audioStarted = true
+				if p.audioOpenedAt.IsZero() {
+					p.audioOpenedAt = time.Now()
+				}
 				var prefetchID, prefetchText string
 				whisper := p.inputWhisper
 				if p.earlyStream && p.nextTTSID == "" && len(p.ttsQueue) > 0 {
@@ -3543,8 +3559,12 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 	}
 	p.audioStream = streamID
 	p.audioStarted = true
+	now := time.Now()
 	if p.firstTTSAt.IsZero() {
-		p.firstTTSAt = time.Now()
+		p.firstTTSAt = now
+	}
+	if p.audioOpenedAt.IsZero() {
+		p.audioOpenedAt = now
 	}
 	singleShotComplete := closed && (nextID == "" || nextClosed) &&
 		specDone && spec.err == nil && spec.result.Route != "yandex" && !spec.hasPendingText()
@@ -3661,7 +3681,7 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 				armNextWatchdog = true
 				if !p.audioWaiting {
 					p.audioWaiting = true
-					n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.firstTTSAt, 800*time.Millisecond))
+					n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.audioClockStart(), 800*time.Millisecond))
 				}
 			}
 			p.ttsInFlight = true
@@ -3669,7 +3689,7 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 			p.ttsInFlight = false
 			if !p.audioWaiting {
 				p.audioWaiting = true
-				n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.firstTTSAt, 1000*time.Millisecond))
+				n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.audioClockStart(), 1000*time.Millisecond))
 			}
 		}
 		n.mu.Unlock()

@@ -831,3 +831,67 @@ func TestEarlyCueTimerFiresEarlyCancelsOnDeltaAndNeverDoubleFires(t *testing.T) 
 		t.Fatalf("fast turn unexpectedly emitted %d cue(s)", got)
 	}
 }
+
+func TestTurnMomentNoteAwareOfMusicAndPauseWithoutPollutingHistory(t *testing.T) {
+	now := time.Now()
+	note := formatTurnMomentNote(turnMoment{
+		MusicPlaying: true,
+		TrackTitle:   "Chihuahua",
+		TrackArtist:  "Mambo King",
+	}, now.Add(-12*time.Minute), now)
+	if !strings.Contains(note, "12 мин") || !strings.Contains(note, "Chihuahua") || !strings.Contains(note, "Mambo King") {
+		t.Fatalf("unexpected moment note: %q", note)
+	}
+	if empty := formatTurnMomentNote(turnMoment{}, now.Add(-30*time.Second), now); empty != "" {
+		t.Fatalf("short gap without music should produce empty note, got %q", empty)
+	}
+
+	var gotUserPrompt string
+	e := &Engine{LLM: completionFunc(func(_ context.Context, msgs []llm.Message, _ bool) (string, error) {
+		gotUserPrompt = msgs[len(msgs)-1].Content
+		return "Отличный трек!", nil
+	})}
+	cfg := DefaultRoutingConfig()
+	cfg.Rules = nil
+	cfg.DefaultRoute = "llm"
+	if err := e.SetRouting(cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withTurnMoment(t.Context(), turnMoment{MusicPlaying: true, TrackTitle: "Chihuahua", TrackArtist: "Mambo King"})
+	res, err := e.Resolve(ctx, "Вот это лучше")
+	if err != nil || res.Answer != "Отличный трек!" {
+		t.Fatalf("Resolve failed: res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(gotUserPrompt, "Chihuahua") || !strings.HasSuffix(gotUserPrompt, "\nВот это лучше") {
+		t.Fatalf("LLM did not receive ambient music note: %q", gotUserPrompt)
+	}
+	// Dialogue history must store clean user text, never the transient [Фон: ...] wrapper.
+	hist := e.dialogue().View(ctx).Messages
+	if len(hist) != 2 || hist[0].Content != "Вот это лучше" {
+		t.Fatalf("moment note leaked into stored dialogue history: %+v", hist)
+	}
+}
+
+func TestAudioClockStartPreventsKeepaliveOverestimateAfterProgressWait(t *testing.T) {
+	now := time.Now()
+	p := &nativeRequest{
+		audioOpenedAt: now.Add(-3900 * time.Millisecond),
+		firstTTSAt:    now.Add(-400 * time.Millisecond),
+	}
+	if got := p.audioClockStart(); !got.Equal(p.audioOpenedAt) {
+		t.Fatalf("audioClockStart() = %v, want audioOpenedAt %v", got, p.audioOpenedAt)
+	}
+	// Total stream has 3.5s progress silence + 1.0s sentence 1 = 4.5s encoded,
+	// with 3.9s elapsed since stream open => only 600ms buffered in speaker.
+	// Delay must reserve 250ms and fire around ~350ms, never saturate at 1000ms.
+	delay := keepaliveDelay(4500*time.Millisecond, p.audioClockStart(), 1000*time.Millisecond)
+	if delay > 450*time.Millisecond || delay < 200*time.Millisecond {
+		t.Fatalf("keepaliveDelay after progress wait = %v, want ~350ms (not saturated)", delay)
+	}
+
+	// Legacy fallback when audioOpenedAt is unset.
+	pLegacy := &nativeRequest{firstTTSAt: now.Add(-200 * time.Millisecond)}
+	if got := pLegacy.audioClockStart(); !got.Equal(pLegacy.firstTTSAt) {
+		t.Fatalf("legacy audioClockStart() = %v, want firstTTSAt %v", got, pLegacy.firstTTSAt)
+	}
+}

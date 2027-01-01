@@ -1,6 +1,9 @@
 package bridge
 
 import (
+	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	device "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/common/device_state"
@@ -9,6 +12,65 @@ import (
 
 	"github.com/skrashevich/quasar-bridge/internal/sound"
 )
+
+type turnMomentKey struct{}
+
+// turnMoment carries lightweight ambient playback context from the speaker's
+// device_state so the LLM understands music/pause context without losing
+// longer dialogue memory.
+type turnMoment struct {
+	MusicPlaying bool
+	TrackTitle   string
+	TrackArtist  string
+}
+
+func withTurnMoment(ctx context.Context, m turnMoment) context.Context {
+	return context.WithValue(ctx, turnMomentKey{}, m)
+}
+
+func turnMomentFrom(ctx context.Context) turnMoment {
+	m, _ := ctx.Value(turnMomentKey{}).(turnMoment)
+	return m
+}
+
+func nativeTurnMomentFrom(state *device.TDeviceState, now time.Time) turnMoment {
+	playing := nativeMusicPlayingFrom(state, now)
+	m := turnMoment{MusicPlaying: playing}
+	if !playing || state == nil {
+		return m
+	}
+	if p := state.GetAudioPlayer(); p != nil {
+		if cp := p.GetCurrentlyPlaying(); cp != nil {
+			m.TrackTitle = strings.TrimSpace(cp.GetTitle())
+			m.TrackArtist = strings.TrimSpace(cp.GetSubTitle())
+		}
+	}
+	return m
+}
+
+func formatTurnMomentNote(moment turnMoment, lastTurnAt, now time.Time) string {
+	var parts []string
+	if !lastTurnAt.IsZero() {
+		if gap := now.Sub(lastTurnAt); gap >= 3*time.Minute {
+			mins := int(gap / time.Minute)
+			parts = append(parts, fmt.Sprintf("с прошлой реплики прошло %d мин", mins))
+		}
+	}
+	if moment.MusicPlaying {
+		switch {
+		case moment.TrackTitle != "" && moment.TrackArtist != "":
+			parts = append(parts, fmt.Sprintf("сейчас на колонке играет трек «%s» — %s", moment.TrackTitle, moment.TrackArtist))
+		case moment.TrackTitle != "":
+			parts = append(parts, fmt.Sprintf("сейчас на колонке играет трек «%s»", moment.TrackTitle))
+		default:
+			parts = append(parts, "сейчас на колонке играет музыка")
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[Фон: " + strings.Join(parts, "; ") + ". Учитывай это только если реплика касается музыки или новой темы, не отвлекайся от сути вопроса.]\n"
+}
 
 func decodeDeviceState(req *request.TAliceRequestProto) *device.TDeviceState {
 	r := req.GetRequest()

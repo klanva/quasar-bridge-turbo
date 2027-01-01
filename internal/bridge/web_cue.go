@@ -257,7 +257,7 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 			n.mu.Lock()
 			if !p.canceled && p.ctx.Err() == nil && !p.ttsInFlight && !p.audioWaiting && !p.audioClosed {
 				p.audioWaiting = true
-				delay := keepaliveDelay(p.audio.duration(), p.firstTTSAt, 1000*time.Millisecond)
+				delay := keepaliveDelay(p.audio.duration(), p.audioClockStart(), 1000*time.Millisecond)
 				n.waitAudioAfter(p, delay)
 			}
 			n.mu.Unlock()
@@ -369,12 +369,16 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 			}
 			outAudio = append(outAudio, p.audio.flushPending(0, 0)...)
 			n.mu.Lock()
+			now := time.Now()
 			if p.firstTTSAt.IsZero() {
-				p.firstTTSAt = time.Now()
+				p.firstTTSAt = now
+			}
+			if p.audioOpenedAt.IsZero() {
+				p.audioOpenedAt = now
 			}
 			if !p.ttsInFlight && !p.audioWaiting {
 				p.audioWaiting = true
-				delay := keepaliveDelay(p.audio.duration(), p.firstTTSAt, 1000*time.Millisecond)
+				delay := keepaliveDelay(p.audio.duration(), p.audioClockStart(), 1000*time.Millisecond)
 				n.waitAudioAfter(p, delay)
 			}
 			n.mu.Unlock()

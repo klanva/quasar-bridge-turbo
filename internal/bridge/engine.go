@@ -410,8 +410,14 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 	// Trust dialogue_context TTL (already bounded to 120s / 3 turns / 2000 chars)
 	// so multi-turn follow-ups after a 20-30s voice reply never hit surprise amnesia.
 	attachHistory := len(snapshot.Messages) > 0
+	momentNote := ""
+	if attachHistory {
+		momentNote = formatTurnMomentNote(turnMomentFrom(ctx), snapshot.LastTurnAt, time.Now())
+	} else if m := turnMomentFrom(ctx); m.MusicPlaying {
+		momentNote = formatTurnMomentNote(m, time.Time{}, time.Now())
+	}
 	isFollowupOrAnaphora := attachHistory && (dialogue.IsFollowup(text) || hasRussianAnaphora(text))
-	standalone := !isFollowupOrAnaphora
+	standalone := !isFollowupOrAnaphora && momentNote == ""
 	cacheEligible := e.AnswerCache != nil && e.Assistant == nil && !useMarkup && standalone
 	if cacheEligible {
 		if cached, ok := e.AnswerCache.Get(text); ok {
@@ -428,7 +434,11 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 	if attachHistory {
 		messages = append(messages, snapshot.Messages...)
 	}
-	messages = append(messages, llm.Message{Role: "user", Content: text})
+	userContent := text
+	if momentNote != "" {
+		userContent = momentNote + text
+	}
+	messages = append(messages, llm.Message{Role: "user", Content: userContent})
 	messages = e.modelMessages(messages)
 	private := snapshot.PrivateHistory
 	llmCtx := ctx
