@@ -58,6 +58,21 @@ func (c *webCueCache) pickNext() (string, *cachedAudioCue) {
 	if len(webSearchCueTexts) == 0 {
 		return "", nil
 	}
+	if len(c.cues) > 0 {
+		for step := 1; step <= len(webSearchCueTexts); step++ {
+			idx := (c.lastIdx + step) % len(webSearchCueTexts)
+			text := webSearchCueTexts[idx]
+			if cached := c.cues[text]; cached != nil {
+				c.lastIdx = idx
+				return text, cached
+			}
+		}
+		for text, cached := range c.cues {
+			if cached != nil {
+				return text, cached
+			}
+		}
+	}
 	idx := (c.lastIdx + 1) % len(webSearchCueTexts)
 	c.lastIdx = idx
 	text := webSearchCueTexts[idx]
@@ -99,8 +114,89 @@ func (n *Native) cueCache() *webCueCache {
 // stream open for 0ms splicing of the real answer.
 func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 	n.mu.Lock()
-	if p.canceled || p.ctx.Err() != nil || p.streaming || p.soundRequest != nil || p.inputWhisper || p.firstDeltaSeen.Load() {
+	if p.canceled || p.ctx.Err() != nil || p.soundRequest != nil || p.inputWhisper || p.firstDeltaSeen.Load() {
 		n.mu.Unlock()
+		return
+	}
+	if p.streaming {
+		if p.earlyStream || p.ttsInFlight || !p.audioStarted || p.audioStream == 0 || p.audioClosed {
+			n.mu.Unlock()
+			return
+		}
+		_, cached := n.cueCache().pickNext()
+		if cached == nil {
+			n.mu.Unlock()
+			return
+		}
+		if p.stopProgress != nil {
+			cancelProg := p.stopProgress
+			p.stopProgress = nil
+			defer cancelProg()
+		}
+		p.earlyStream = true
+		p.audioIsProgress = false
+		p.listenOnStreamStart = true
+		streamID := p.audioStream
+		ready := p.streamReady
+		n.mu.Unlock()
+
+		n.wg.Go(func() {
+			if ready != nil {
+				select {
+				case <-ready:
+				case <-p.ctx.Done():
+					return
+				}
+			}
+			n.keepaliveEarlyStream(p)
+
+			n.serverMu.Lock()
+			defer n.serverMu.Unlock()
+			n.mu.Lock()
+			if p.canceled || p.ctx.Err() != nil || p.audioClosed || p.ttsInFlight || p.firstDeltaSeen.Load() {
+				n.mu.Unlock()
+				return
+			}
+			p.audioWaiting = false
+			p.audioWaitGen++
+			if p.firstTTSAt.IsZero() {
+				p.firstTTSAt = time.Now()
+			}
+			n.mu.Unlock()
+
+			p.audio.next()
+			p.audio.source.discardAudio = false
+			var outAudio []byte
+			for _, raw := range cached.rawPages {
+				chunkOut, feedErr := p.audio.feed(raw)
+				if feedErr != nil {
+					p.cancel()
+					return
+				}
+				outAudio = append(outAudio, chunkOut...)
+			}
+			if err := p.audio.endSource(); err != nil {
+				p.cancel()
+				return
+			}
+			outAudio = append(outAudio, p.audio.flushPending(0, 0)...)
+
+			n.mu.Lock()
+			if !p.canceled && p.ctx.Err() == nil && !p.ttsInFlight && !p.audioWaiting && !p.audioClosed {
+				p.audioWaiting = true
+				delay := keepaliveDelay(p.audio.duration(), p.firstTTSAt, 1000*time.Millisecond)
+				n.waitAudioAfter(p, delay)
+			}
+			n.mu.Unlock()
+
+			if len(outAudio) > 0 {
+				if err := n.downForTurn(p.ctx, websocket.MessageBinary, frameAudio(streamID, outAudio)); err != nil {
+					p.cancel()
+					return
+				}
+			}
+			slog.Info("native_web_search_cue_spliced", "request", p.reqTag(), "stream", streamID, "bytes", len(outAudio))
+		})
 		return
 	}
 	if p.stopProgress != nil {

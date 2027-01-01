@@ -252,18 +252,24 @@ func TestWhisperMultiPageOggFullPreservationAndParallelEndOfUtt(t *testing.T) {
 		chunk := append(binary.BigEndian.AppendUint32(nil, 42), voicedLong[off:end]...)
 		n.collectWhisperAudio(chunk)
 	}
-	if len(req.audioInput) != len(voicedLong) {
-		t.Fatalf("collected %d bytes, want full %d bytes", len(req.audioInput), len(voicedLong))
+	if req.audioInputBytes != len(voicedLong) {
+		t.Fatalf("collected %d bytes, want full %d bytes", req.audioInputBytes, len(voicedLong))
+	}
+	if len(req.audioInput) != 0 {
+		t.Fatalf("expected whisperStream path to avoid duplicating %d bytes into audioInput", len(req.audioInput))
+	}
+	if req.whisperStream == nil {
+		t.Fatal("expected OggS stream to initialize whisperStream")
 	}
 	if req.whisperDone != nil {
 		t.Fatal("whisper goroutine launched before EndOfUtt")
 	}
-	pcm, err := decodeWhisperOpus(req.audioInput)
+	_, diag, err := req.whisperStream.FinishWithDiag()
 	if err != nil {
 		t.Fatalf("decode full multi-page ogg failed: %v", err)
 	}
-	if len(pcm) < 30000 {
-		t.Fatalf("full chained ogg truncated: got %d samples, want >= 30000", len(pcm))
+	if diag.PCMMS < 1875 {
+		t.Fatalf("full chained ogg truncated: got %dms, want >= 1875ms", diag.PCMMS)
 	}
 
 	for _, tc := range []struct {

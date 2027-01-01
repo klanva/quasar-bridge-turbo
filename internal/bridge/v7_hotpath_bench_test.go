@@ -308,6 +308,7 @@ func BenchmarkCollectWhisperAudio(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		active.audioInput = active.audioInput[:0]
+		active.audioInputBytes = 0
 		active.whisperDone = nil
 		n.collectWhisperAudio(micFrame)
 	}

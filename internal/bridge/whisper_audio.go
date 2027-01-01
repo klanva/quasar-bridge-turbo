@@ -36,6 +36,7 @@ func (n *Native) collectWhisperAudio(data []byte) {
 		for _, cand := range n.requests {
 			if cand.canceled || cand.ctx.Err() != nil {
 				cand.audioInput = nil
+				cand.audioInputBytes = 0
 				cand.whisperStream = nil
 				cand.audioInputDone = true
 				continue
@@ -52,6 +53,7 @@ func (n *Native) collectWhisperAudio(data []byte) {
 	}
 	if p.canceled || p.ctx.Err() != nil {
 		p.audioInput = nil
+		p.audioInputBytes = 0
 		p.whisperStream = nil
 		p.audioInputDone = true
 		delete(n.micStreams, stream)
@@ -59,25 +61,29 @@ func (n *Native) collectWhisperAudio(data []byte) {
 		return
 	}
 	payload := data[4:]
-	if len(p.audioInput)+len(payload) > whisperAudioLimit {
+	if p.audioInputBytes+len(payload) > whisperAudioLimit {
 		p.audioInput = nil
+		p.audioInputBytes = 0
 		p.whisperStream = nil
 		p.audioInputDone = true
 		delete(n.micStreams, stream)
 		n.mu.Unlock()
 		return
 	}
-	if p.audioInput == nil {
-		p.audioInput = make([]byte, 0, 8192)
+	if p.audioInputBytes == 0 {
 		if (len(payload) >= 4 && payload[0] == 'O' && payload[1] == 'g' && payload[2] == 'g' && payload[3] == 'S') ||
 			(len(payload) > 0 && len(payload) < 4 && bytes.HasPrefix([]byte("OggS"), payload)) {
 			p.whisperStream = newWhisperStream()
+		} else {
+			p.audioInput = make([]byte, 0, 8192)
 		}
 	}
-	p.audioInput = append(p.audioInput, payload...)
+	p.audioInputBytes += len(payload)
 	ws := p.whisperStream
 	if ws != nil {
 		ws.Enqueue(payload)
+	} else {
+		p.audioInput = append(p.audioInput, payload...)
 	}
 	n.mu.Unlock()
 	if ws != nil {
@@ -232,8 +238,12 @@ func (s *whisperStream) Enqueue(chunk []byte) {
 }
 
 // Drain parses and decodes all complete CRC-verified Ogg pages queued so far.
+// Uses TryLock so the client WebSocket reader never stalls behind a concurrent
+// snapshot/finish; any queued bytes remain safely in pendingRaw for the next pass.
 func (s *whisperStream) Drain() {
-	s.decMu.Lock()
+	if !s.decMu.TryLock() {
+		return
+	}
 	defer s.decMu.Unlock()
 	s.drainLocked()
 }
@@ -383,15 +393,35 @@ func (s *whisperStream) SnapshotMetrics() (whisperMetrics, bool) {
 	return m, ok
 }
 
-func (s *whisperStream) SnapshotMetricsWithDiag() (whisperMetrics, whisperDiag, bool) {
+// DrainPCMMS decodes any remaining queued Ogg pages and returns the total
+// decoded PCM duration in milliseconds (ok=false if stream failed or incomplete).
+func (s *whisperStream) DrainPCMMS() (int, bool) {
 	s.decMu.Lock()
 	defer s.decMu.Unlock()
 	s.drainLocked()
+	if s.failed != nil || s.headers < 3 {
+		return 0, false
+	}
+	return len(s.pcm) * 1000 / 16000, true
+}
+
+func (s *whisperStream) SnapshotMetricsWithDiag() (whisperMetrics, whisperDiag, bool) {
+	s.decMu.Lock()
+	s.drainLocked()
 	if s.failed != nil || s.headers < 3 || len(s.pcm) < 16000/2 {
+		s.decMu.Unlock()
 		return whisperMetrics{}, whisperDiag{}, false
 	}
-	m, d := s.computeMetricsLocked()
-	return m, d, true
+	// s.pcm and s.sumSq are append-only; subslicing to current len lets
+	// autocorrelation run outside s.decMu with zero allocation and zero races.
+	pcmSnap := s.pcm[:len(s.pcm):len(s.pcm)]
+	sumSqSnap := s.sumSq[:len(s.sumSq):len(s.sumSq)]
+	d := whisperDiag{
+		Streams: s.streams,
+		PCMMS:   len(pcmSnap) * 1000 / 16000,
+	}
+	s.decMu.Unlock()
+	return acousticWhisperWithSumSq(pcmSnap, sumSqSnap), d, true
 }
 
 // Finish drains any remaining queued bytes, validates exact Ogg EOF parity
@@ -403,39 +433,30 @@ func (s *whisperStream) Finish() (whisperMetrics, error) {
 
 func (s *whisperStream) FinishWithDiag() (whisperMetrics, whisperDiag, error) {
 	s.decMu.Lock()
-	defer s.decMu.Unlock()
 	s.drainLocked()
 	if s.failed != nil {
-		return whisperMetrics{}, whisperDiag{}, s.failed
+		err := s.failed
+		s.decMu.Unlock()
+		return whisperMetrics{}, whisperDiag{}, err
 	}
 	if !s.capped {
 		if len(s.raw) != 0 || len(s.packet) != 0 {
+			s.decMu.Unlock()
 			return whisperMetrics{}, whisperDiag{}, errors.New("truncated ogg stream")
 		}
 		if s.headers < 3 {
+			s.decMu.Unlock()
 			return whisperMetrics{}, whisperDiag{}, errors.New("no audio")
 		}
 	}
-	m, d := s.computeMetricsLocked()
-	return m, d, nil
-}
-
-func (s *whisperStream) computeMetricsLocked() (whisperMetrics, whisperDiag) {
-	m := acousticWhisperWithSumSq(s.pcm, s.sumSq)
+	pcmSnap := s.pcm[:len(s.pcm):len(s.pcm)]
+	sumSqSnap := s.sumSq[:len(s.sumSq):len(s.sumSq)]
 	d := whisperDiag{
 		Streams: s.streams,
-		PCMMS:   len(s.pcm) * 1000 / 16000,
+		PCMMS:   len(pcmSnap) * 1000 / 16000,
 	}
-	tailStart := -1
-	if s.streams > 1 && len(s.pcm)-s.lastStreamStart >= 16000/2 {
-		tailStart = s.lastStreamStart
-	} else if len(s.pcm) >= 16000 {
-		tailStart = len(s.pcm) / 2
-	}
-	if tailStart > 0 && tailStart < len(s.pcm) {
-		d.Tail = acousticWhisper(s.pcm[tailStart:])
-	}
-	return m, d
+	s.decMu.Unlock()
+	return acousticWhisperWithSumSq(pcmSnap, sumSqSnap), d, nil
 }
 
 func dotFloat32(x, y []float32) float32 {

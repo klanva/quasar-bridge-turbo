@@ -171,6 +171,49 @@ func TestGreetingsGoodbyesThanksAndRandom(t *testing.T) {
 	}
 }
 
+func TestBareWakewordFastPath(t *testing.T) {
+	Warm()
+	inPool := func(ans string, pool []string) bool {
+		for _, p := range pool {
+			if ans == p {
+				return true
+			}
+		}
+		return false
+	}
+	for _, q := range []string{
+		"Алиса",
+		"Алиса?",
+		"Алиса!",
+		"Алиса алиса",
+		"Алиса, Алиса!",
+		"Слушай Алиса",
+		"Слушай, Алиса?",
+		"Эй Алиса",
+		"Окей Алиса",
+		"Яндекс",
+		"Эй, Яндекс!",
+	} {
+		got, ok := TryAt(q, "Europe/Moscow", time.Now(), nil)
+		if !ok || !inPool(got, RepliesCheck) {
+			t.Errorf("TryAt(%q) = (%q, %v), want RepliesCheck hit", q, got, ok)
+		}
+	}
+	if got, ok := TryAt("Алиса, привет", "Europe/Moscow", time.Now(), nil); !ok || !inPool(got, RepliesHello) {
+		t.Errorf("TryAt(%q) = (%q, %v), want RepliesHello", "Алиса, привет", got, ok)
+	}
+	for _, q := range []string{
+		"Алиса включи свет",
+		"Алиса расскажи про космос",
+		"Что такое Яндекс",
+		"Кто такая Алиса",
+	} {
+		if got, ok := TryAt(q, "Europe/Moscow", time.Now(), nil); ok {
+			t.Errorf("TryAt(%q) unexpectedly matched %q", q, got)
+		}
+	}
+}
+
 func BenchmarkTryFastPath(b *testing.B) {
 	Warm()
 	msk := time.FixedZone("MSK", 3*3600)

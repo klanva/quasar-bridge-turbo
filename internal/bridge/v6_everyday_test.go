@@ -442,23 +442,24 @@ func TestWebSearchCueLiveCaptureCachedSpliceAndWhisperSkip(t *testing.T) {
 		return openedStream, ttsTexts
 	}
 
-	// Pre-fill all 3 cue texts into cache by warming them or running 3 cold turns, then 4th turn hits cache!
-	for i := range webSearchCueTexts {
-		_, texts := runTurn(t, "ws-cold-"+string(rune('1'+i)), false, false)
-		if len(texts) != 2 || texts[0] != webSearchCueTexts[i] {
-			t.Fatalf("cold turn %d expected cue %q + answer, got %q", i, webSearchCueTexts[i], texts)
+	// 1st turn captures the first cue phrase live into RAM cache.
+	_, coldTexts := runTurn(t, "ws-cold-1", false, false)
+	if len(coldTexts) != 2 || coldTexts[0] != webSearchCueTexts[0] {
+		t.Fatalf("cold turn 1 expected cue %q + answer, got %q", webSearchCueTexts[0], coldTexts)
+	}
+	// 2nd and 3rd turns MUST reuse the already-cached cue immediately (0ms WAN cue RTT)
+	// instead of paying cold TTS misses on the remaining uncached phrases.
+	for _, id := range []string{"ws-cached-2", "ws-cached-3"} {
+		cachedStream, cachedTexts := runTurn(t, id, false, true)
+		if cachedStream < 0x40000000 {
+			t.Fatalf("%s: expected non-colliding high synthetic stream ID, got %d", id, cachedStream)
+		}
+		if len(cachedTexts) != 1 || !strings.Contains(cachedTexts[0], "Курс доллара") {
+			t.Fatalf("%s: cached turn expected only 1 upstream TtsGenerate (real answer), got %q", id, cachedTexts)
 		}
 	}
-	// 4th turn rotates back to cue 0 -> MUST hit RAM cache with 0ms WAN cue RTT!
-	cachedStream, cachedTexts := runTurn(t, "ws-cached-4", false, true)
-	if cachedStream < 0x40000000 {
-		t.Fatalf("expected non-colliding high synthetic stream ID, got %d", cachedStream)
-	}
-	if len(cachedTexts) != 1 || !strings.Contains(cachedTexts[0], "Курс доллара") {
-		t.Fatalf("cached turn expected only 1 upstream TtsGenerate (real answer), got %q", cachedTexts)
-	}
-	// 5th turn with inputWhisper=true -> skips audible cue cleanly.
-	_, whisperTexts := runTurn(t, "ws-whisper-5", true, false)
+	// 4th turn with inputWhisper=true -> skips audible cue cleanly.
+	_, whisperTexts := runTurn(t, "ws-whisper-4", true, false)
 	if len(whisperTexts) != 1 || !strings.Contains(whisperTexts[0], `<speaker is_whisper="true">`) {
 		t.Fatalf("whisper turn expected single whispered answer TtsGenerate, got %q", whisperTexts)
 	}

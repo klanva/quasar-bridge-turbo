@@ -330,3 +330,46 @@ func TestBridgeUpdateRequestsNeverReachHomeClassifier(t *testing.T) {
 		}
 	}
 }
+
+func TestTurboYandexActionsScopesPribavUbav(t *testing.T) {
+	cfg := DefaultRoutingConfig()
+	cfg.DefaultRoute = "llm"
+	cfg.Rules = []RoutingRule{
+		{Name: "yandex_actions", Route: "yandex", Match: RoutingMatch{Regex: TurboYandexActionsPattern}},
+	}
+	p, err := CompileRouting(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{
+		"Прибавь ещё 8",
+		"Прибавь еще 8",
+		"Убавь на 5",
+		"Прибавь 10",
+		"Убавь 3",
+		"Алиса, прибавь ещё 12",
+		"Алиса, убавь на 4",
+	} {
+		if d := p.Preview(text, ""); d.Route != "llm" {
+			t.Errorf("math follow-up %q routed to %+v, want llm", text, d)
+		}
+	}
+	for _, text := range []string{
+		"прибавь",
+		"убавь",
+		"Алиса, прибавь!",
+		"прибавь, пожалуйста",
+		"прибавь громкость",
+		"прибавь звук",
+		"прибавь яркость",
+		"убавь громкость на 2",
+		"убавь звук",
+		"убавь яркость экрана",
+		"прибавь немного звук",
+		"Алиса, прибавь громкость",
+	} {
+		if d := p.Preview(text, ""); d.Route != "yandex" || d.Rule != "yandex_actions" {
+			t.Errorf("speaker action %q routed to %+v, want yandex/yandex_actions", text, d)
+		}
+	}
+}

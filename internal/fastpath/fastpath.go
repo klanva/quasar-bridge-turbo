@@ -32,6 +32,9 @@ var (
 	reGreeting = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(?i)^(?:алиса[,\s!?.\p{P}]+)?(привет|приветик|здравствуй|здравствуйте|доброе\s+утро|добрый\s+день|добрый\s+вечер|хай|йоу|здорово|ты\s+тут|ты\s+здесь|ты\s+слышишь|проверка\s+связи|тест\s+связи|как\s+дела|как\s+ты)[,\s!?.\p{P}]*$`)
 	})
+	reWakeOnly = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)^(?:(?:слушай|эй|окей|ок)[,\s!?.\p{P}]+)?(?:алиса|яндекс)(?:[,\s!?.\p{P}]+(?:алиса|яндекс))*[,\s!?.\p{P}]*$`)
+	})
 	reGoodbye = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(?i)^(?:алиса[,\s!?.\p{P}]+)?(спокойной\s+ночи|доброй\s+ночи|сладких\s+снов|пока|до\s+свидания|до\s+встречи)[,\s!?.\p{P}]*$`)
 	})
@@ -160,6 +163,7 @@ func Warm() {
 	_ = reDateQuery()
 	_ = reYearQuery()
 	_ = reGreeting()
+	_ = reWakeOnly()
 	_ = reGoodbye()
 	_ = reThanks()
 	_ = reStatus()
@@ -216,6 +220,11 @@ func tryAt(text string, timezone string, loc *time.Location, now time.Time, stat
 			case "как дела", "как ты":
 				return pickReply("howareyou", RepliesHowAreYou), true
 			}
+		}
+	}
+	if strings.Contains(lower, "алиса") || strings.Contains(lower, "яндекс") {
+		if reWakeOnly().MatchString(trimmed) {
+			return pickReply("check", RepliesCheck), true
 		}
 	}
 	if containsOne(lower, thanksHints) {

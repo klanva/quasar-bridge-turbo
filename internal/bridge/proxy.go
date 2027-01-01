@@ -212,7 +212,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err := down.Write(ctx, k, data); err != nil {
 				return err
 			}
-			if trace.writer.Enabled() && !isRawOggAudioFrame(k, data) && isDeliveredJournalCandidate(data) && !private.hidden(data, wire.ServerToClient) {
+			if trace.writer.Enabled() && !isRawBinaryStreamFrame(k, data) && isDeliveredJournalCandidate(data) && !private.hidden(data, wire.ServerToClient) {
 				trace.server(data, true)
 			}
 			return nil
@@ -248,8 +248,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
-			rawAudio := isRawOggAudioFrame(kind, data)
+			rawAudio := isRawBinaryStreamFrame(kind, data)
 			if rawAudio {
+				if p.Observer != nil && p.FrameObserver == nil {
+					if !private.hiddenFrame(data, dir, wire.Frame{Raw: data}) {
+						p.Observer(direction, kind, data)
+					}
+				}
 				if session != nil {
 					if direction == "client" {
 						if nativeSession != nil {
@@ -332,9 +337,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 }
 
-// isRawOggAudioFrame identifies UniProxy binary audio stream frames ([4-byte streamID]["OggS"...])
-// so hot-path handlers skip failing protobuf unmarshals on mic/TTS audio packets.
-func isRawOggAudioFrame(k websocket.MessageType, data []byte) bool {
-	return k == websocket.MessageBinary && len(data) >= 8 &&
-		data[4] == 'O' && data[5] == 'g' && data[6] == 'g' && data[7] == 'S'
+// isRawBinaryStreamFrame identifies UniProxy binary audio stream frames:
+// either [4-byte streamID]["OggS"...] or any binary frame whose 4-byte
+// big-endian header is a small UniProxy stream ID (1..65535, i.e. 0x00000001..0x0000FFFF).
+// Never matches "AAPI" (0x41415049) or valid bare protobuf (field 0 tag 0x00 is illegal),
+// so hot-path handlers skip failing protobuf unmarshals on mic/TTS/continuation packets.
+func isRawBinaryStreamFrame(k websocket.MessageType, data []byte) bool {
+	if k != websocket.MessageBinary {
+		return false
+	}
+	if len(data) >= 8 && data[4] == 'O' && data[5] == 'g' && data[6] == 'g' && data[7] == 'S' {
+		return true
+	}
+	return len(data) >= 4 && data[0] == 0 && data[1] == 0 && (data[2] != 0 || data[3] != 0)
 }
