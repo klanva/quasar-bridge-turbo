@@ -212,7 +212,7 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		}
 		return Resolution{Route: "llm", Answer: "Начинаем новый разговор."}, nil
 	}
-	if (route != "llm" && route != "home") || (snapshot.Route != "" && snapshot.Route != route) {
+	if ((route != "llm" && route != "home") || (snapshot.Route != "" && snapshot.Route != route)) && !preservesDialogue(decision, snapshot) {
 		if !e.dialogue().Clear(ctx, ticket) {
 			return Resolution{Route: route}, context.Canceled
 		}
@@ -324,10 +324,10 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		return result, err
 	case "fastpath":
 		if decision.hasFastPath {
-			return Resolution{Route: "llm", Answer: decision.fastPathAnswer, fastPath: true}, nil
+			return e.finishFastPath(ctx, ticket, snapshot, text, decision.fastPathAnswer)
 		}
 		if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
-			return Resolution{Route: "llm", Answer: ans, fastPath: true}, nil
+			return e.finishFastPath(ctx, ticket, snapshot, text, ans)
 		}
 		return e.fallbackWithState(ctx, text, snapshot, ticket, decision.ttsMarkupKnown, decision.ttsMarkupNeeded)
 	case "llm":
@@ -339,13 +339,33 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		// skip running TryFastPath a second time.
 		if !needMarkup && !decision.ttsMarkupKnown {
 			if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
-				return Resolution{Route: "llm", Answer: ans, fastPath: true}, nil
+				return e.finishFastPath(ctx, ticket, snapshot, text, ans)
 			}
 		}
 		return e.fallbackWithState(ctx, text, snapshot, ticket, true, needMarkup)
 	default:
 		return Resolution{Route: "yandex"}, nil
 	}
+}
+
+func preservesDialogue(decision RouteDecision, snapshot dialogue.Snapshot) bool {
+	if decision.Route == "fastpath" && (snapshot.Route == "" || snapshot.Route == "llm") {
+		return true
+	}
+	if snapshot.Route == "llm" && (decision.Route == "playback" || decision.Route == "airplay" || decision.Rule == "speaker_playback" || decision.Rule == "yandex_actions") {
+		return true
+	}
+	return false
+}
+
+func (e *Engine) finishFastPath(ctx context.Context, ticket dialogue.Ticket, snapshot dialogue.Snapshot, text, ans string) (Resolution, error) {
+	res := Resolution{Route: "llm", Answer: ans, fastPath: true}
+	if !isSpeculativeRun(ctx) && (snapshot.Route == "" || snapshot.Route == "llm") {
+		if !e.dialogue().Commit(ctx, ticket, text, ans, false) {
+			return Resolution{Route: "llm"}, context.Canceled
+		}
+	}
+	return res, nil
 }
 func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) {
 	ctx, snapshot, ticket := e.dialogue().Start(ctx)

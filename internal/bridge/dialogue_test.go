@@ -235,3 +235,214 @@ func TestSlowClassifierCannotUndoNewerDialogueTurn(t *testing.T) {
 		})
 	}
 }
+
+func TestSideCommandsAndFastpathPreserveDialogue(t *testing.T) {
+	newTurboEngine := func(t *testing.T, rules []RoutingRule, llmFn completionFunc, cache *AnswerCache) *Engine {
+		t.Helper()
+		e := &Engine{
+			LLM:         llmFn,
+			AnswerCache: cache,
+		}
+		cfg := DefaultRoutingConfig()
+		cfg.Rules = rules
+		cfg.DefaultRoute = "llm"
+		disabled := false
+		cfg.Classifier.Enabled = &disabled
+		if err := e.SetRouting(cfg); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+
+	containsTurn := func(msgs []llm.Message, role, want string) bool {
+		for _, m := range msgs {
+			if m.Role == role && m.Content == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("fastpath preserves prior llm history", func(t *testing.T) {
+		var calls int
+		var secondMsgs []llm.Message
+		e := newTurboEngine(t, nil, func(_ context.Context, m []llm.Message, _ bool) (string, error) {
+			calls++
+			if calls == 1 {
+				return "Марс — четвёртая планета от Солнца.", nil
+			}
+			secondMsgs = append([]llm.Message(nil), m...)
+			return "У Марса два спутника.", nil
+		}, nil)
+		ctx := dialogue.WithSpeaker(t.Context(), "sp-fastpath")
+
+		if res, err := e.Resolve(ctx, "Расскажи про Марс"); err != nil || res.Route != "llm" {
+			t.Fatalf("first turn failed: res=%+v err=%v", res, err)
+		}
+		if d := e.Decide(ctx, "Спасибо"); d.Route != "fastpath" {
+			t.Fatalf("expected fastpath for Спасибо, got %+v", d)
+		}
+		thanksRes, err := e.Resolve(ctx, "Спасибо")
+		if err != nil || thanksRes.Route != "llm" || !thanksRes.fastPath || strings.TrimSpace(thanksRes.Answer) == "" {
+			t.Fatalf("fastpath turn failed: res=%+v err=%v", thanksRes, err)
+		}
+		if calls != 1 {
+			t.Fatalf("fastpath unexpectedly invoked LLM: calls=%d", calls)
+		}
+		if res, err := e.Resolve(ctx, "А сколько там спутников?"); err != nil || res.Route != "llm" {
+			t.Fatalf("followup turn failed: res=%+v err=%v", res, err)
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 LLM calls, got %d", calls)
+		}
+		if !containsTurn(secondMsgs, "user", "Расскажи про Марс") || !containsTurn(secondMsgs, "assistant", "Марс — четвёртая планета от Солнца.") {
+			t.Fatalf("fastpath cleared prior LLM dialogue: %+v", secondMsgs)
+		}
+	})
+
+	t.Run("speaker_playback preserves prior llm history", func(t *testing.T) {
+		var calls int
+		var secondMsgs []llm.Message
+		rules := []RoutingRule{
+			{Name: "speaker_playback", Route: "yandex", Match: RoutingMatch{Regex: TurboSpeakerPlaybackPattern}},
+		}
+		e := newTurboEngine(t, rules, func(_ context.Context, m []llm.Message, _ bool) (string, error) {
+			calls++
+			if calls == 1 {
+				return "Марс — четвёртая планета от Солнца.", nil
+			}
+			secondMsgs = append([]llm.Message(nil), m...)
+			return "У Марса два спутника.", nil
+		}, nil)
+		ctx := dialogue.WithSpeaker(t.Context(), "sp-playback")
+
+		if res, err := e.Resolve(ctx, "Расскажи про Марс"); err != nil || res.Route != "llm" {
+			t.Fatalf("first turn failed: res=%+v err=%v", res, err)
+		}
+		for _, cmd := range []string{"Громче", "Следующую"} {
+			d := e.Decide(ctx, cmd)
+			if d.Route != "yandex" || d.Rule != "speaker_playback" {
+				t.Fatalf("expected speaker_playback for %q, got %+v", cmd, d)
+			}
+			if res, err := e.ResolveDecision(ctx, cmd, d); err != nil || res.Route != "yandex" {
+				t.Fatalf("speaker_playback %q failed: res=%+v err=%v", cmd, res, err)
+			}
+		}
+		if calls != 1 {
+			t.Fatalf("speaker_playback invoked LLM: calls=%d", calls)
+		}
+		if res, err := e.Resolve(ctx, "А сколько там спутников?"); err != nil || res.Route != "llm" {
+			t.Fatalf("followup turn failed: res=%+v err=%v", res, err)
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 LLM calls, got %d", calls)
+		}
+		if !containsTurn(secondMsgs, "user", "Расскажи про Марс") || !containsTurn(secondMsgs, "assistant", "Марс — четвёртая планета от Солнца.") {
+			t.Fatalf("speaker_playback cleared prior LLM dialogue: %+v", secondMsgs)
+		}
+	})
+
+	t.Run("yandex_actions preserves prior llm history", func(t *testing.T) {
+		var calls int
+		var secondMsgs []llm.Message
+		rules := []RoutingRule{
+			{Name: "yandex_actions", Route: "yandex", Match: RoutingMatch{Regex: TurboYandexActionsPattern}},
+		}
+		e := newTurboEngine(t, rules, func(_ context.Context, m []llm.Message, _ bool) (string, error) {
+			calls++
+			if calls == 1 {
+				return "Марс — четвёртая планета от Солнца.", nil
+			}
+			secondMsgs = append([]llm.Message(nil), m...)
+			return "У Марса два спутника.", nil
+		}, nil)
+		ctx := dialogue.WithSpeaker(t.Context(), "sp-actions")
+
+		if res, err := e.Resolve(ctx, "Расскажи про Марс"); err != nil || res.Route != "llm" {
+			t.Fatalf("first turn failed: res=%+v err=%v", res, err)
+		}
+		d := e.Decide(ctx, "Поставь таймер на 5 минут")
+		if d.Route != "yandex" || d.Rule != "yandex_actions" {
+			t.Fatalf("expected yandex_actions, got %+v", d)
+		}
+		if res, err := e.ResolveDecision(ctx, "Поставь таймер на 5 минут", d); err != nil || res.Route != "yandex" {
+			t.Fatalf("yandex_actions failed: res=%+v err=%v", res, err)
+		}
+		if calls != 1 {
+			t.Fatalf("yandex_actions invoked LLM: calls=%d", calls)
+		}
+		if res, err := e.Resolve(ctx, "А сколько там спутников?"); err != nil || res.Route != "llm" {
+			t.Fatalf("followup turn failed: res=%+v err=%v", res, err)
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 LLM calls, got %d", calls)
+		}
+		if !containsTurn(secondMsgs, "user", "Расскажи про Марс") || !containsTurn(secondMsgs, "assistant", "Марс — четвёртая планета от Солнца.") {
+			t.Fatalf("yandex_actions cleared prior LLM dialogue: %+v", secondMsgs)
+		}
+	})
+
+	t.Run("fastpath math commits and continuation bypasses answer cache", func(t *testing.T) {
+		var calls int
+		var followupMsgs []llm.Message
+		cache := NewAnswerCache(16)
+		cache.Put("Прибавь ещё 8", "Устаревший ответ из кэша.")
+		cache.Put("Короче", "Кэш короче.")
+
+		e := newTurboEngine(t, nil, func(_ context.Context, m []llm.Message, _ bool) (string, error) {
+			calls++
+			followupMsgs = append([]llm.Message(nil), m...)
+			return "50.", nil
+		}, cache)
+		ctx := dialogue.WithSpeaker(t.Context(), "sp-math")
+
+		first, err := e.Resolve(ctx, "Сколько будет 15 плюс 27")
+		if err != nil || first.Route != "llm" || !first.fastPath || first.Answer != "Сорок два." {
+			t.Fatalf("fastpath math failed: res=%+v err=%v", first, err)
+		}
+		if calls != 0 {
+			t.Fatalf("fastpath math should not call LLM, got %d", calls)
+		}
+
+		for _, phrase := range []string{
+			"Прибавь ещё 8", "Прибавь 8", "Вычти 5", "Умножь на 2", "Раздели на 3",
+			"Короче", "Проще", "Повтори", "А если иначе",
+			"Скажи по-другому", "Другой вариант", "Перефразируй", "Уточни",
+		} {
+			if !hasRussianAnaphora(phrase) {
+				t.Fatalf("expected hasRussianAnaphora(%q) == true", phrase)
+			}
+		}
+
+		next, err := e.Resolve(ctx, "Прибавь ещё 8")
+		if err != nil || next.Route != "llm" || next.Answer != "50." {
+			t.Fatalf("math continuation failed: res=%+v err=%v", next, err)
+		}
+		if calls != 1 {
+			t.Fatalf("math continuation hit AnswerCache instead of LLM: calls=%d", calls)
+		}
+		if !containsTurn(followupMsgs, "user", "Сколько будет 15 плюс 27") || !containsTurn(followupMsgs, "assistant", "Сорок два.") {
+			t.Fatalf("math continuation missing fastpath turn in messages: %+v", followupMsgs)
+		}
+
+		shorter, err := e.Resolve(ctx, "Короче")
+		if err != nil || shorter.Route != "llm" || calls != 2 {
+			t.Fatalf("short continuation hit AnswerCache: res=%+v err=%v calls=%d", shorter, err, calls)
+		}
+	})
+
+	t.Run("speculative fastpath does not commit before confirmation", func(t *testing.T) {
+		e := newTurboEngine(t, nil, func(_ context.Context, _ []llm.Message, _ bool) (string, error) {
+			return "unused", nil
+		}, nil)
+		ctx := dialogue.WithSpeaker(t.Context(), "sp-spec-fp")
+		specCtx := withSpeculativeRun(ctx)
+		res, err := e.Resolve(specCtx, "Сколько будет 15 плюс 27")
+		if err != nil || !res.fastPath || res.Answer != "Сорок два." {
+			t.Fatalf("speculative fastpath failed: res=%+v err=%v", res, err)
+		}
+		if snap := e.dialogue().View(ctx); len(snap.Messages) != 0 {
+			t.Fatalf("speculative fastpath polluted dialogue store: %+v", snap)
+		}
+	})
+}
