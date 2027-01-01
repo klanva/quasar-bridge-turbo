@@ -129,6 +129,9 @@ func TestGreetingsGoodbyesThanksAndRandom(t *testing.T) {
 	}{
 		{"Привет", RepliesHello},
 		{"Алиса, привет!", RepliesHello},
+		{"Привет как дела", RepliesHowAreYou},
+		{"Алиса, привет, как ты?", RepliesHowAreYou},
+		{"Доброе утро, как дела", RepliesHowAreYou},
 		{"Здравствуйте!", RepliesHelloFormal},
 		{"Доброе утро", RepliesMorning},
 		{"Добрый день", RepliesDay},
