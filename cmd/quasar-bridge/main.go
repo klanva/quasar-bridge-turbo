@@ -523,6 +523,8 @@ func main() {
 			n.GateText = false
 			n.ShouldListen = cfg.ListenAfterReply
 			n.StreamingTTS = tuning.StreamingTTS.Load()
+			n.EarlyCueDelay = 450 * time.Millisecond
+			n.SlowCueDelay = 1250 * time.Millisecond
 			n.SkipListenOnMusic = tuning.SkipListenOnMusic.Load()
 			n.Tuning = tuning
 			n.Metrics = metrics

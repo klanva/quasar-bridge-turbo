@@ -180,6 +180,7 @@ const (
 	sseEvDone
 	sseEvWSStart
 	sseEvWSCompleted
+	sseEvOutputAdded
 	sseEvHeavy
 )
 
@@ -193,6 +194,8 @@ func classifySSEEventType(raw []byte) sseEventKind {
 		return sseEvDone
 	case "response.web_search_call.in_progress", "response.web_search_call.searching":
 		return sseEvWSStart
+	case "response.output_item.added":
+		return sseEvOutputAdded
 	case "response.web_search_call.completed":
 		return sseEvWSCompleted
 	case "response.completed", "response.output_item.done", "response.failed", "response.incomplete", "error":
@@ -606,6 +609,7 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 			return true, nil, Message{}, errors.New("invalid LLM response stream")
 		}
 		if evKind != sseEvHeavy {
+			isWSAdded := evKind == sseEvOutputAdded && bytes.Contains(payload, sseWebSearchTag)
 			data.Reset()
 			switch evKind {
 			case sseEvDelta:
@@ -622,6 +626,10 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 				}
 			case sseEvWSStart:
 				recordWebSearchStart()
+			case sseEvOutputAdded:
+				if isWSAdded {
+					recordWebSearchStart()
+				}
 			case sseEvWSCompleted:
 				recordWebSearchCompleted()
 			}

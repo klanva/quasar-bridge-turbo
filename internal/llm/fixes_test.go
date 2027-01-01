@@ -433,3 +433,39 @@ func TestSSEPostDeltaStallDoesNotRetry(t *testing.T) {
 		t.Fatalf("deltas=%q, want %q", deltas.String(), "Часть ")
 	}
 }
+
+func TestOutputItemAddedWebSearchTriggersCallbackOnce(t *testing.T) {
+	var starts atomic.Int32
+	sse := strings.Join([]string{
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"in_progress"}}`,
+		``,
+		`data: {"type":"response.web_search_call.in_progress","item_id":"ws_1","output_index":0}`,
+		``,
+		`data: {"type":"response.web_search_call.searching","item_id":"ws_1","output_index":0}`,
+		``,
+		`data: {"type":"response.web_search_call.completed","item_id":"ws_1","output_index":0}`,
+		``,
+		completedEvent(responseAnswer),
+	}, "\n")
+
+	c := Client{
+		API:         "chatgpt",
+		Model:       "fixture",
+		AccessToken: func(context.Context) (string, error) { return "tok", nil },
+		HTTP: &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}, nil
+		})},
+	}
+	ctx := WithWebSearchStart(t.Context(), func() { starts.Add(1) })
+	ans, err := c.Complete(ctx, []Message{{Role: "user", Content: "погода сегодня"}}, false)
+	if err != nil || ans != "Ответ" {
+		t.Fatalf("ans=%q err=%v", ans, err)
+	}
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("onWebSearchStart called %d times, want 1", got)
+	}
+}

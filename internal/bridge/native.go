@@ -404,6 +404,7 @@ type nativeRequest struct {
 	nextTTSReady                    bool
 	nextTTSClosed                   bool
 	primerSpeak                     *server.TServerMessage
+	cueFired                        bool
 	cueCaptureID                    string
 	cueCaptureText                  string
 	cueCaptureSpeak                 *server.TServerMessage
@@ -484,6 +485,8 @@ type Native struct {
 	SpeculativeIdleDelay time.Duration
 	SkipListenOnMusic    bool
 	DecisionDelay        time.Duration
+	EarlyCueDelay        time.Duration
+	SlowCueDelay         time.Duration
 	ProgressAfter     time.Duration
 	ProgressInterval  time.Duration
 }
@@ -2208,19 +2211,24 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 					if n.ProgressAfter > 0 {
 						stop = n.progress(p)
 					}
+					stopEarlyCue := func() {}
 					if useStream {
+						stopEarlyCue = n.startEarlyCueTimer(p, text)
 						spec.attachWebSearch(func() {
 							p.webSearchSeen.Store(true)
+							stopEarlyCue()
 							n.triggerWebSearchCue(p)
 						})
 						if spec.preSplitter != nil {
 							splitter = spec.preSplitter
 							queued := spec.attachPreChunks(func(chunk string) {
 								p.firstDeltaSeen.Store(true)
+								stopEarlyCue()
 								n.enqueueStreamSpeech(p, chunk)
 							})
 							for _, chunk := range queued {
 								p.firstDeltaSeen.Store(true)
+								stopEarlyCue()
 								n.enqueueStreamSpeech(p, chunk)
 							}
 						} else {
@@ -2228,6 +2236,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 							spec.attachDelta(func(delta string) {
 								if delta != "" {
 									p.firstDeltaSeen.Store(true)
+									stopEarlyCue()
 								}
 								for _, chunk := range splitter.Feed(delta) {
 									n.enqueueStreamSpeech(p, chunk)
@@ -2240,10 +2249,12 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 						result, err = spec.result, spec.err
 						firstDelta = spec.firstDeltaTime()
 					case <-p.ctx.Done():
+						stopEarlyCue()
 						spec.abort()
 						stop()
 						return
 					}
+					stopEarlyCue()
 					stop()
 				}
 				if spec.webSearchStarted.Load() {
@@ -2281,15 +2292,19 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				resolveCtx := llm.WithResponseTelemetry(p.ctx, func(rt llm.ResponseTelemetry) {
 					p.setTelemetry(rt)
 				})
+				stopEarlyCue := func() {}
 				if useStream {
 					splitter = &sentenceSplitter{}
+					stopEarlyCue = n.startEarlyCueTimer(p, text)
 					resolveCtx = llm.WithWebSearchStart(resolveCtx, func() {
 						p.webSearchSeen.Store(true)
+						stopEarlyCue()
 						n.triggerWebSearchCue(p)
 					})
 					resolveCtx = llm.WithTextDelta(resolveCtx, func(delta string) {
 						if delta != "" {
 							p.firstDeltaSeen.Store(true)
+							stopEarlyCue()
 							if firstDelta.IsZero() {
 								firstDelta = time.Now()
 							}
@@ -2309,6 +2324,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 					})
 				}
 				result, err = routed.ResolveDecision(resolveCtx, text, decision)
+				stopEarlyCue()
 				stop()
 			} else {
 				startParallelWhisper()

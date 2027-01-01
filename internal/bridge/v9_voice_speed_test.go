@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -757,4 +758,76 @@ func TestYandexRouteReleasesServerMuDuringUpWriteAndBargeInCancelsNextTTS(t *tes
 			t.Fatalf("expected async cancels for both ttsID and nextTTSID, got %v", got)
 		}
 	})
+}
+
+func TestEarlyCueTimerFiresEarlyCancelsOnDeltaAndNeverDoubleFires(t *testing.T) {
+	cache := newWebCueCache()
+	speak := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "s-early", StreamId: new(int64(10))},
+		Event:  &server.TServerMessage_TEvent_TtsSpeak{TtsSpeak: &tts.TTtsSpeak{Format: "audio/opus"}},
+	}}}
+	ogg := speechFixture(10)
+	for _, phrase := range webSearchCueTexts {
+		cache.put(phrase, speak, [][]byte{ogg}, 500)
+	}
+
+	var speakCount atomic.Int32
+	n := NewNative(t.Context(),
+		func(context.Context, websocket.MessageType, []byte) error { return nil },
+		func(_ context.Context, _ websocket.MessageType, data []byte) error {
+			f := decodeServerFrame(websocket.MessageBinary, data)
+			if f.Server != nil && f.Server.GetEvent().GetTtsSpeak() != nil {
+				speakCount.Add(1)
+			}
+			return nil
+		},
+		nil,
+	)
+	defer n.Close()
+	n.webCues = cache
+	n.EarlyCueDelay = 25 * time.Millisecond
+	n.SlowCueDelay = 120 * time.Millisecond
+
+	// 1) Web-search-like question fires cue promptly after EarlyCueDelay and ignores duplicate triggerWebSearchCue.
+	p1ctx, p1cancel := context.WithCancel(t.Context())
+	defer p1cancel()
+	p1 := &nativeRequest{id: "early-1", requestID: "app-e1", ctx: p1ctx, cancel: p1cancel}
+	n.mu.Lock()
+	n.requests[p1.id] = p1
+	n.listenTurn = p1
+	n.mu.Unlock()
+	stop1 := n.startEarlyCueTimer(p1, "Какие сегодня новости?")
+	deadline := time.After(500 * time.Millisecond)
+	for speakCount.Load() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("early cue did not fire after EarlyCueDelay")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	// Later SSE web_search_call arriving on the same turn must NOT fire a second cue.
+	n.triggerWebSearchCue(p1)
+	stop1()
+	time.Sleep(30 * time.Millisecond)
+	if got := speakCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 cue TtsSpeak, got %d", got)
+	}
+
+	// 2) Fast answer cancels timer before SlowCueDelay with 0 cues.
+	speakCount.Store(0)
+	p2ctx, p2cancel := context.WithCancel(t.Context())
+	defer p2cancel()
+	p2 := &nativeRequest{id: "early-2", requestID: "app-e2", ctx: p2ctx, cancel: p2cancel}
+	n.mu.Lock()
+	n.requests[p2.id] = p2
+	n.listenTurn = p2
+	n.mu.Unlock()
+	stop2 := n.startEarlyCueTimer(p2, "Расскажи про луну")
+	p2.firstDeltaSeen.Store(true)
+	stop2()
+	time.Sleep(150 * time.Millisecond)
+	if got := speakCount.Load(); got != 0 {
+		t.Fatalf("fast turn unexpectedly emitted %d cue(s)", got)
+	}
 }

@@ -16,18 +16,28 @@ import (
 )
 
 var webSearchCueTexts = []string{
-	"Секунду.",
-	"Сейчас гляну.",
-	"Минутку.",
-	"Один момент.",
-	"Сейчас проверю.",
-	"Дай секунду.",
-	"Сейчас посмотрю.",
-	"Уже смотрю.",
 	"Секундочку.",
+	"Сейчас гляну.",
+	"Так, сейчас посмотрю.",
+	"Погоди секунду.",
+	"Уже смотрю.",
+	"Сейчас найду.",
+	"Ага, сейчас гляну.",
+	"Одну секунду.",
+	"Так, давай посмотрим.",
+	"Сейчас, проверю быстренько.",
+	"Подожди чуть-чуть.",
+	"Хм, сейчас гляну.",
+	"Минуточку.",
+	"Погоди, сейчас посмотрю.",
+	"Так-так, сейчас найду.",
 	"Сейчас уточню.",
-	"Момент, проверяю.",
 	"Пару секунд.",
+	"Сейчас посмотрю, что там.",
+	"Давай гляну.",
+	"Секунду, сейчас найду.",
+	"Подожди секундочку.",
+	"Ага, уже смотрю.",
 }
 
 const maxWebCueBytes = 64 * 1024
@@ -127,12 +137,56 @@ func (n *Native) cueCache() *webCueCache {
 	return defaultWebCueCache
 }
 
+// startEarlyCueTimer schedules a natural filler phrase when an LLM turn is
+// likely searching the web (EarlyCueDelay) or takes longer than expected before
+// emitting its first text token (SlowCueDelay). Cancelled immediately on the
+// first text delta or turn completion so fast replies stay completely clean.
+func (n *Native) startEarlyCueTimer(p *nativeRequest, text string) func() {
+	var delay time.Duration
+	if needsWebSearch(text) {
+		delay = n.EarlyCueDelay
+	}
+	if delay <= 0 {
+		delay = n.SlowCueDelay
+	}
+	if delay <= 0 {
+		return func() {}
+	}
+	stop := make(chan struct{})
+	var once sync.Once
+	cancel := func() { once.Do(func() { close(stop) }) }
+	n.wg.Go(func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-stop:
+			return
+		case <-p.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if p.firstDeltaSeen.Load() {
+			return
+		}
+		n.waitWhisperReady(p)
+		select {
+		case <-stop:
+			return
+		case <-p.ctx.Done():
+			return
+		default:
+		}
+		n.triggerWebSearchCue(p)
+	})
+	return cancel
+}
+
 // triggerWebSearchCue emits an instant audible cue the moment OpenAI begins a
 // live web_search, eliminating 1.5-3.5s of dead air while keeping the Ogg Opus
 // stream open for 0ms splicing of the real answer.
 func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 	n.mu.Lock()
-	if p.canceled || p.ctx.Err() != nil || p.soundRequest != nil || p.inputWhisper || p.firstDeltaSeen.Load() {
+	if p.canceled || p.ctx.Err() != nil || p.soundRequest != nil || p.inputWhisper || p.firstDeltaSeen.Load() || p.cueFired {
 		n.mu.Unlock()
 		return
 	}
@@ -146,6 +200,7 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 			n.mu.Unlock()
 			return
 		}
+		p.cueFired = true
 		if p.stopProgress != nil {
 			cancelProg := p.stopProgress
 			p.stopProgress = nil
@@ -228,6 +283,7 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 		return
 	}
 
+	p.cueFired = true
 	p.local = true
 	p.streaming = true
 	p.earlyStream = true
