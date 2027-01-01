@@ -548,7 +548,8 @@ func TestSpeculativeIncompleteStartersAndIdleDelay(t *testing.T) {
 	}
 }
 
-// Fix #6: webCueCache prefers already-cached cues after 1st capture, and
+// Fix #6: webCueCache rotates across varied search cue phrases (warming each
+// on first use), pickCached returns an already-cached cue without WAN RTT, and
 // triggerWebSearchCue splices cached cue onto an already-open progress stream.
 func TestWebSearchCueSplicesOntoOpenProgressStream(t *testing.T) {
 	cache := newWebCueCache()
@@ -557,18 +558,19 @@ func TestWebSearchCueSplicesOntoOpenProgressStream(t *testing.T) {
 		Event:  &server.TServerMessage_TEvent_TtsSpeak{TtsSpeak: &tts.TTtsSpeak{Format: "audio/opus"}},
 	}}}
 	ogg := speechFixture(10)
-	// First pick on cold cache returns phrase 0 with nil cached.
+	// First pick on cold cache returns phrase 0 with nil cached, then rotates to phrase 1.
 	t1, c1 := cache.pickNext()
 	if t1 != webSearchCueTexts[0] || c1 != nil {
 		t.Fatalf("cold pickNext() => (%q, %v), want (%q, nil)", t1, c1, webSearchCueTexts[0])
 	}
 	cache.put(t1, speak, [][]byte{ogg}, 500)
-	// Subsequent picks MUST prefer the already-cached cue instead of rotating to uncached #2/#3.
-	for i := range 3 {
-		ti, ci := cache.pickNext()
-		if ti != t1 || ci == nil {
-			t.Fatalf("warm pickNext() #%d => (%q, %v), want cached %q", i+2, ti, ci, t1)
-		}
+	t2, _ := cache.pickNext()
+	if t2 != webSearchCueTexts[1] {
+		t.Fatalf("second pickNext() => %q, want rotated %q", t2, webSearchCueTexts[1])
+	}
+	// pickCached MUST return an already-cached cue for zero-RTT open-stream splicing.
+	if tc, cc := cache.pickCached(); tc != t1 || cc == nil {
+		t.Fatalf("pickCached() => (%q, %v), want cached %q", tc, cc, t1)
 	}
 
 	// Now verify splicing onto an already-open progress stream (p.streaming && !p.earlyStream && !p.ttsInFlight).

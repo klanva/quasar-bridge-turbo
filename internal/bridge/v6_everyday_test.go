@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -442,14 +443,15 @@ func TestWebSearchCueLiveCaptureCachedSpliceAndWhisperSkip(t *testing.T) {
 		return openedStream, ttsTexts
 	}
 
-	// 1st turn captures the first cue phrase live into RAM cache.
-	_, coldTexts := runTurn(t, "ws-cold-1", false, false)
-	if len(coldTexts) != 2 || coldTexts[0] != webSearchCueTexts[0] {
-		t.Fatalf("cold turn 1 expected cue %q + answer, got %q", webSearchCueTexts[0], coldTexts)
+	// Cold turns rotate across all varied cue phrases, capturing each into RAM cache on first use.
+	for i, wantCue := range webSearchCueTexts {
+		_, coldTexts := runTurn(t, fmt.Sprintf("ws-cold-%d", i+1), false, false)
+		if len(coldTexts) != 2 || coldTexts[0] != wantCue {
+			t.Fatalf("cold turn %d expected cue %q + answer, got %q", i+1, wantCue, coldTexts)
+		}
 	}
-	// 2nd and 3rd turns MUST reuse the already-cached cue immediately (0ms WAN cue RTT)
-	// instead of paying cold TTS misses on the remaining uncached phrases.
-	for _, id := range []string{"ws-cached-2", "ws-cached-3"} {
+	// Once all cue phrases are cached, subsequent turns replay from RAM with 0ms WAN cue RTT.
+	for _, id := range []string{"ws-cached-1", "ws-cached-2"} {
 		cachedStream, cachedTexts := runTurn(t, id, false, true)
 		if cachedStream < 0x40000000 {
 			t.Fatalf("%s: expected non-colliding high synthetic stream ID, got %d", id, cachedStream)

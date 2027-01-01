@@ -19,6 +19,15 @@ var webSearchCueTexts = []string{
 	"Секунду.",
 	"Сейчас гляну.",
 	"Минутку.",
+	"Один момент.",
+	"Сейчас проверю.",
+	"Дай секунду.",
+	"Сейчас посмотрю.",
+	"Уже смотрю.",
+	"Секундочку.",
+	"Сейчас уточню.",
+	"Момент, проверяю.",
+	"Пару секунд.",
 }
 
 const maxWebCueBytes = 64 * 1024
@@ -58,25 +67,34 @@ func (c *webCueCache) pickNext() (string, *cachedAudioCue) {
 	if len(webSearchCueTexts) == 0 {
 		return "", nil
 	}
-	if len(c.cues) > 0 {
-		for step := 1; step <= len(webSearchCueTexts); step++ {
-			idx := (c.lastIdx + step) % len(webSearchCueTexts)
-			text := webSearchCueTexts[idx]
-			if cached := c.cues[text]; cached != nil {
-				c.lastIdx = idx
-				return text, cached
-			}
-		}
-		for text, cached := range c.cues {
-			if cached != nil {
-				return text, cached
-			}
-		}
-	}
 	idx := (c.lastIdx + 1) % len(webSearchCueTexts)
 	c.lastIdx = idx
 	text := webSearchCueTexts[idx]
 	return text, c.cues[text]
+}
+
+// pickCached rotates across already-cached cues for instant 0ms splicing onto
+// an already-open progress stream without issuing a live TTS round-trip.
+func (c *webCueCache) pickCached() (string, *cachedAudioCue) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.cues) == 0 || len(webSearchCueTexts) == 0 {
+		return "", nil
+	}
+	for step := 1; step <= len(webSearchCueTexts); step++ {
+		idx := (c.lastIdx + step) % len(webSearchCueTexts)
+		text := webSearchCueTexts[idx]
+		if cached := c.cues[text]; cached != nil {
+			c.lastIdx = idx
+			return text, cached
+		}
+	}
+	for text, cached := range c.cues {
+		if cached != nil {
+			return text, cached
+		}
+	}
+	return "", nil
 }
 
 func (c *webCueCache) put(text string, speak *server.TServerMessage, pages [][]byte, durationMS int64) {
@@ -123,7 +141,7 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 			n.mu.Unlock()
 			return
 		}
-		_, cached := n.cueCache().pickNext()
+		_, cached := n.cueCache().pickCached()
 		if cached == nil {
 			n.mu.Unlock()
 			return
