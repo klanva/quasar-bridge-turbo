@@ -39,6 +39,7 @@ type Event struct {
 	Event     string    `json:"event"`
 	Kind      string    `json:"kind,omitempty"`
 	Route     string    `json:"route,omitempty"`
+	Speaker   string    `json:"speaker,omitempty"`
 	Text      string    `json:"text,omitempty"`
 	Speech    string    `json:"speech,omitempty"`
 	Delivered bool      `json:"delivered"`

@@ -2,15 +2,17 @@ package bridge
 
 import (
 	"encoding/json/v2"
-	asr "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/asr_result"
-	recognition "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/asr_result/common"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/skrashevich/quasar-bridge/internal/dialogue"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
+	app "github.com/skrashevich/quasar-go-genproto/proto/alice/library/client/protos"
 	common "github.com/skrashevich/quasar-go-genproto/proto/alice/megamind/protos/common"
+	asr "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/asr_result"
+	recognition "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/asr_result/common"
 	request "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_request"
 	response "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_response"
 	header "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/common/event_header"
@@ -109,5 +111,82 @@ func TestConversationRecordsDeferredSpeechDeltas(t *testing.T) {
 	}
 	if e.Event != "progress" || !e.Delivered || e.Speech != "Луна — спутник Земли." || e.Text != "" {
 		t.Fatalf("lost spoken delta: %+v", e)
+	}
+}
+
+func TestConversationRecordsAnonymousSpeakerHash(t *testing.T) {
+	w := new(journal.Writer)
+	defer w.Close()
+	cfg := journal.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Path = filepath.Join(t.TempDir(), "turns.jsonl")
+	if err := w.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	log := newConversation(w)
+
+	const rawDeviceID = "raw-secret-device-id"
+	const rawUUID = "raw-secret-uuid"
+
+	// 1. DeviceId present -> "device:" + DeviceId
+	msgDevice := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "msg-dev"},
+		Event: &client.TClientMessage_TEvent_TextInput{TextInput: &request.TAliceRequestProto{
+			Application: &app.TClientInfoProto{DeviceId: new(rawDeviceID), Uuid: new(rawUUID)},
+			Request:     &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Text: new("привет")}},
+		}},
+	}}}
+	log.client(aa(msgDevice))
+	log.route("msg-dev", "llm")
+
+	// 2. Only Uuid present -> "uuid:" + Uuid
+	msgUUID := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "msg-uuid"},
+		Event: &client.TClientMessage_TEvent_TextInput{TextInput: &request.TAliceRequestProto{
+			Application: &app.TClientInfoProto{Uuid: new(rawUUID)},
+			Request:     &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Text: new("пока")}},
+		}},
+	}}}
+	log.client(aa(msgUUID))
+
+	// 3. Neither present -> empty speaker
+	msgEmpty := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
+		Header: &header.TEventHeader{MessageId: "msg-empty"},
+		Event: &client.TClientMessage_TEvent_TextInput{TextInput: &request.TAliceRequestProto{
+			Request: &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Text: new("эй")}},
+		}},
+	}}}
+	log.client(aa(msgEmpty))
+
+	raw, err := os.ReadFile(cfg.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), rawDeviceID) || strings.Contains(string(raw), rawUUID) {
+		t.Fatalf("raw speaker identifier leaked in journal: %s", raw)
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 events, got %d: %s", len(lines), raw)
+	}
+
+	wantDeviceKey := dialogue.SpeakerKey(dialogue.WithSpeaker(t.Context(), "device:"+rawDeviceID))
+	wantUUIDKey := dialogue.SpeakerKey(dialogue.WithSpeaker(t.Context(), "uuid:"+rawUUID))
+
+	var evs [4]journal.Event
+	for i, line := range lines {
+		if err := json.Unmarshal([]byte(line), &evs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if evs[0].Speaker != wantDeviceKey || evs[1].Speaker != wantDeviceKey {
+		t.Fatalf("device speaker mismatch: ev0=%q ev1=%q want=%q", evs[0].Speaker, evs[1].Speaker, wantDeviceKey)
+	}
+	if evs[2].Speaker != wantUUIDKey {
+		t.Fatalf("uuid speaker mismatch: got %q want %q", evs[2].Speaker, wantUUIDKey)
+	}
+	if evs[3].Speaker != "" {
+		t.Fatalf("empty speaker mismatch: got %q want empty", evs[3].Speaker)
 	}
 }

@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"strings"
@@ -8,13 +9,15 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/skrashevich/quasar-bridge/internal/dialogue"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
 )
 
 type turn struct {
-	start time.Time
-	route string
+	start   time.Time
+	route   string
+	speaker string
 }
 type conversation struct {
 	writer       *journal.Writer
@@ -48,6 +51,7 @@ func (c *conversation) emit(id string, e journal.Event) {
 	e.Session = c.id
 	e.Request = journalID(id)
 	e.Route = t.route
+	e.Speaker = t.speaker
 	if !t.start.IsZero() {
 		e.ElapsedMS = time.Since(t.start).Milliseconds()
 	}
@@ -104,7 +108,17 @@ func (c *conversation) clientFrame(f wire.Frame) {
 				delete(c.aliases, alias)
 			}
 		}
-		c.turns[id] = turn{start: now, route: c.initialRoute}
+		scope := ""
+		if devID := req.GetApplication().GetDeviceId(); devID != "" {
+			scope = "device:" + devID
+		} else if uid := req.GetApplication().GetUuid(); uid != "" {
+			scope = "uuid:" + uid
+		}
+		var speaker string
+		if scope != "" {
+			speaker = dialogue.SpeakerKey(dialogue.WithSpeaker(context.Background(), scope))
+		}
+		c.turns[id] = turn{start: now, route: c.initialRoute, speaker: speaker}
 		if rid := req.GetHeader().GetRequestId(); rid != "" {
 			c.aliases[rid] = id
 		}
