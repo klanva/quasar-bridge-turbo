@@ -88,7 +88,10 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 			control.Tuning.StreamingTTS.Store(*req.StreamingTTS)
 		}
 		if req.SmartWebSearch != nil {
-			control.Tuning.SmartWebSearch.Store(*req.SmartWebSearch)
+			prev := control.Tuning.SmartWebSearch.Swap(*req.SmartWebSearch)
+			if prev != *req.SmartWebSearch && control.Engine != nil && control.Engine.AnswerCache != nil {
+				control.Engine.AnswerCache.Clear()
+			}
 		}
 		if req.SpeculativeASR != nil {
 			control.Tuning.SpeculativeASR.Store(*req.SpeculativeASR)

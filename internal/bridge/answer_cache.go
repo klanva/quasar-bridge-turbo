@@ -95,6 +95,16 @@ func (c *AnswerCache) Get(query string) (string, bool) {
 	return ent.answer, true
 }
 
+// Clear removes all cached answers (e.g. when web-search tuning changes).
+func (c *AnswerCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
 // Put stores a standalone non-private answer with a TTL tuned to query volatility.
 func (c *AnswerCache) Put(query, answer string) {
 	c.putWithWebHint(query, answer, false, false)
