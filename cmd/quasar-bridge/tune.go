@@ -325,9 +325,9 @@ func patchBridgeConfigTurbo(path, city string) error {
 	_ = setNestedJSON(doc, []string{"llm_system_prompt"}, prompt)
 	_ = setNestedJSON(doc, []string{"dialogue_context"}, map[string]any{
 		"enabled":     true,
-		"ttl_seconds": 120,
-		"max_turns":   3,
-		"max_chars":   2000,
+		"ttl_seconds": 3600,
+		"max_turns":   40,
+		"max_chars":   16384,
 	})
 	_ = setNestedJSON(doc, []string{"local_progress"}, map[string]any{
 		"enabled":     true,

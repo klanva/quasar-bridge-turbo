@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/skrashevich/quasar-bridge/internal/dialogue"
+	"github.com/skrashevich/quasar-bridge/internal/journal"
 )
 
 func TestTuneQuasarConfigEQAndDebloat(t *testing.T) {
@@ -119,7 +124,94 @@ func TestTuneBridgeConfigPreservesUserModelAndCredentials(t *testing.T) {
 	if cfg.LLMModel != "gpt-5-mini" {
 		t.Fatalf("user model overwritten: got %q, want gpt-5-mini", cfg.LLMModel)
 	}
-	if cfg.DialogueContext.TTLSeconds != 120 || len(cfg.Routing.Rules) != 7 || !strings.Contains(cfg.LLMSystemPrompt, "Город по умолчанию — Москва.") {
-		t.Fatalf("turbo defaults not applied: ttl=%d rules=%d prompt=%q", cfg.DialogueContext.TTLSeconds, len(cfg.Routing.Rules), cfg.LLMSystemPrompt)
+	if !cfg.DialogueContext.Enabled ||
+		cfg.DialogueContext.TTLSeconds != 3600 ||
+		cfg.DialogueContext.MaxTurns != 40 ||
+		cfg.DialogueContext.MaxChars != 16384 ||
+		len(cfg.Routing.Rules) != 7 ||
+		!strings.Contains(cfg.LLMSystemPrompt, "Город по умолчанию — Москва.") {
+		t.Fatalf("turbo defaults not applied: enabled=%v ttl=%d max_turns=%d max_chars=%d rules=%d prompt=%q",
+			cfg.DialogueContext.Enabled, cfg.DialogueContext.TTLSeconds, cfg.DialogueContext.MaxTurns, cfg.DialogueContext.MaxChars, len(cfg.Routing.Rules), cfg.LLMSystemPrompt)
+	}
+}
+
+func TestHydrateDialogueFromJournal(t *testing.T) {
+	ctx := context.Background()
+	speaker1Ctx := dialogue.WithSpeaker(ctx, "device:speaker-1")
+	speaker1Key := dialogue.SpeakerKey(speaker1Ctx)
+
+	now := time.Now().UTC()
+	freshTaggedAt := now.Add(-2 * time.Minute)
+	freshLegacyAt := now.Add(-1 * time.Minute)
+	expiredAt := now.Add(-2 * time.Hour)
+
+	events := []journal.Event{
+		// Expired turn (older than TTLSeconds=3600)
+		{Time: expiredAt, Request: "req-expired", Event: "request", Speaker: speaker1Key, Text: "старый вопрос"},
+		{Time: expiredAt, Request: "req-expired", Event: "route", Route: "llm", Speaker: speaker1Key},
+		{Time: expiredAt, Request: "req-expired", Event: "response", Route: "llm", Speaker: speaker1Key, Text: "старый ответ", Delivered: true},
+
+		// Fresh tagged turn
+		{Time: freshTaggedAt, Request: "req-tagged", Event: "request", Speaker: speaker1Key, Text: "какая столица Японии"},
+		{Time: freshTaggedAt, Request: "req-tagged", Event: "route", Route: "llm", Speaker: speaker1Key},
+		{Time: freshTaggedAt, Request: "req-tagged", Event: "response", Route: "llm", Speaker: speaker1Key, Text: "Токио.", Delivered: true},
+
+		// Fresh legacy untagged turn (speaker == "")
+		{Time: freshLegacyAt, Request: "req-legacy", Event: "request", Text: "напомни рецепт блинов"},
+		{Time: freshLegacyAt, Request: "req-legacy", Event: "route", Route: "llm"},
+		{Time: freshLegacyAt, Request: "req-legacy", Event: "response", Route: "llm", Text: "Молоко, яйца и мука.", Delivered: true},
+	}
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "conversations.jsonl")
+	var b strings.Builder
+	for _, ev := range events {
+		line, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatalf("marshal event: %v", err)
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(logPath, []byte(b.String()), 0600); err != nil {
+		t.Fatalf("write journal: %v", err)
+	}
+
+	dlgCfg := dialogue.Config{Enabled: true, TTLSeconds: 3600, MaxTurns: 40, MaxChars: 16384}
+	logCfg := journal.Config{Enabled: true, Path: logPath, MaxSizeMB: 10, MaxBackups: 3, MaxTextChars: 16000}
+	store := dialogue.New(dlgCfg)
+
+	got := hydrateDialogueFromJournal(store, logCfg, dlgCfg)
+	if got != 2 {
+		t.Fatalf("hydrateDialogueFromJournal returned %d, want 2", got)
+	}
+
+	v1 := store.View(speaker1Ctx)
+	if len(v1.Messages) != 2 || v1.Messages[0].Content != "какая столица Японии" || v1.Messages[1].Content != "Токио." {
+		t.Fatalf("speaker-1 view = %+v, want tagged turn", v1.Messages)
+	}
+
+	vLegacy := store.View(dialogue.WithSpeaker(ctx, "device:legacy-speaker"))
+	if len(vLegacy.Messages) != 2 || vLegacy.Messages[0].Content != "напомни рецепт блинов" || vLegacy.Messages[1].Content != "Молоко, яйца и мука." {
+		t.Fatalf("legacy-speaker view = %+v, want legacy turn", vLegacy.Messages)
+	}
+
+	vOther := store.View(dialogue.WithSpeaker(ctx, "device:other"))
+	if len(vOther.Messages) != 0 {
+		t.Fatalf("other speaker view = %+v, want empty", vOther.Messages)
+	}
+
+	// Guard conditions: nil store, disabled dialogue/log, unreadable path must return 0 safely.
+	if n := hydrateDialogueFromJournal(nil, logCfg, dlgCfg); n != 0 {
+		t.Fatalf("nil store returned %d, want 0", n)
+	}
+	if n := hydrateDialogueFromJournal(dialogue.New(dlgCfg), journal.Config{Enabled: false, Path: logPath}, dlgCfg); n != 0 {
+		t.Fatalf("disabled log returned %d, want 0", n)
+	}
+	if n := hydrateDialogueFromJournal(dialogue.New(dlgCfg), logCfg, dialogue.Config{Enabled: false, TTLSeconds: 3600, MaxTurns: 40, MaxChars: 16384}); n != 0 {
+		t.Fatalf("disabled dialogue returned %d, want 0", n)
+	}
+	if n := hydrateDialogueFromJournal(dialogue.New(dlgCfg), journal.Config{Enabled: true, Path: dir}, dlgCfg); n != 0 {
+		t.Fatalf("directory path returned %d, want 0", n)
 	}
 }

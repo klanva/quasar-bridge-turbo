@@ -475,6 +475,7 @@ func main() {
 	defer logs.Close()
 	proxy.Journal = logs
 	if cfg.Mode == "hybrid" {
+		hydrateDialogueFromJournal(engine.Dialogue, cfg.ConversationLog, cfg.DialogueContext)
 		if hc != nil && cfg.HomeWarmArea != "" {
 			warmCtx, warmCancel := context.WithCancel(context.Background())
 			defer warmCancel()
@@ -669,6 +670,39 @@ func main() {
 		slog.Error("listener failed")
 		os.Exit(1)
 	}
+}
+
+// hydrateDialogueFromJournal restores recent completed LLM turns from the
+// tail of the conversation journal once at startup without failing boot on I/O errors.
+func hydrateDialogueFromJournal(store *dialogue.Store, logCfg journal.Config, dlgCfg dialogue.Config) int {
+	if store == nil || !dlgCfg.Enabled || !logCfg.Enabled || strings.TrimSpace(logCfg.Path) == "" {
+		return 0
+	}
+	bySpeaker, err := journal.ReadRecentTurns(logCfg.Path, 256<<10, time.Duration(dlgCfg.TTLSeconds)*time.Second)
+	if err != nil {
+		slog.Warn("dialogue_context_hydrate_failed", "error", err)
+		return 0
+	}
+	total := 0
+	for speaker, turns := range bySpeaker {
+		restored := make([]dialogue.RestoredTurn, len(turns))
+		for i, t := range turns {
+			restored[i] = dialogue.RestoredTurn{
+				User:   t.User,
+				Answer: t.Answer,
+				At:     t.At,
+			}
+		}
+		if speaker == "" {
+			total += store.HydrateDefault(restored)
+		} else {
+			total += store.Hydrate(speaker, restored)
+		}
+	}
+	if total > 0 {
+		slog.Info("dialogue_context_hydrated", "turns", total)
+	}
+	return total
 }
 
 // Keep resource cleanup inside the serving call: main may exit after a listener
