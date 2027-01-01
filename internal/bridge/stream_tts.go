@@ -657,7 +657,7 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 				}
 				n.waitWhisperReady(p)
 				n.mu.Lock()
-				if p.canceled || p.ctx.Err() != nil || p.nextTTSID != nextID {
+				if p.canceled || p.ctx.Err() != nil || (p.nextTTSID != nextID && p.ttsID != nextID) {
 					n.mu.Unlock()
 					return
 				}
@@ -665,7 +665,14 @@ func (n *Native) enqueueStreamSpeech(p *nativeRequest, rawChunk string) {
 				n.mu.Unlock()
 				slog.Info("native_stream_tts_pipelined", "request", p.tag, "chunk_bytes", len(chunk))
 				if err := n.sendTtsGenerate(p.ctx, nextID, chunk, whisper); err != nil {
-					p.clearNextTTS(n, nextID)
+					n.mu.Lock()
+					promoted := p.ttsID == nextID
+					n.mu.Unlock()
+					if promoted {
+						p.cancel()
+					} else {
+						p.clearNextTTS(n, nextID)
+					}
 				}
 			})
 			return
@@ -797,14 +804,21 @@ func (n *Native) sendNextTTSAfterFirst(p *nativeRequest, firstSent <-chan struct
 		}
 	}
 	n.mu.Lock()
-	if p.canceled || p.ctx.Err() != nil || p.nextTTSID != nextID {
+	if p.canceled || p.ctx.Err() != nil || (p.nextTTSID != nextID && p.ttsID != nextID) {
 		n.mu.Unlock()
 		return
 	}
 	whisper := p.inputWhisper
 	n.mu.Unlock()
 	if err := n.sendTtsGenerate(p.ctx, nextID, text, whisper); err != nil {
-		p.clearNextTTS(n, nextID)
+		n.mu.Lock()
+		promoted := p.ttsID == nextID
+		n.mu.Unlock()
+		if promoted {
+			p.cancel()
+		} else {
+			p.clearNextTTS(n, nextID)
+		}
 	}
 }
 

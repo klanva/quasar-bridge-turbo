@@ -826,6 +826,76 @@ func TestEarlyStreamCoalescesQueuedSentences(t *testing.T) {
 	}
 }
 
+func TestSendNextTTSAfterFirstSendsWhenPromotedBeforeWake(t *testing.T) {
+	up := make(chan wire.Frame, 32)
+	down := make(chan wire.Frame, 32)
+	n := NewNative(t.Context(), func(_ context.Context, _ websocket.MessageType, b []byte) error {
+		up <- wire.Decode(b, wire.ClientToServer)
+		return nil
+	}, func(_ context.Context, _ websocket.MessageType, b []byte) error {
+		down <- wire.Decode(b, wire.ServerToClient)
+		return nil
+	}, nil)
+	defer n.Close()
+
+	pctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	firstSent := make(chan struct{})
+	p := &nativeRequest{
+		id:          "promote-race-req",
+		requestID:   "app-promote-race",
+		ctx:         pctx,
+		cancel:      cancel,
+		local:       true,
+		streaming:   true,
+		earlyStream: true,
+		ttsID:       "tts-first",
+		ttsInFlight: true,
+		nextTTSID:   "tts-next",
+		nextTTSText: "Второе предложение. Третье предложение.",
+		firstTTSSent: firstSent,
+	}
+	n.mu.Lock()
+	n.requests[p.id] = p
+	n.listenTurn = p
+	n.tts[p.ttsID] = p
+	n.tts[p.nextTTSID] = p
+	n.mu.Unlock()
+
+	// Start sendNextTTSAfterFirst blocked on firstSent.
+	n.wg.Go(func() {
+		n.sendNextTTSAfterFirst(p, firstSent, "tts-next", "Второе предложение. Третье предложение.")
+	})
+
+	// Sentence 1 finishes BEFORE sendNextTTSAfterFirst wakes up, promoting nextTTSID -> ttsID.
+	feedSpeech(t, n, "tts-first", 78, false)
+	n.mu.Lock()
+	gotActive, gotNext := p.ttsID, p.nextTTSID
+	n.mu.Unlock()
+	if gotActive != "tts-next" || gotNext != "" {
+		t.Fatalf("expected promotion ttsID=tts-next nextTTSID=\"\", got ttsID=%q nextTTSID=%q", gotActive, gotNext)
+	}
+
+	// Now unblock sendNextTTSAfterFirst; it MUST still send TtsGenerate for the promoted ID.
+	close(firstSent)
+	for {
+		select {
+		case f := <-up:
+			if f.Kind() == "TtsGenerate" {
+				if id := f.Client.GetEvent().GetHeader().GetMessageId(); id != "tts-next" {
+					t.Fatalf("TtsGenerate id = %q, want tts-next", id)
+				}
+				if got := f.Client.GetEvent().GetTtsGenerate().GetText(); got != "Второе предложение. Третье предложение." {
+					t.Fatalf("TtsGenerate text = %q", got)
+				}
+				return
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("promoted lookahead TtsGenerate was dropped by sendNextTTSAfterFirst")
+		}
+	}
+}
+
 func TestSpeechTextRussianUnitDeclension(t *testing.T) {
 	for _, tc := range []struct {
 		in, want string
