@@ -175,9 +175,9 @@ function renderTurbo(data) {
   const m = data.metrics || {};
   const fmtMs = v => (typeof v === "number" && v > 0) ? (v + " мс") : "—";
   fillFacts("turbo-latency", [
-    ["p50 / p95 TTFT", fmtMs(m.p50_llm_ttft_ms) + " / " + fmtMs(m.p95_llm_ttft_ms)],
-    ["p50 / p95 Первый TTS", fmtMs(m.p50_first_tts_ms) + " / " + fmtMs(m.p95_first_tts_ms)],
-    ["Запросов / Speculative", (m.total_turns ?? 0) + " / " + (m.speculative_hits ?? 0)]
+    ["p50 / p95 до первого слова", fmtMs(m.p50_llm_ttft_ms) + " / " + fmtMs(m.p95_llm_ttft_ms)],
+    ["p50 / p95 до первого звука", fmtMs(m.p50_first_tts_ms) + " / " + fmtMs(m.p95_first_tts_ms)],
+    ["Запросов / Ранний старт", (m.total_turns ?? 0) + " / " + (m.speculative_hits ?? 0)]
   ]);
   const tuning = data.tuning;
   const canTune = data.capabilities?.tuning !== false && Boolean(tuning);

@@ -1,4 +1,4 @@
-name: web panel screenshots
+name: Скриншоты панели
 
 on:
   workflow_dispatch:

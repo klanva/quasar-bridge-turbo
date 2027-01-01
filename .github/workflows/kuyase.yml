@@ -1,4 +1,4 @@
-name: station emulator
+name: Эмулятор станции
 
 on:
   push:

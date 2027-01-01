@@ -1,4 +1,4 @@
-name: standalone release
+name: Сборка релиза
 
 on:
   push:

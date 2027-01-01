@@ -55,13 +55,13 @@
         <section class="surface"><h3>Нейросеть</h3><p id="overview-model" class="model-name">Загрузка модели…</p><p id="overview-api" class="muted small"></p><a class="text-link" id="overview-provider-link" href="#settings" data-settings-filter="llm">Настройки модели</a></section>
       </div>
       <section class="surface turbo-card" aria-labelledby="turbo-title">
-        <div class="section-heading"><h3 id="turbo-title">Turbo: туннель, задержка и быстрые переключатели</h3><span id="turbo-tunnel" class="turbo-pill">Туннель: —</span></div>
-        <dl id="turbo-latency" class="facts turbo-facts"><div><dt>p50 TTFT</dt><dd>—</dd></div><div><dt>p50 Первый TTS</dt><dd>—</dd></div><div><dt>Запросов / Speculative</dt><dd>—</dd></div></dl>
+        <div class="section-heading"><h3 id="turbo-title">Turbo: туннель, задержка и быстрые переключатели</h3><span id="turbo-tunnel" class="turbo-pill">Туннель: -</span></div>
+        <dl id="turbo-latency" class="facts turbo-facts"><div><dt>p50 до первого слова</dt><dd>-</dd></div><div><dt>p50 до первого звука</dt><dd>-</dd></div><div><dt>Запросов / Ранний старт</dt><dd>-</dd></div></dl>
         <div id="turbo-toggles" class="turbo-toggles" role="group" aria-label="Быстрые переключатели без перезапуска">
-          <label class="turbo-toggle"><input type="checkbox" data-tuning="streaming_tts"> Streaming TTS</label>
-          <label class="turbo-toggle"><input type="checkbox" data-tuning="smart_web_search"> Smart Web Search</label>
-          <label class="turbo-toggle"><input type="checkbox" data-tuning="speculative_asr"> Speculative ASR</label>
-          <label class="turbo-toggle"><input type="checkbox" data-tuning="skip_listen_on_music"> Тихая музыка (Skip Listen)</label>
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="streaming_tts"> Потоковая озвучка</label>
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="smart_web_search"> Умный веб-поиск</label>
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="speculative_asr"> Ранний старт речи</label>
+          <label class="turbo-toggle"><input type="checkbox" data-tuning="skip_listen_on_music"> Тихая музыка</label>
           <label class="turbo-toggle"><input type="checkbox" data-tuning="auto_whisper"> Авто-шёпот</label>
           <label class="turbo-toggle"><input type="checkbox" data-tuning="search_cues"> Фразы ожидания («Секундочку»)</label>
         </div>
