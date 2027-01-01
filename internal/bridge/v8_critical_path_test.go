@@ -629,7 +629,7 @@ func TestCanonicalSpecKeyITNSymbolsBrandsOrdinalsAndCompounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, phrase := range []string{"Лайк", "Алиса, лайк", "лайкни", "дизлайкни", "Громче", "Тише", "Алиса, громче", "Звук 5", "на максимум"} {
+	for _, phrase := range []string{"Лайк", "Алиса, лайк", "лайкни", "дизлайкни", "Громче", "Тише", "Алиса, громче", "Звук 5", "на максимум", "Следующую", "Предыдущую", "Алиса замолчи", "Умолкни", "Выруби звук"} {
 		if m, ok := pol.match(phrase, ""); !ok || m.Route != "yandex" {
 			t.Fatalf("%q did not route to yandex via TurboSpeakerPlaybackPattern: ok=%v m=%+v", phrase, ok, m)
 		}

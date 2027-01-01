@@ -1206,7 +1206,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 								if wasProgress {
 									n.waitAudio(p)
 								} else {
-									n.waitAudioAfter(p, 800*time.Millisecond)
+									n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.firstTTSAt, 800*time.Millisecond))
 								}
 							}
 							p.ttsInFlight = true
@@ -1286,7 +1286,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 							if wasProgress {
 								n.waitAudio(p)
 							} else {
-								n.waitAudioAfter(p, 1200*time.Millisecond)
+								n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.firstTTSAt, 1000*time.Millisecond))
 							}
 						}
 						n.mu.Unlock()
@@ -1628,6 +1628,9 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				p.audioIsProgress = isProgressSpeak
 				if !p.audioIsProgress && p.firstTTSAt.IsZero() {
 					p.firstTTSAt = time.Now()
+				}
+				if !p.audioStarted && !p.audioIsProgress {
+					p.audio.leadInFrames = defaultAudioLeadInFrames
 				}
 				p.audio.next()
 				p.audio.source.discardAudio = p.audioIsProgress
@@ -2472,9 +2475,33 @@ func (n *Native) playCachedStaticTTS(p *nativeRequest, cached *cachedStaticTTS) 
 	if err := n.downForTurn(p.ctx, websocket.MessageBinary, speakBytes); err != nil {
 		return err
 	}
+	var o oggSpeech
+	o.leadInFrames = defaultAudioLeadInFrames
+	o.next()
+	var repacked []byte
+	repackOK := true
 	for _, pg := range cached.rawPages {
-		if err := n.downForTurn(p.ctx, websocket.MessageBinary, frameAudio(streamID, pg)); err != nil {
+		out, feedErr := o.feed(pg)
+		if feedErr != nil {
+			repackOK = false
+			break
+		}
+		repacked = append(repacked, out...)
+	}
+	if repackOK && o.endSource() == nil {
+		repacked = append(repacked, o.finish()...)
+	} else {
+		repackOK = false
+	}
+	if repackOK && len(repacked) > 0 {
+		if err := n.downForTurn(p.ctx, websocket.MessageBinary, frameAudio(streamID, repacked)); err != nil {
 			return err
+		}
+	} else {
+		for _, pg := range cached.rawPages {
+			if err := n.downForTurn(p.ctx, websocket.MessageBinary, frameAudio(streamID, pg)); err != nil {
+				return err
+			}
 		}
 	}
 	closeMsg := &server.TServerMessage{Message: &server.TServerMessage_StreamControl{StreamControl: &stream.TStreamControl{
@@ -3352,6 +3379,7 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 	n.mu.Unlock()
 
 	// p.audio is exclusively owned by n.serverMu; perform Ogg repacking outside n.mu.
+	p.audio.leadInFrames = defaultAudioLeadInFrames
 	p.audio.next()
 	p.audio.source.discardAudio = false
 	var outAudio []byte
@@ -3461,7 +3489,7 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 				armNextWatchdog = true
 				if !p.audioWaiting {
 					p.audioWaiting = true
-					n.waitAudioAfter(p, 800*time.Millisecond)
+					n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.firstTTSAt, 800*time.Millisecond))
 				}
 			}
 			p.ttsInFlight = true
@@ -3469,7 +3497,7 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 			p.ttsInFlight = false
 			if !p.audioWaiting {
 				p.audioWaiting = true
-				n.waitAudioAfter(p, 1200*time.Millisecond)
+				n.waitAudioAfter(p, keepaliveDelay(p.audio.duration(), p.firstTTSAt, 1000*time.Millisecond))
 			}
 		}
 		n.mu.Unlock()

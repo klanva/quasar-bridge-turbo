@@ -4,7 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"time"
 )
+
+// defaultAudioLeadInFrames prepends 4 × 20ms (80ms) of standard Opus silence
+// before the first live speech packet so cold speaker DAC / ALSA dmix buffers
+// wake up cleanly without swallowing the opening syllables.
+const defaultAudioLeadInFrames = 4
 
 // oggSpeech joins independently synthesized Opus segments into one Ogg stream.
 // Container timing follows RFC 7845; Opus frame durations follow RFC 6716.
@@ -16,6 +22,7 @@ type oggSpeech struct {
 	pendingSamples   uint64
 	serial, sequence uint32
 	granule          uint64
+	leadInFrames     int
 	head             []byte
 	tags             []byte
 	source           *oggSource
@@ -38,6 +45,12 @@ func frameAudio(streamID uint32, payload []byte) []byte {
 }
 
 func (o *oggSpeech) next() { o.source = new(oggSource); o.trim = 0 }
+
+// duration returns total audio duration encoded so far (including any held
+// pending packet) on the 48 kHz Opus clock.
+func (o *oggSpeech) duration() time.Duration {
+	return time.Duration(o.granule+o.pendingSamples) * time.Second / 48000
+}
 
 // feedWithPrefix feeds raw Ogg bytes and directly builds a single-allocation
 // [4-byte streamID][Ogg pages...] frame (returns nil if no output pages emitted).
@@ -158,6 +171,12 @@ func (o *oggSpeech) feedTo(out []byte, streamID uint32, withPrefix bool, b []byt
 				if o.sequence == 1 {
 					initOut()
 					out = o.appendPage(out, packet, 0, 0)
+					if o.leadInFrames > 0 && !s.discardAudio {
+						for range o.leadInFrames {
+							o.granule += 960
+							out = o.appendPage(out, []byte{0xf8, 0xff, 0xfe}, 0, o.granule)
+						}
+					}
 				}
 			default:
 				samples, err := opusSamples(packet)

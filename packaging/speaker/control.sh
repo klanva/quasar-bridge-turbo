@@ -30,7 +30,13 @@ running() {
  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
  test "$pid" -gt 1 || return 1
  # Never signal an unrelated process after a stale PID file or PID reuse.
- test "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$package/bin/quasar-bridge" && kill -0 "$pid" 2>/dev/null
+ # Accept the Linux " (deleted)" suffix after an atomic binary swap in place.
+ exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+ case "$exe" in
+  "$package/bin/quasar-bridge"|"$package/bin/quasar-bridge (deleted)")
+   kill -0 "$pid" 2>/dev/null ;;
+  *) return 1 ;;
+ esac
 }
 start() {
  if running; then healthy; return; fi

@@ -301,9 +301,11 @@ func main() {
 	}}
 	logs := new(journal.Writer)
 	startedAt := time.Now()
+	smartWebSearch := strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SMART_WEB_SEARCH")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SMART_WEB_SEARCH")), "true")
 	tuning := &bridge.RuntimeTuning{}
 	tuning.StreamingTTS.Store((cfg.LLMAPI == "chatgpt" || cfg.LLMAPI == "responses") && !cfg.LLMTTSMarkup && !cfg.AssistantTools.Enabled)
-	tuning.SmartWebSearch.Store(false)
+	tuning.SmartWebSearch.Store(smartWebSearch)
 	tuning.SpeculativeASR.Store(true)
 	tuning.SkipListenOnMusic.Store(true)
 	tuning.AutoWhisper.Store(true)
@@ -316,7 +318,7 @@ func main() {
 		StripPrefixes:       cfg.LLMStripPrefixes,
 		TTSMarkup:           cfg.LLMTTSMarkup,
 		PerRequestTTSMarkup: !cfg.LLMTTSMarkup,
-		SmartWebSearch:      false,
+		SmartWebSearch:      smartWebSearch,
 		Tuning:              tuning,
 		AnswerCache:         bridge.NewAnswerCache(64),
 		Timezone:            cfg.AssistantTools.Timezone,

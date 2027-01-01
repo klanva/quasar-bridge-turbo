@@ -406,6 +406,28 @@ func (n *Native) waitAudio(p *nativeRequest) {
 	n.waitAudioAfter(p, 0)
 }
 
+// keepaliveDelay computes how long we can wait before pumping silence frames
+// without risking a GStreamer appsrc underrun on short cues or short first
+// sentences, while keeping inter-sentence transitions gap-free when enough
+// audio is already buffered in the speaker.
+func keepaliveDelay(sentAudio time.Duration, startedAt time.Time, maxDelay time.Duration) time.Duration {
+	remaining := sentAudio
+	if !startedAt.IsZero() {
+		if elapsed := time.Since(startedAt); elapsed > 0 {
+			remaining -= elapsed
+		}
+	}
+	// Reserve 250ms (100ms ticker interval + 150ms GStreamer/ALSA jitter buffer).
+	delay := remaining - 250*time.Millisecond
+	if delay <= 0 {
+		return 0
+	}
+	if maxDelay > 0 && delay > maxDelay {
+		return maxDelay
+	}
+	return delay
+}
+
 // waitAudioAfter must be called under n.mu. A monotonic generation token
 // prevents stale initialDelay timers from stacking concurrent silence pumps.
 func (n *Native) waitAudioAfter(p *nativeRequest, initialDelay time.Duration) {

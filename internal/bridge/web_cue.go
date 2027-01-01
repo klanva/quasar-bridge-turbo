@@ -181,6 +181,7 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 				return
 			}
 			n.mu.Unlock()
+			p.audio.leadInFrames = defaultAudioLeadInFrames
 			p.audio.next()
 			p.audio.source.discardAudio = false
 			var outAudio []byte
@@ -203,10 +204,7 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 			}
 			if !p.ttsInFlight && !p.audioWaiting {
 				p.audioWaiting = true
-				delay := time.Duration(cached.durationMS) * time.Millisecond
-				if delay < 200*time.Millisecond {
-					delay = 200 * time.Millisecond
-				}
+				delay := keepaliveDelay(p.audio.duration(), p.firstTTSAt, 1000*time.Millisecond)
 				n.waitAudioAfter(p, delay)
 			}
 			n.mu.Unlock()

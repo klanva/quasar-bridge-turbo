@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 func TestOggSpeechJoinsSegmentsAndSilence(t *testing.T) {
@@ -176,5 +177,67 @@ func TestSetupAudioIsDiscardedBeforeSilentWait(t *testing.T) {
 	out = append(out, o.finish()...)
 	if !bytes.Contains(out, []byte{0xf8, 0xff, 0xfe}) {
 		t.Fatal("final synthesis was discarded")
+	}
+}
+
+func TestOggSpeechLeadInPrependsSilenceWithoutBreakingSpeech(t *testing.T) {
+	o := oggSpeech{leadInFrames: defaultAudioLeadInFrames}
+	o.next()
+	out, err := o.feed(speechFixture(41))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.endSource(); err != nil {
+		t.Fatal(err)
+	}
+	out = append(out, o.finish()...)
+
+	var pages [][]byte
+	for len(out) > 0 {
+		n := int(out[26])
+		size := 27 + n
+		for _, s := range out[27 : 27+n] {
+			size += int(s)
+		}
+		pages = append(pages, out[:size])
+		out = out[size:]
+	}
+	// OpusHead + OpusTags + 4 lead-in silence frames + 1 speech frame = 7 pages.
+	if len(pages) != 2+defaultAudioLeadInFrames+1 {
+		t.Fatalf("pages = %d, want %d", len(pages), 2+defaultAudioLeadInFrames+1)
+	}
+	var prev uint64
+	for i, p := range pages {
+		if oggChecksum(p) != binary.LittleEndian.Uint32(p[22:26]) {
+			t.Fatalf("page %d bad checksum", i)
+		}
+		if binary.LittleEndian.Uint32(p[18:22]) != uint32(i) {
+			t.Fatalf("page %d sequence = %d", i, binary.LittleEndian.Uint32(p[18:22]))
+		}
+		g := binary.LittleEndian.Uint64(p[6:14])
+		if g < prev {
+			t.Fatalf("page %d granule regressed: %d < %d", i, g, prev)
+		}
+		prev = g
+	}
+	wantDuration := uint64(defaultAudioLeadInFrames*960 + 960)
+	if prev != wantDuration {
+		t.Fatalf("final granule = %d, want %d", prev, wantDuration)
+	}
+	if d := o.duration(); d != 100*time.Millisecond {
+		t.Fatalf("duration = %v, want 100ms", d)
+	}
+}
+
+func TestKeepaliveDelayPreventsShortCueUnderrun(t *testing.T) {
+	now := time.Now()
+	if got := keepaliveDelay(200*time.Millisecond, now, 1000*time.Millisecond); got != 0 {
+		t.Fatalf("200ms cue delay = %v, want 0", got)
+	}
+	if got := keepaliveDelay(730*time.Millisecond, now, 1000*time.Millisecond); got < 400*time.Millisecond || got > 500*time.Millisecond {
+		t.Fatalf("730ms cue delay = %v, want ~480ms", got)
+	}
+	if got := keepaliveDelay(3000*time.Millisecond, now, 800*time.Millisecond); got != 800*time.Millisecond {
+		t.Fatalf("3000ms sentence delay = %v, want capped 800ms", got)
 	}
 }

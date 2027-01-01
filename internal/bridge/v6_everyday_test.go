@@ -24,19 +24,19 @@ import (
 )
 
 func TestSentenceSplitterV6ImmediateRussianCutsAndGuards(t *testing.T) {
-	// Immediate clause cut on comma/dash without trailing space once >=10 runes.
+	// Immediate clause cut on comma/dash without trailing space once >=24 runes.
 	var s1 sentenceSplitter
-	if got := s1.Feed("Сегодня в Москве,"); !slices.Equal(got, []string{"Сегодня в Москве,"}) {
+	if got := s1.Feed("Сегодня в столице пасмурно,"); !slices.Equal(got, []string{"Сегодня в столице пасмурно,"}) {
 		t.Fatalf("expected immediate comma cut at EOB, got %q", got)
 	}
 
 	// Digit guard: decimal comma "3,14" and time colon "12:30" must NOT split at EOB.
 	var s2 sentenceSplitter
-	if got := s2.Feed("Примерно 12:"); len(got) != 0 {
+	if got := s2.Feed("Сегодня на улице около 12:"); len(got) != 0 {
 		t.Fatalf("digit colon should not split at EOB, got %q", got)
 	}
 	var s3 sentenceSplitter
-	if got := s3.Feed("Пи равно 3,"); len(got) != 0 {
+	if got := s3.Feed("Число пи приблизительно 3,"); len(got) != 0 {
 		t.Fatalf("digit comma should not split at EOB, got %q", got)
 	}
 
@@ -55,12 +55,13 @@ func TestSentenceSplitterV6ImmediateRussianCutsAndGuards(t *testing.T) {
 		t.Fatalf("abbreviation dot should not cut at EOB, got %q", got)
 	}
 
-	// Bare-number tail guard on word fallback: "Сейчас около 15 " must NOT split before "градусов".
+	// Bare-number tail guard on word fallback (>=65 runes): must NOT split right after "15 " before "градусов".
 	var s7 sentenceSplitter
-	if got := s7.Feed("Сейчас около 15 "); len(got) != 0 {
+	prefix := "По текущему прогнозу днём в городе сохранится прохладная погода около 15 "
+	if got := s7.Feed(prefix); len(got) != 0 {
 		t.Fatalf("bare number tail should not split, got %q", got)
 	}
-	if got := s7.Feed("градусов "); !slices.Equal(got, []string{"Сейчас около 15 градусов"}) {
+	if got := s7.Feed("градусов "); !slices.Equal(got, []string{strings.TrimSpace(prefix + "градусов")}) {
 		t.Fatalf("expected clean split after unit word, got %q", got)
 	}
 

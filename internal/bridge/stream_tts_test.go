@@ -41,12 +41,11 @@ func TestSentenceSplitterRussian(t *testing.T) {
 	if aborted {
 		t.Fatal("unexpected abort")
 	}
-	if emitted != 4 {
-		t.Fatalf("emitted = %d, want 4 (got=%q)", emitted, got)
+	if emitted != 3 {
+		t.Fatalf("emitted = %d, want 3 (got=%q)", emitted, got)
 	}
 	want := []string{
-		"Сегодня 27 декабря,",
-		"в РФ отмечают День спасателя.",
+		"Сегодня 27 декабря, в РФ отмечают День спасателя.",
 		"Этот праздник учредили в 1995 г. указом президента.",
 		"А ещё это отличное время для отдыха!",
 	}
@@ -65,13 +64,17 @@ func TestSentenceSplitterFirstTokenImmediateAndWordFallback(t *testing.T) {
 	}
 
 	var s2 sentenceSplitter
-	longNoPunct := "Чтобы ускорить загрузку колонки нужно отключить лишние фоновые сервисы"
+	// Short two-word openings must NOT be chopped mid-phrase (causes TTS stutter).
+	if got := s2.Feed("Калитки делают из ржаного теста"); len(got) != 0 {
+		t.Fatalf("short opening without punctuation should wait for natural boundary, got %q", got)
+	}
+	longNoPunct := " и обычно подают тёплыми с картофельной или творожной начинкой на завтрак"
 	got := s2.Feed(longNoPunct)
 	if len(got) != 1 {
-		t.Fatalf("expected 1 early word-boundary chunk, got %q", got)
+		t.Fatalf("expected 1 word-boundary fallback chunk for >65-rune run-on, got %q", got)
 	}
-	if got[0] != "Чтобы ускорить" {
-		t.Fatalf("unexpected word-boundary chunk: %q", got[0])
+	if len([]rune(got[0])) < 60 {
+		t.Fatalf("fallback chunk too short (would chop prosody): %q", got[0])
 	}
 }
 
@@ -269,6 +272,10 @@ func TestNeedsWebSearch(t *testing.T) {
 		"Какие фильмы вышли в этом году?",
 		"Какие праздники в этом месяце?",
 		"Именно research сделай вот типа gemini neon есть такая модель",
+		"А где можно купить самца канарейки?",
+		"А где можно посмотреть эти поздравления?",
+		"До скольки работает перекресток?",
+		"Свежие новости за неделю",
 		fmt.Sprintf("Главные события %d года", nowYear),
 	}
 	for _, q := range shouldSearch {
@@ -293,6 +300,10 @@ func TestNeedsWebSearch(t *testing.T) {
 		"Дата рождения Пушкина",
 		"Кто был последним императором Рима?",
 		"При скольких градусах кипит вода?",
+		"Как запечь стейки форели свежемороженной в духовке?",
+		"Когда проходил самый лучший день?",
+		"Кто такая Bottega Veneta?",
+		"Что такое импичата?",
 	}
 	for _, q := range shouldNotSearch {
 		if needsWebSearch(q) {
