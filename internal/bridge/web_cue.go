@@ -195,8 +195,8 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 			n.mu.Unlock()
 			return
 		}
-		_, cached := n.cueCache().pickCached()
-		if cached == nil {
+		cueText, cached := n.cueCache().pickNext()
+		if cueText == "" {
 			n.mu.Unlock()
 			return
 		}
@@ -211,6 +211,40 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 		p.listenOnStreamStart = true
 		streamID := p.audioStream
 		ready := p.streamReady
+		if cached == nil {
+			// Cache cold for this rotated phrase: synthesize live onto the already-open
+			// progress stream and capture it into RAM so every phrase in the 22-phrase
+			// rotation warms up instead of getting stuck on the first cached phrase.
+			cueID := newID()
+			p.ttsID = cueID
+			p.ttsInFlight = true
+			p.cueCaptureID = cueID
+			p.cueCaptureText = cueText
+			p.cueCaptureStream = 0
+			p.cueCapturePages = nil
+			p.cueCaptureBytes = 0
+			p.cueCaptureSpeak = nil
+			n.tts[cueID] = p
+			n.mu.Unlock()
+
+			n.wg.Go(func() {
+				if ready != nil {
+					select {
+					case <-ready:
+					case <-p.ctx.Done():
+						return
+					}
+				}
+				n.keepaliveEarlyStream(p)
+				slog.Info("native_web_search_cue_live_spliced", "request", p.reqTag())
+				if err := n.sendTtsGenerate(p.ctx, cueID, cueText, false); err != nil {
+					p.cancel()
+					return
+				}
+				n.armTTSWatchdog(p, cueID, cueText, false)
+			})
+			return
+		}
 		n.mu.Unlock()
 
 		n.wg.Go(func() {
@@ -405,6 +439,7 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 	p.ttsInFlight = true
 	p.cueCaptureID = cueID
 	p.cueCaptureText = cueText
+	p.cueCaptureStream = 0
 	p.cueCapturePages = nil
 	p.cueCaptureBytes = 0
 	p.cueCaptureSpeak = nil
@@ -460,6 +495,7 @@ func (n *Native) finishCueCaptureLocked(p *nativeRequest) {
 		p.cueCaptureID = ""
 		p.cueCaptureText = ""
 		p.cueCaptureSpeak = nil
+		p.cueCaptureStream = 0
 		p.cueCapturePages = nil
 		p.cueCaptureBytes = 0
 		return
@@ -469,6 +505,7 @@ func (n *Native) finishCueCaptureLocked(p *nativeRequest) {
 	p.cueCaptureID = ""
 	p.cueCaptureText = ""
 	p.cueCaptureSpeak = nil
+	p.cueCaptureStream = 0
 	p.cueCapturePages = nil
 	p.cueCaptureBytes = 0
 }

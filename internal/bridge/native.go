@@ -409,6 +409,7 @@ type nativeRequest struct {
 	cueCaptureID                    string
 	cueCaptureText                  string
 	cueCaptureSpeak                 *server.TServerMessage
+	cueCaptureStream                uint32
 	cueCapturePages                 [][]byte
 	cueCaptureBytes                 int
 	fastAudioCaptureID              string
@@ -1037,7 +1038,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				}
 			}
 			if p != nil && (p.streaming || p.markedTTS) && !drop {
-				if p.cueCaptureID != "" && p.ttsID == p.cueCaptureID && streamID == p.audioStream {
+				if p.cueCaptureID != "" && p.ttsID == p.cueCaptureID && streamID == p.cueCaptureStream {
 					payload := data[4:]
 					if len(payload) > 0 && p.cueCaptureBytes+len(payload) <= maxWebCueBytes {
 						cp := make([]byte, len(payload))
@@ -1705,6 +1706,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				}
 				if p.cueCaptureID != "" && p.ttsID == p.cueCaptureID {
 					p.cueCaptureSpeak = proto.Clone(f.Server).(*server.TServerMessage)
+					p.cueCaptureStream = uint32(e.Header.GetStreamId())
 				}
 				if p.fastAudioCaptureID != "" && p.ttsID == p.fastAudioCaptureID {
 					p.fastAudioCaptureSpeak = proto.Clone(f.Server).(*server.TServerMessage)

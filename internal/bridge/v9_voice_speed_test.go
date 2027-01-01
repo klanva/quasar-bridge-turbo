@@ -573,6 +573,8 @@ func TestWebSearchCueSplicesOntoOpenProgressStream(t *testing.T) {
 	if tc, cc := cache.pickCached(); tc != t1 || cc == nil {
 		t.Fatalf("pickCached() => (%q, %v), want cached %q", tc, cc, t1)
 	}
+	// Cache the next rotated phrase (t2) so the open-stream splice hits RAM cleanly.
+	cache.put(t2, speak, [][]byte{ogg}, 500)
 
 	// Now verify splicing onto an already-open progress stream (p.streaming && !p.earlyStream && !p.ttsInFlight).
 	down := make(chan wire.Frame, 32)
@@ -893,5 +895,71 @@ func TestAudioClockStartPreventsKeepaliveOverestimateAfterProgressWait(t *testin
 	pLegacy := &nativeRequest{firstTTSAt: now.Add(-200 * time.Millisecond)}
 	if got := pLegacy.audioClockStart(); !got.Equal(pLegacy.firstTTSAt) {
 		t.Fatalf("legacy audioClockStart() = %v, want firstTTSAt %v", got, pLegacy.firstTTSAt)
+	}
+}
+
+func TestWebSearchCueRotatesAndSynthesizesLiveWhenProgressStreamAlreadyOpen(t *testing.T) {
+	var sentTexts []string
+	var mu sync.Mutex
+	sentCh := make(chan struct{}, 2)
+	up := func(_ context.Context, _ websocket.MessageType, data []byte) error {
+		f := wire.Decode(data, wire.ClientToServer)
+		if f.Client == nil {
+			return nil
+		}
+		if tts := f.Client.GetEvent().GetTtsGenerate(); tts != nil {
+			mu.Lock()
+			sentTexts = append(sentTexts, tts.GetText())
+			mu.Unlock()
+			select {
+			case sentCh <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	}
+	down := func(_ context.Context, _ websocket.MessageType, _ []byte) error { return nil }
+
+	n := NewNative(t.Context(), up, down, nil)
+	defer n.Close()
+	n.webCues = newWebCueCache()
+	// Pre-populate only phrase 0 in cache, then simulate two turns where progress
+	// priming already opened the stream (p.streaming=true, p.audioStarted=true).
+	n.webCues.put(webSearchCueTexts[0], &server.TServerMessage{}, [][]byte{speechFixture(10)}, 500)
+	// First turn picks phrase 0 (cached).
+	p1ctx, p1cancel := context.WithCancel(t.Context())
+	defer p1cancel()
+	ready1 := make(chan struct{})
+	close(ready1)
+	p1 := &nativeRequest{
+		id: "req-1", requestID: "r1", ctx: p1ctx, cancel: p1cancel,
+		streaming: true, audioStarted: true, audioStream: 0x40000002,
+		streamReady: ready1, header: &header.TEventHeader{},
+	}
+	n.triggerWebSearchCue(p1)
+	// Second turn MUST advance to phrase 1 and synthesize it live instead of sticking on phrase 0.
+	p2ctx, p2cancel := context.WithCancel(t.Context())
+	defer p2cancel()
+	ready2 := make(chan struct{})
+	close(ready2)
+	p2 := &nativeRequest{
+		id: "req-2", requestID: "r2", ctx: p2ctx, cancel: p2cancel,
+		streaming: true, audioStarted: true, audioStream: 0x40000004,
+		streamReady: ready2, header: &header.TEventHeader{},
+	}
+	n.triggerWebSearchCue(p2)
+
+	select {
+	case <-sentCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for live TtsGenerate of rotated phrase on open progress stream")
+	}
+	p1cancel()
+	p2cancel()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sentTexts) != 1 || sentTexts[0] != webSearchCueTexts[1] {
+		t.Fatalf("expected live TTS synthesis for rotated phrase %q on open progress stream, got %v", webSearchCueTexts[1], sentTexts)
 	}
 }
