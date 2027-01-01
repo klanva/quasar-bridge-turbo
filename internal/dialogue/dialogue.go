@@ -27,7 +27,7 @@ func DefaultConfig() Config {
 	return Config{Enabled: true, TTLSeconds: 300, MaxTurns: 6, MaxChars: 12000}
 }
 func (c Config) Validate() error {
-	if c.TTLSeconds < 30 || c.TTLSeconds > 86400 || c.MaxTurns < 1 || c.MaxTurns > 20 || c.MaxChars < 512 || c.MaxChars > 65536 {
+	if c.TTLSeconds < 30 || c.TTLSeconds > 86400 || c.MaxTurns < 1 || c.MaxTurns > 100 || c.MaxChars < 512 || c.MaxChars > 65536 {
 		return errors.New("invalid dialogue_context limits")
 	}
 	return nil
@@ -90,12 +90,19 @@ type requestState struct {
 	store  *Store
 	ticket Ticket
 }
+type RestoredTurn struct {
+	User, Answer string
+	At           time.Time
+}
+
 type Store struct {
-	cfg        Config
-	mu         sync.Mutex
-	entries    map[string]*entry
-	generation uint64
-	now        func() time.Time
+	cfg          Config
+	mu           sync.Mutex
+	entries      map[string]*entry
+	defaultTurns []turn
+	defaultAt    time.Time
+	generation   uint64
+	now          func() time.Time
 }
 
 func New(cfg Config) *Store { return &Store{cfg: cfg, entries: map[string]*entry{}, now: time.Now} }
@@ -119,21 +126,151 @@ func snapshot(e *entry) Snapshot {
 	}
 	return v
 }
+func (s *Store) allocEntry(k string) *entry {
+	if len(s.entries) >= 128 {
+		var oldest string
+		var at time.Time
+		for ek, ee := range s.entries {
+			if at.IsZero() || ee.at.Before(at) {
+				oldest, at = ek, ee.at
+			}
+		}
+		delete(s.entries, oldest)
+	}
+	e := new(entry)
+	s.entries[k] = e
+	return e
+}
+func (s *Store) claimDefaultLocked(k string) *entry {
+	if len(s.defaultTurns) == 0 {
+		return nil
+	}
+	turns, at := s.defaultTurns, s.defaultAt
+	s.defaultTurns = nil
+	s.defaultAt = time.Time{}
+	if s.now().Sub(at) >= time.Duration(s.cfg.TTLSeconds)*time.Second {
+		return nil
+	}
+	e := s.allocEntry(k)
+	e.turns = turns
+	e.at = at
+	return e
+}
+func (s *Store) trimTurns(turns []turn) []turn {
+	chars := 0
+	for _, t := range turns {
+		chars += utf8.RuneCountInString(t.user) + utf8.RuneCountInString(t.answer)
+	}
+	first := 0
+	for first < len(turns) && (len(turns)-first > s.cfg.MaxTurns || chars > s.cfg.MaxChars) {
+		chars -= utf8.RuneCountInString(turns[first].user) + utf8.RuneCountInString(turns[first].answer)
+		first++
+	}
+	if first >= len(turns) {
+		return nil
+	}
+	if first > 0 {
+		return slices.Clone(turns[first:])
+	}
+	return turns
+}
+func (s *Store) normalizeRestored(turns []RestoredTurn) ([]turn, time.Time) {
+	if s == nil || !s.cfg.Enabled || len(turns) == 0 {
+		return nil, time.Time{}
+	}
+	now := s.now()
+	out := make([]turn, 0, len(turns))
+	for _, t := range turns {
+		if IsReset(t.User) {
+			out = nil
+			continue
+		}
+		if strings.TrimSpace(t.User) == "" || strings.TrimSpace(t.Answer) == "" {
+			continue
+		}
+		at := t.At
+		if at.IsZero() {
+			at = now
+		}
+		out = append(out, turn{
+			user:   t.User,
+			answer: t.Answer,
+			route:  "llm",
+			at:     at,
+		})
+	}
+	if len(out) == 0 {
+		return nil, time.Time{}
+	}
+	lastAt := out[len(out)-1].at
+	if now.Sub(lastAt) >= time.Duration(s.cfg.TTLSeconds)*time.Second {
+		return nil, time.Time{}
+	}
+	out = s.trimTurns(out)
+	if len(out) == 0 {
+		return nil, time.Time{}
+	}
+	return out, lastAt
+}
+
+// Hydrate populates a speaker's history from restored turns without overwriting live turns.
+func (s *Store) Hydrate(speakerKey string, turns []RestoredTurn) int {
+	if s == nil || !s.cfg.Enabled || speakerKey == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	restored, lastAt := s.normalizeRestored(turns)
+	if len(restored) == 0 {
+		return 0
+	}
+	e := s.entries[speakerKey]
+	if e != nil {
+		if (!s.expired(e) && len(e.turns) > 0) || e.pending {
+			return 0
+		}
+		e.replay = nil
+		e.replayReady = false
+	} else {
+		e = s.allocEntry(speakerKey)
+	}
+	e.turns = restored
+	e.at = lastAt
+	return len(restored)
+}
+
+// HydrateDefault stores fallback turns claimed once by the first speaker without live history.
+func (s *Store) HydrateDefault(turns []RestoredTurn) int {
+	if s == nil || !s.cfg.Enabled {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	restored, lastAt := s.normalizeRestored(turns)
+	s.defaultTurns = restored
+	s.defaultAt = lastAt
+	return len(restored)
+}
+
 func (s *Store) View(ctx context.Context) Snapshot {
 	if s == nil || !s.cfg.Enabled {
 		return Snapshot{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e := s.entries[key(ctx)]
+	k := key(ctx)
+	e := s.entries[k]
 	if e != nil && s.expired(e) {
 		e.turns = nil
 		e.replay = nil
 		e.replayReady = false
 		if !e.pending {
-			delete(s.entries, key(ctx))
+			delete(s.entries, k)
 			e = nil
 		}
+	}
+	if e == nil && len(s.defaultTurns) > 0 {
+		e = s.claimDefaultLocked(k)
 	}
 	return snapshot(e)
 }
@@ -156,18 +293,9 @@ func (s *Store) Begin(ctx context.Context) (Snapshot, Ticket) {
 	k := key(ctx)
 	e := s.entries[k]
 	if e == nil {
-		if len(s.entries) >= 128 {
-			var oldest string
-			var at time.Time
-			for k, e := range s.entries {
-				if at.IsZero() || e.at.Before(at) {
-					oldest, at = k, e.at
-				}
-			}
-			delete(s.entries, oldest)
+		if e = s.claimDefaultLocked(k); e == nil {
+			e = s.allocEntry(k)
 		}
-		e = new(entry)
-		s.entries[k] = e
 	}
 	if s.expired(e) {
 		e.turns = nil
@@ -223,18 +351,7 @@ func (s *Store) CommitRoute(ctx context.Context, ticket Ticket, route, user, ans
 		}
 	}
 	e.turns = append(e.turns, completed)
-	chars := 0
-	for _, t := range e.turns {
-		chars += utf8.RuneCountInString(t.user) + utf8.RuneCountInString(t.answer)
-	}
-	first := 0
-	for len(e.turns)-first > s.cfg.MaxTurns || chars > s.cfg.MaxChars {
-		chars -= utf8.RuneCountInString(e.turns[first].user) + utf8.RuneCountInString(e.turns[first].answer)
-		first++
-	}
-	if first > 0 {
-		e.turns = slices.Clone(e.turns[first:])
-	}
+	e.turns = s.trimTurns(e.turns)
 	return true
 }
 

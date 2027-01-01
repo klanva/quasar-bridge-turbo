@@ -214,3 +214,139 @@ func TestCloudRefusalTicketSurvivesDialogueExpiry(t *testing.T) {
 		t.Fatal("expired topic discarded live cloud fallback ticket")
 	}
 }
+
+func TestConfigValidationAllowsUpTo100Turns(t *testing.T) {
+	for _, maxTurns := range []int{40, 100} {
+		cfg := DefaultConfig()
+		cfg.MaxTurns = maxTurns
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("MaxTurns=%d rejected: %v", maxTurns, err)
+		}
+	}
+	cfg := DefaultConfig()
+	cfg.MaxTurns = 101
+	if cfg.Validate() == nil {
+		t.Fatal("MaxTurns=101 unexpectedly accepted")
+	}
+}
+
+func TestStoreHydrateRespectsTTLResetBoundsAndDefaultClaim(t *testing.T) {
+	t.Run("expired tail is ignored", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.TTLSeconds = 60
+		s := New(cfg)
+		now := time.Unix(1000, 0)
+		s.now = func() time.Time { return now }
+
+		ctx := WithSpeaker(t.Context(), "speaker-a")
+		got := s.Hydrate(SpeakerKey(ctx), []RestoredTurn{
+			{User: "старый вопрос", Answer: "старый ответ", At: now.Add(-61 * time.Second)},
+		})
+		if got != 0 {
+			t.Fatalf("expected 0 hydrated turns for expired tail, got %d", got)
+		}
+		if len(s.View(ctx).Messages) != 0 {
+			t.Fatal("expired tail appeared in View")
+		}
+	})
+
+	t.Run("reset phrase discards prior turns", func(t *testing.T) {
+		s := New(DefaultConfig())
+		now := time.Unix(1000, 0)
+		s.now = func() time.Time { return now }
+
+		ctx := WithSpeaker(t.Context(), "speaker-a")
+		got := s.Hydrate(SpeakerKey(ctx), []RestoredTurn{
+			{User: "первый вопрос", Answer: "первый ответ", At: now.Add(-30 * time.Second)},
+			{User: "Начни новый разговор", Answer: "Хорошо", At: now.Add(-20 * time.Second)},
+			{User: "второй вопрос", Answer: "второй ответ", At: now.Add(-10 * time.Second)},
+		})
+		if got != 1 {
+			t.Fatalf("expected 1 post-reset turn, got %d", got)
+		}
+		snap := s.View(ctx)
+		if len(snap.Messages) != 2 || snap.Messages[0].Content != "второй вопрос" || snap.Messages[1].Content != "второй ответ" {
+			t.Fatalf("unexpected post-reset snapshot: %+v", snap)
+		}
+	})
+
+	t.Run("front-trimmed to MaxTurns and MaxChars", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxTurns = 2
+		cfg.MaxChars = 512
+		s := New(cfg)
+		now := time.Unix(1000, 0)
+		s.now = func() time.Time { return now }
+
+		ctx := WithSpeaker(t.Context(), "speaker-a")
+		got := s.Hydrate(SpeakerKey(ctx), []RestoredTurn{
+			{User: "   ", Answer: "ignored", At: now.Add(-40 * time.Second)},
+			{User: "turn-1", Answer: strings.Repeat("a", 300), At: now.Add(-30 * time.Second)},
+			{User: "turn-2", Answer: strings.Repeat("b", 300), At: now.Add(-20 * time.Second)},
+			{User: "turn-3", Answer: "ans-3", At: now.Add(-10 * time.Second)},
+		})
+		if got != 2 {
+			t.Fatalf("expected 2 trimmed turns, got %d", got)
+		}
+		snap := s.View(ctx)
+		if len(snap.Messages) != 4 || snap.Messages[0].Content != "turn-2" || snap.Messages[2].Content != "turn-3" {
+			t.Fatalf("unexpected trimmed messages: %+v", snap)
+		}
+
+		// Oversized single turn returns 0
+		ctxBig := WithSpeaker(t.Context(), "speaker-big")
+		if got := s.Hydrate(SpeakerKey(ctxBig), []RestoredTurn{{User: strings.Repeat("я", 513), Answer: "x", At: now}}); got != 0 {
+			t.Fatalf("expected 0 for oversized single turn, got %d", got)
+		}
+	})
+
+	t.Run("HydrateDefault claimed once and never overwrites live turns", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.TTLSeconds = 60
+		s := New(cfg)
+		now := time.Unix(1000, 0)
+		s.now = func() time.Time { return now }
+
+		liveCtx := WithSpeaker(t.Context(), "live-speaker")
+		_, ticket := s.Begin(liveCtx)
+		if !s.Commit(liveCtx, ticket, "живой вопрос", "живой ответ", false) {
+			t.Fatal("failed to commit live turn")
+		}
+
+		// Hydrate must not overwrite live turns.
+		if got := s.Hydrate(SpeakerKey(liveCtx), []RestoredTurn{{User: "hydrated", Answer: "ignored", At: now}}); got != 0 {
+			t.Fatalf("Hydrate overwrote live speaker turns: got %d", got)
+		}
+
+		if got := s.HydrateDefault([]RestoredTurn{{User: "из файла", Answer: "ответ из файла", At: now.Add(-10 * time.Second)}}); got != 1 {
+			t.Fatalf("expected 1 default turn, got %d", got)
+		}
+
+		// Live speaker keeps its own turns and does NOT consume defaultTurns.
+		liveSnap := s.View(liveCtx)
+		if len(liveSnap.Messages) != 2 || liveSnap.Messages[0].Content != "живой вопрос" {
+			t.Fatalf("live speaker altered by default turns: %+v", liveSnap)
+		}
+
+		// First new speaker calling Begin claims defaultTurns once.
+		firstCtx := WithSpeaker(t.Context(), "first-speaker")
+		firstSnap, _ := s.Begin(firstCtx)
+		if len(firstSnap.Messages) != 2 || firstSnap.Messages[0].Content != "из файла" {
+			t.Fatalf("first speaker did not claim default turns: %+v", firstSnap)
+		}
+
+		// Second new speaker does not inherit already-claimed defaultTurns.
+		secondCtx := WithSpeaker(t.Context(), "second-speaker")
+		if len(s.View(secondCtx).Messages) != 0 {
+			t.Fatal("second speaker inherited already-claimed default turns")
+		}
+
+		// HydrateDefault claimed via View also works and expires after TTL.
+		s.HydrateDefault([]RestoredTurn{{User: "view-claim", Answer: "ok", At: now}})
+		now = now.Add(61 * time.Second)
+		lateCtx := WithSpeaker(t.Context(), "late-speaker")
+		if len(s.View(lateCtx).Messages) != 0 {
+			t.Fatal("expired default turns were claimed")
+		}
+	})
+}
