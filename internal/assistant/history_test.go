@@ -156,3 +156,31 @@ func TestHistorySearchBackwardChunkScanStopsEarly(t *testing.T) {
 		}
 	}
 }
+
+func TestHistorySearchPreFilterPreservesPartialAndUTF8Trim(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "turns.jsonl")
+	cfg := journal.DefaultConfig()
+	cfg.Path = path
+	stamp := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	longQuery := strings.Repeat("я", 1250)
+	e1, _ := json.Marshal(journal.Event{Time: stamp, Session: "s", Request: "r1", Event: "request", Text: longQuery})
+	e2, _ := json.Marshal(journal.Event{Time: stamp.Add(time.Second), Session: "s", Request: "r1", Event: "cloud_response", Text: "skip"})
+	e3, _ := json.Marshal(journal.Event{Time: stamp.Add(2 * time.Second), Session: "s", Request: "r1", Event: "response", Text: "Ответ", Delivered: true})
+	content := string(e1) + "\n" + string(e2) + "\n" + `{"event":"cloud_response","broken":` + "\n" + string(e3) + "\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := SearchHistory(t.Context(), cfg, HistoryQuery{Limit: 5}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Partial {
+		t.Fatal("expected Partial=true for malformed line")
+	}
+	if len(got.Items) != 1 || got.Items[0].Answer != "Ответ" {
+		t.Fatalf("unexpected items: %+v", got.Items)
+	}
+	if r := []rune(got.Items[0].Query); len(r) != 1201 || r[1200] != '…' {
+		t.Fatalf("expected 1200-rune trim with ellipsis, got %d runes", len(r))
+	}
+}

@@ -26,6 +26,57 @@ type requestTurnState struct {
 	completed bool
 }
 
+var (
+	hydrateKeyEvent = []byte(`"event"`)
+	hydrateTrueVal  = []byte("true")
+)
+
+// hydrateLineRelevant performs a zero-allocation byte pre-filter so non-dialogue
+// JSONL records (progress, cancel, undelivered responses, malformed lines) skip
+// full json.Unmarshal during startup hydration on slow eMMC.
+func hydrateLineRelevant(line []byte) bool {
+	if len(line) < 2 || line[0] != '{' || line[len(line)-1] != '}' {
+		return false
+	}
+	idx := bytes.Index(line, hydrateKeyEvent)
+	if idx < 0 {
+		return false
+	}
+	i := idx + len(hydrateKeyEvent)
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != ':' {
+		return true // conservative fallback for non-standard formatting
+	}
+	i++
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != '"' {
+		return true
+	}
+	i++
+	start := i
+	for i < len(line) && line[i] != '"' {
+		if line[i] == '\\' {
+			return true // escaped string; let json.Unmarshal decode it
+		}
+		i++
+	}
+	if i >= len(line) {
+		return false
+	}
+	switch string(line[start:i]) {
+	case "request", "transcript", "route":
+		return true
+	case "response":
+		return bytes.Contains(line, hydrateTrueVal)
+	default:
+		return false
+	}
+}
+
 // ReadRecentTurns reads up to maxBytes from the tail of the JSONL journal at path
 // and returns completed, delivered LLM turns within maxAge grouped by speaker hash.
 func ReadRecentTurns(path string, maxBytes int64, maxAge time.Duration) (map[string][]RecentTurn, error) {
@@ -76,7 +127,7 @@ func ReadRecentTurns(path string, maxBytes int64, maxAge time.Duration) (map[str
 
 	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
+		if !hydrateLineRelevant(line) {
 			continue
 		}
 		var e Event

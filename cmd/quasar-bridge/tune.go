@@ -325,7 +325,9 @@ func patchBridgeConfigTurbo(path, city string) error {
 	}
 	// Never overwrite user's chosen llm_model, llm_api, llm_base_url, tokens, or auth files.
 	_ = setNestedJSON(doc, []string{"llm_reasoning_effort"}, "none")
+	_ = setNestedJSON(doc, []string{"llm_prompt_cache"}, true)
 	_ = setNestedJSON(doc, []string{"llm_tts_markup"}, false)
+	_ = setNestedJSON(doc, []string{"listen_after_reply"}, false)
 	_ = setNestedJSON(doc, []string{"llm_strip_prefixes"}, turboStripPrefixes)
 	_ = setNestedJSON(doc, []string{"llm_system_prompt"}, prompt)
 	_ = setNestedJSON(doc, []string{"dialogue_context"}, map[string]any{

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -107,10 +108,37 @@ func Serve(ctx context.Context, c net.Conn, cfg Config) {
 			}
 		}
 	}()
-	timer := time.NewTicker(250 * time.Millisecond)
-	defer timer.Stop()
 	helloDeadline := time.Now().Add(5 * time.Second)
+	nextWakeAt := func(now time.Time) time.Time {
+		wake := s.nextPing
+		if s.caps == nil && helloDeadline.Before(wake) {
+			wake = helloDeadline
+		}
+		for _, p := range s.pending {
+			if p.until.Before(wake) {
+				wake = p.until
+			}
+		}
+		for _, d := range s.devices {
+			if t := d.current; t != nil {
+				if t.ctx.Err() != nil {
+					return now
+				}
+				if t.deadline.Before(wake) {
+					wake = t.deadline
+				}
+			}
+		}
+		return wake
+	}
+	armed := nextWakeAt(time.Now())
+	timer := time.NewTimer(max(time.Millisecond, time.Until(armed)))
+	defer timer.Stop()
 	for ctx.Err() == nil {
+		if want := nextWakeAt(time.Now()); !want.Equal(armed) {
+			armed = want
+			timer.Reset(max(time.Millisecond, time.Until(armed)))
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -156,7 +184,8 @@ func Serve(ctx context.Context, c net.Conn, cfg Config) {
 				s.completed(r)
 			}
 		case now := <-timer.C:
-			if s.caps == nil && now.After(helloDeadline) {
+			armed = time.Time{}
+			if s.caps == nil && !now.Before(helloDeadline) {
 				return
 			}
 			for id, p := range s.pending {
@@ -177,11 +206,11 @@ func Serve(ctx context.Context, c net.Conn, cfg Config) {
 				}
 			}
 			for _, d := range s.devices {
-				if t := d.current; t != nil && (t.ctx.Err() != nil || now.After(t.deadline)) {
+				if t := d.current; t != nil && (t.ctx.Err() != nil || !now.Before(t.deadline)) {
 					s.stop(t, "timeout")
 				}
 			}
-			if now.After(s.nextPing) {
+			if !now.Before(s.nextPing) {
 				s.rpc(nil, "ping", v1.Params{})
 				s.nextPing = now.Add(10 * time.Second)
 			}
@@ -218,8 +247,14 @@ func (s *session) sendRPC(t *turn, method string, p v1.Params, cmd *playerComman
 	s.enqueue(ctx, v1.Frame{Message: v1.Request(id, method, p)})
 }
 
-var language = regexp.MustCompile(`^[a-z]{2,3}(-[a-zA-Z0-9]{2,8}){0,3}$`)
-var wakeID = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,32}$`)
+var (
+	getLanguageRE = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^[a-z]{2,3}(-[a-zA-Z0-9]{2,8}){0,3}$`)
+	})
+	getWakeIDRE = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^[a-zA-Z0-9._-]{1,32}$`)
+	})
+)
 
 func (s *session) negotiate(offered, allowed []string) []string {
 	var caps []string
@@ -278,7 +313,7 @@ func (s *session) request(m v1.Message) v1.Message {
 		if !slices.Contains(s.Endpoints, p.Endpoint) || !slices.Contains(s.Spec.Models, p.Model) {
 			return fail("unbound")
 		}
-		if !language.MatchString(p.Language) || (p.Muted == nil) != p.MuteUnknown || p.MuteUnknown && s.Spec.Mode != "backend-emulator" {
+		if !getLanguageRE().MatchString(p.Language) || (p.Muted == nil) != p.MuteUnknown || p.MuteUnknown && s.Spec.Mode != "backend-emulator" {
 			return fail("invalid_params")
 		}
 		caps := s.caps
@@ -307,7 +342,7 @@ func (s *session) request(m v1.Message) v1.Message {
 		if d.muted {
 			return fail("muted")
 		}
-		if p.Language != "" && p.Language != d.language || p.WakeID != "" && !wakeID.MatchString(p.WakeID) {
+		if p.Language != "" && p.Language != d.language || p.WakeID != "" && !getWakeIDRE().MatchString(p.WakeID) {
 			return fail("invalid_params")
 		}
 		if !d.has("input."+p.Source) || p.Source != "pcm" && p.Source != "text" {

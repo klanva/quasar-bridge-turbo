@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,6 +114,43 @@ func (e *Engine) CommitSpeculative(ctx context.Context, text string, res Resolut
 	_ = e.dialogue().Commit(ctx, ticket, text, res.Answer, res.private)
 }
 
+func (e *Engine) servicesHasMedia() bool {
+	if e.Services == nil {
+		return false
+	}
+	if hm, ok := e.Services.(interface{ HasMedia() bool }); ok {
+		return hm.HasMedia()
+	}
+	return true
+}
+
+func (e *Engine) extensionsHasProviders() bool {
+	if e.Extensions == nil {
+		return false
+	}
+	if hp, ok := e.Extensions.(interface{ HasProviders() bool }); ok {
+		return hp.HasProviders()
+	}
+	return true
+}
+
+func (e *Engine) fastPathBeforeClassifier() bool {
+	return e.Tuning != nil || e.FastPathStatus != nil || e.AnswerCache != nil || e.Timezone != ""
+}
+
+func hasHostedWebSearch(c Completer) bool {
+	if c == nil {
+		return false
+	}
+	if lc, ok := c.(*llm.Client); ok {
+		return slices.Contains(lc.HostedTools, "web_search")
+	}
+	if ws, ok := c.(interface{ HasHostedWebSearch() bool }); ok {
+		return ws.HasHostedWebSearch()
+	}
+	return false
+}
+
 // PreviewRoute performs a pure read-only route decision without touching
 // dialogue state or invoking the classifier LLM.
 func (e *Engine) PreviewRoute(ctx context.Context, text string) RouteDecision {
@@ -133,13 +171,24 @@ func (e *Engine) PreviewRoute(ctx context.Context, text string) RouteDecision {
 	if d, ok := p.matchWakePlugin(text, wakewordTag); ok {
 		return d
 	}
-	action := mediaCommand(text)
-	if e.Services != nil && action != "" {
-		if call, ok := e.Services.Media(ctx, action); ok {
-			return RouteDecision{Route: "service_media", Source: "service_media", media: call.Run, actionMode: call.Dialogue}
+	hasMedia := e.servicesHasMedia()
+	var pbCmd, volAction string
+	if hasMedia || e.Playback != nil {
+		pbCmd = playback.Command(text)
+	}
+	if hasMedia {
+		action := pbCmd
+		if action == "" {
+			volAction = mediaVolumeAction(text)
+			action = volAction
+		}
+		if action != "" {
+			if call, ok := e.Services.Media(ctx, action); ok {
+				return RouteDecision{Route: "service_media", Source: "service_media", media: call.Run, actionMode: call.Dialogue}
+			}
 		}
 	}
-	if e.Playback != nil && playback.Command(text) != "" && e.Playback.Active(ctx) {
+	if e.Playback != nil && pbCmd != "" && e.Playback.Active(ctx) {
 		return RouteDecision{Route: "playback", Source: "playback"}
 	}
 	if d, ok := matchRules(p.rules, text, wakewordTag); ok {
@@ -162,7 +211,10 @@ func (e *Engine) PreviewRoute(ctx context.Context, text string) RouteDecision {
 		}
 		return d
 	}
-	if isVolumeAction(action) {
+	if volAction == "" {
+		volAction = mediaVolumeAction(text)
+	}
+	if isVolumeAction(volAction) {
 		route := "yandex"
 		if e.PlatformOnly {
 			route = "native"
@@ -191,6 +243,11 @@ func (e *Engine) PreviewRoute(ctx context.Context, text string) RouteDecision {
 			return RouteDecision{Route: route, Source: "default", ttsMarkupKnown: true, ttsMarkupNeeded: needMarkup}
 		}
 		return RouteDecision{Route: route, Source: "default"}
+	}
+	if e.fastPathBeforeClassifier() && !ShouldUsePerRequestTTSMarkup(text) {
+		if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+			return RouteDecision{Route: "fastpath", Source: "fastpath", fastPathAnswer: ans, hasFastPath: true, ttsMarkupKnown: true}
+		}
 	}
 	return RouteDecision{Route: "classify", Source: "default"}
 }
@@ -479,8 +536,8 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 	var err error
 	var provider llm.ChatProvider
 	var memory MemoryProvider
-	configuring := configvoice.InConversation(text, snapshot.Messages)
-	if e.Extensions != nil && !private && !configuring {
+	configuring := e.Configuration && configvoice.InConversation(text, snapshot.Messages)
+	if e.extensionsHasProviders() && !private && !configuring {
 		provider, memory = e.Extensions.DialogueProviders()
 		if provider != nil {
 			llmCtx = llm.WithProvider(llmCtx, provider)
@@ -492,9 +549,13 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 			}
 		}
 	}
+	hostedWebSearchActive := webNeeded
+	if !smartWS {
+		hostedWebSearchActive = hasHostedWebSearch(answerer) || hasHostedWebSearch(e.LLM)
+	}
 	if private || configuring || provider != nil {
 		llmCtx = llm.WithoutSpeech(llmCtx)
-	} else if e.AutoReasoning {
+	} else if e.AutoReasoning && !hostedWebSearchActive {
 		prompt := messages[len(messages)-1].Content
 		if !dialogue.IsFollowup(prompt) && ngram.Simple(prompt) {
 			llmCtx = llm.WithSimpleRequest(llmCtx)
@@ -634,13 +695,24 @@ func (e *Engine) decide(ctx context.Context, text string, tentative bool) (decis
 	if d, ok := p.matchWakePlugin(text, wakewordTag); ok {
 		return d
 	}
-	action := mediaCommand(text)
-	if e.Services != nil && action != "" {
-		if call, ok := e.Services.Media(ctx, action); ok {
-			return RouteDecision{Route: "service_media", Source: "service_media", media: call.Run, actionMode: call.Dialogue}
+	hasMedia := e.servicesHasMedia()
+	var pbCmd, volAction string
+	if hasMedia || e.Playback != nil {
+		pbCmd = playback.Command(text)
+	}
+	if hasMedia {
+		action := pbCmd
+		if action == "" {
+			volAction = mediaVolumeAction(text)
+			action = volAction
+		}
+		if action != "" {
+			if call, ok := e.Services.Media(ctx, action); ok {
+				return RouteDecision{Route: "service_media", Source: "service_media", media: call.Run, actionMode: call.Dialogue}
+			}
 		}
 	}
-	if e.Playback != nil && playback.Command(text) != "" && e.Playback.Active(ctx) {
+	if e.Playback != nil && pbCmd != "" && e.Playback.Active(ctx) {
 		return RouteDecision{Route: "playback", Source: "playback"}
 	}
 	if d, ok := matchRules(p.rules, text, wakewordTag); ok {
@@ -661,7 +733,10 @@ func (e *Engine) decide(ctx context.Context, text string, tentative bool) (decis
 	}
 	// A standalone volume command belongs to the speaker when neither
 	// the active player nor an explicit routing rule handled it.
-	if isVolumeAction(action) {
+	if volAction == "" {
+		volAction = mediaVolumeAction(text)
+	}
+	if isVolumeAction(volAction) {
 		return RouteDecision{Route: "native", Source: "speaker_volume"}
 	}
 	question := e.dialogue().TakeHomeQuestion
@@ -684,6 +759,11 @@ func (e *Engine) decide(ctx context.Context, text string, tentative bool) (decis
 		}
 		return RouteDecision{Route: p.defaultRoute, Source: "default"}
 	}
+	if e.fastPathBeforeClassifier() && !ShouldUsePerRequestTTSMarkup(text) {
+		if ans, ok := TryFastPath(e.stripModelPrefix(text), e.Timezone, e.FastPathStatus); ok {
+			return RouteDecision{Route: "fastpath", Source: "fastpath", fastPathAnswer: ans, hasFastPath: true, ttsMarkupKnown: true}
+		}
+	}
 	return e.classify(ctx, p, text, snapshot)
 }
 
@@ -697,6 +777,9 @@ func (e *Engine) llmDecision(ctx context.Context, p *RoutingPolicy, text string,
 		return failed
 	}
 	history := snapshot.Messages
+	if n := p.classifier.ContextMessages; n != nil && len(history) > *n {
+		history = history[len(history)-*n:]
+	}
 	cache := p.cache
 	if len(history) > 0 || dialogue.IsFollowup(text) {
 		cache = nil
@@ -711,9 +794,6 @@ func (e *Engine) llmDecision(ctx context.Context, p *RoutingPolicy, text string,
 			}
 			return d
 		}
-	}
-	if n := p.classifier.ContextMessages; n != nil && len(history) > *n {
-		history = history[len(history)-*n:]
 	}
 	classCtx, cancel := context.WithTimeout(ctx, time.Duration(p.classifier.TimeoutMS)*time.Millisecond)
 	defer cancel()
@@ -735,13 +815,7 @@ func (e *Engine) llmDecision(ctx context.Context, p *RoutingPolicy, text string,
 	}
 	failed.LocalIssue = "invalid"
 	data := []byte(answer)
-	var choice struct {
-		Route string `json:"route"`
-	}
-	if json.Unmarshal(data, &choice) != nil {
-		return failed
-	}
-	d := RouteDecision{Route: choice.Route, Source: "classifier"}
+	var d RouteDecision
 	var score float64
 	if threshold > 0 {
 		var scored struct {
@@ -752,17 +826,31 @@ func (e *Engine) llmDecision(ctx context.Context, p *RoutingPolicy, text string,
 		if json.Unmarshal(data, &scored, json.RejectUnknownMembers(true)) != nil || scored.Confidence == nil || *scored.Confidence < 0 || *scored.Confidence > 1 {
 			return failed
 		}
-		score, d.Command, d.Confidence = *scored.Confidence, scored.Command, scored.Confidence
-	} else if choice.Route == "command" {
-		// Preserve the strict route-only command schema for existing installations.
-		var command struct {
+		d = RouteDecision{Route: scored.Route, Command: scored.Command, Source: "classifier", Confidence: scored.Confidence}
+		score = *scored.Confidence
+	} else {
+		var choice struct {
 			Route   string `json:"route"`
 			Command string `json:"command"`
 		}
-		if json.Unmarshal(data, &command, json.RejectUnknownMembers(true)) != nil {
+		if json.Unmarshal(data, &choice) != nil {
 			return failed
 		}
-		d.Command = command.Command
+		if choice.Route == "command" {
+			// Preserve the strict route-only command schema for existing installations.
+			var strict struct {
+				Route   string `json:"route"`
+				Command string `json:"command"`
+			}
+			if json.Unmarshal(data, &strict, json.RejectUnknownMembers(true)) != nil {
+				return failed
+			}
+			choice.Command = strict.Command
+		} else {
+			// Non-command unscored responses ignore extra fields unless "command" was supplied.
+			d.Command = choice.Command
+		}
+		d = RouteDecision{Route: choice.Route, Command: choice.Command, Source: "classifier"}
 	}
 	if d.Route == "command" {
 		if p.classifier.Commands[d.Command] == "" {
@@ -775,7 +863,7 @@ func (e *Engine) llmDecision(ctx context.Context, p *RoutingPolicy, text string,
 		return RouteDecision{Source: "classifier", Confidence: d.Confidence, LocalIssue: "uncertain"}
 	}
 	if cache != nil {
-		cache.put(key, choice.Route, score, time.Now())
+		cache.put(key, d.Route, score, time.Now())
 	}
 	return d
 }

@@ -21,6 +21,7 @@ func TestToolPromptPreservesRuntimeStatusAndBudget(t *testing.T) {
 	for _, prompt := range []string{"", " \n\t", "Custom tool instructions."} {
 		t.Run(prompt, func(t *testing.T) {
 			calls := 0
+			var firstSystem string
 			a := Agent{SystemPrompt: prompt, Tools: &promptStatusTools{tools: Tools{Config: DefaultConfig()}}, MaxRounds: 1, MaxCalls: 1,
 				Client: chatFunc(func(_ context.Context, messages []llm.Message, _ []llm.Tool) (llm.Message, error) {
 					calls++
@@ -41,10 +42,18 @@ func TestToolPromptPreservesRuntimeStatusAndBudget(t *testing.T) {
 						}
 					}
 					if calls == 1 {
+						firstSystem = system
 						return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "clock", Type: "function", Function: llm.FunctionCall{Name: "current_time", Arguments: "{}"}}}}, nil
 					}
 					if !strings.Contains(system, "Лимит вызовов инструментов исчерпан") {
 						t.Error("custom prompt suppressed budget instruction")
+					}
+					if system != firstSystem {
+						t.Error("final round mutated system prompt, busting prompt cache")
+					}
+					last := messages[len(messages)-1]
+					if last.Role != "tool" {
+						t.Errorf("final round did not preserve trailing tool result: %+v", last)
 					}
 					return llm.Message{Role: "assistant", Content: "Answer"}, nil
 				})}

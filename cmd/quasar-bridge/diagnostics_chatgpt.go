@@ -22,6 +22,7 @@ import (
 // the authorization URL knows the state. Rejected links cannot consume a login.
 type panelChatGPT struct {
 	store   chatgpt.Store
+	efforts *llm.EffortCache
 	mu      sync.Mutex
 	pending []panelLogin
 	catalog atomic.Pointer[panelModelCatalog]
@@ -72,7 +73,7 @@ func (p *panelChatGPT) register(mux *http.ServeMux, register func(string, http.H
 		}
 		writeDiagnosticResult(w, map[string]any{"signed_in": status.SignedIn, "email": status.Email, "uses_chatgpt": usesChatGPT}, err)
 	})
-	client := &llm.Client{API: "chatgpt", AccessToken: p.store.Token, HTTP: p.store.HTTP}
+	client := &llm.Client{API: "chatgpt", AccessToken: p.store.Token, HTTP: p.store.HTTP, Efforts: p.efforts}
 	catalog := func(w http.ResponseWriter, r *http.Request) {
 		refresh := r.Method == http.MethodPost
 		if refresh {

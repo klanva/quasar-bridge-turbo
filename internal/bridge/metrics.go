@@ -20,18 +20,20 @@ type RuntimeTuning struct {
 
 // TurnMetric captures latency and routing telemetry for a single voice/text turn.
 type TurnMetric struct {
-	Time           time.Time `json:"time"`
-	Route          string    `json:"route"`
-	Model          string    `json:"model,omitempty"`
-	WebSearch      bool      `json:"web_search"`
-	WebSearchMS    int64     `json:"web_search_ms,omitempty"`
-	CachedTokens   int       `json:"cached_tokens,omitempty"`
-	StreamingTTS   bool      `json:"streaming_tts"`
-	SpeculativeHit bool      `json:"speculative_hit"`
-	DecideMS       int64     `json:"decide_ms"`
-	LLMTTFTMS      int64     `json:"llm_ttft_ms"`
-	FirstTTSMS     int64     `json:"first_tts_ms"`
-	TotalMS        int64     `json:"total_ms"`
+	Time             time.Time `json:"time"`
+	Route            string    `json:"route"`
+	Model            string    `json:"model,omitempty"`
+	WebSearch        bool      `json:"web_search"`
+	WebSearchMS      int64     `json:"web_search_ms,omitempty"`
+	InputTokens      int       `json:"input_tokens,omitempty"`
+	CachedTokens     int       `json:"cached_tokens,omitempty"`
+	CacheWriteTokens int       `json:"cache_write_tokens,omitempty"`
+	StreamingTTS     bool      `json:"streaming_tts"`
+	SpeculativeHit   bool      `json:"speculative_hit"`
+	DecideMS         int64     `json:"decide_ms"`
+	LLMTTFTMS        int64     `json:"llm_ttft_ms"`
+	FirstTTSMS       int64     `json:"first_tts_ms"`
+	TotalMS          int64     `json:"total_ms"`
 }
 
 // MetricsStore retains a bounded ring buffer of recent TurnMetric records.
@@ -78,8 +80,12 @@ func (s *MetricsStore) Record(m TurnMetric) {
 func (s *MetricsStore) Snapshot() map[string]any {
 	if s == nil {
 		return map[string]any{
-			"total_turns": uint64(0),
-			"recent":      []TurnMetric{},
+			"total_turns":              uint64(0),
+			"recent":                   []TurnMetric{},
+			"cached_tokens_total":      0,
+			"input_tokens_total":       0,
+			"cache_write_tokens_total": 0,
+			"cache_hit_pct":            0,
 		}
 	}
 	s.mu.Lock()
@@ -93,7 +99,7 @@ func (s *MetricsStore) Snapshot() map[string]any {
 	s.mu.Unlock()
 
 	var decide, ttft, firstTTS, tot []int64
-	var specHits int
+	var specHits, cachedTotal, inputTotal, cacheWriteTotal, cacheHits int
 	for _, m := range recent {
 		if m.DecideMS > 0 {
 			decide = append(decide, m.DecideMS)
@@ -110,19 +116,38 @@ func (s *MetricsStore) Snapshot() map[string]any {
 		if m.SpeculativeHit {
 			specHits++
 		}
+		if m.InputTokens > 0 {
+			inputTotal += m.InputTokens
+		}
+		if m.CachedTokens > 0 {
+			cachedTotal += m.CachedTokens
+			cacheHits++
+		}
+		if m.CacheWriteTokens > 0 {
+			cacheWriteTotal += m.CacheWriteTokens
+		}
+	}
+	cacheHitPct := 0
+	if inputTotal > 0 {
+		cacheHitPct = min(100, cachedTotal*100/inputTotal)
 	}
 	return map[string]any{
-		"total_turns":      total,
-		"recent":           recent,
-		"speculative_hits": specHits,
-		"p50_decide_ms":    percentileInt64(decide, 50),
-		"p95_decide_ms":    percentileInt64(decide, 95),
-		"p50_llm_ttft_ms":  percentileInt64(ttft, 50),
-		"p95_llm_ttft_ms":  percentileInt64(ttft, 95),
-		"p50_first_tts_ms": percentileInt64(firstTTS, 50),
-		"p95_first_tts_ms": percentileInt64(firstTTS, 95),
-		"p50_total_ms":     percentileInt64(tot, 50),
-		"p95_total_ms":     percentileInt64(tot, 95),
+		"total_turns":              total,
+		"recent":                   recent,
+		"speculative_hits":         specHits,
+		"cache_hits":               cacheHits,
+		"cached_tokens_total":      cachedTotal,
+		"input_tokens_total":       inputTotal,
+		"cache_write_tokens_total": cacheWriteTotal,
+		"cache_hit_pct":            cacheHitPct,
+		"p50_decide_ms":            percentileInt64(decide, 50),
+		"p95_decide_ms":            percentileInt64(decide, 95),
+		"p50_llm_ttft_ms":          percentileInt64(ttft, 50),
+		"p95_llm_ttft_ms":          percentileInt64(ttft, 95),
+		"p50_first_tts_ms":         percentileInt64(firstTTS, 50),
+		"p95_first_tts_ms":         percentileInt64(firstTTS, 95),
+		"p50_total_ms":             percentileInt64(tot, 50),
+		"p95_total_ms":             percentileInt64(tot, 95),
 	}
 }
 

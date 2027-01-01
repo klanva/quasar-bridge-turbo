@@ -116,13 +116,18 @@ func rejectedOptimization(resp *http.Response) error {
 	}
 	e := envelope.Error
 	msg := strings.ToLower(e.Message + " " + e.Code + " " + envelope.Detail)
-	if !strings.Contains(msg, "unsupported") && !strings.Contains(msg, "not support") && !strings.Contains(msg, "unknown parameter") && !strings.Contains(msg, "unknown_parameter") && !strings.Contains(msg, "unrecognized") {
+	if !strings.Contains(msg, "unsupported") && !strings.Contains(msg, "not support") &&
+		!strings.Contains(msg, "unknown parameter") && !strings.Contains(msg, "unknown_parameter") &&
+		!strings.Contains(msg, "unrecognized") && !strings.Contains(msg, "invalid value") &&
+		!strings.Contains(msg, "invalid_value") && !strings.Contains(msg, "supported values are") {
 		return nil
 	}
 	if e.Param == "prompt_cache_key" || strings.Contains(msg, "prompt_cache_key") {
 		return errCacheUnsupported
 	}
-	if e.Param == "reasoning.effort" || e.Param == "reasoning_effort" || e.Param == "reasoning" || strings.Contains(msg, "reasoning.effort") || strings.Contains(msg, "reasoning_effort") {
+	if e.Param == "reasoning.effort" || e.Param == "reasoning_effort" || e.Param == "reasoning" ||
+		strings.Contains(msg, "reasoning.effort") || strings.Contains(msg, "reasoning_effort") ||
+		strings.Contains(msg, "reasoning effort") {
 		return errEffortUnsupported
 	}
 	return nil

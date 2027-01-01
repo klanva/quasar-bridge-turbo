@@ -4,6 +4,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"sync"
 )
 
 // A binding is an administrator-chosen alias, never a device credential.
@@ -13,7 +14,9 @@ type PlatformGrant struct {
 	Native     bool     `json:"native,omitzero"`
 }
 
-var endpointID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+var getEndpointIDRE = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+})
 
 func (m Manifest) validatePlatform() error {
 	p := m.Platform
@@ -27,7 +30,7 @@ func (m Manifest) validatePlatform() error {
 		return errors.New("invalid platform versions, mode or device limits")
 	}
 	for i, name := range p.Models {
-		if !modelName.MatchString(name) || slices.Contains(p.Models[:i], name) {
+		if !getModelNameRE().MatchString(name) || slices.Contains(p.Models[:i], name) {
 			return errors.New("invalid platform device model")
 		}
 	}
@@ -58,7 +61,7 @@ func (s Snapshot) validatePlatformGrant() error {
 		return errors.New("Проверьте количество привязанных устройств адаптера.")
 	}
 	for i, id := range g.Endpoints {
-		if !endpointID.MatchString(id) || slices.Contains(g.Endpoints[:i], id) {
+		if !getEndpointIDRE().MatchString(id) || slices.Contains(g.Endpoints[:i], id) {
 			return errors.New("Укажите уникальные имена устройств длиной до 64 символов из латинских букв, цифр, точки, дефиса и подчёркивания.")
 		}
 	}

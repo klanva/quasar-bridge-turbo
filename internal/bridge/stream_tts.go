@@ -404,11 +404,60 @@ func endsWithBareNumber(prefix string) bool {
 	return unicode.IsDigit(last)
 }
 
+func isClosingBeforeDot(r rune) bool {
+	switch r {
+	case ']', ')', '»', '"', '\'', '*', '_', '`', '】':
+		return true
+	}
+	return false
+}
+
+func skipClosingDelimsBeforeDot(s string, idx int) int {
+	for idx > 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:idx])
+		if r == ']' {
+			// Skip inline web citation such as " [1]." or " [12]."
+			if open := strings.LastIndexByte(s[:idx], '['); open >= 0 && idx-open <= 6 {
+				idx = open
+				for idx > 0 {
+					sr, ssize := utf8.DecodeLastRuneInString(s[:idx])
+					if !unicode.IsSpace(sr) {
+						break
+					}
+					idx -= ssize
+				}
+				continue
+			}
+			return idx - size
+		}
+		if r == '】' {
+			if open := strings.LastIndex(s[:idx], "【"); open >= 0 && idx-open <= 64 {
+				idx = open
+				for idx > 0 {
+					sr, ssize := utf8.DecodeLastRuneInString(s[:idx])
+					if !unicode.IsSpace(sr) {
+						break
+					}
+					idx -= ssize
+				}
+				continue
+			}
+			return idx - size
+		}
+		if isClosingBeforeDot(r) {
+			idx -= size
+			continue
+		}
+		break
+	}
+	return idx
+}
+
 func isSafeCyrillicSentenceDot(s string, dotIdx int) bool {
 	if isDotFalseBoundary(s, dotIdx) {
 		return false
 	}
-	start := dotIdx
+	start := skipClosingDelimsBeforeDot(s, dotIdx)
 	cyrRunes := 0
 	for start > 0 {
 		r, size := utf8.DecodeLastRuneInString(s[:start])
@@ -453,6 +502,11 @@ func isDotFalseBoundary(s string, dotIdx int) bool {
 	if unicode.IsDigit(prev) {
 		return true
 	}
+	// Closing markdown, quote, paren, or citation delimiters before '.'
+	// (e.g. "**важно**.", "ответ [1].", "[сайт](https://...).") are real endings.
+	if isClosingBeforeDot(prev) {
+		return false
+	}
 	// Extract the word immediately preceding the dot.
 	start := dotIdx
 	for start > 0 {
@@ -467,6 +521,28 @@ func isDotFalseBoundary(s string, dotIdx int) bool {
 		return true
 	}
 	return commonAbbrevs[strings.ToLower(word)]
+}
+
+// cutSpokenPrefix safely strips an already-spoken prefix even when markdown,
+// citations, or whitespace normalized between streaming and final validation,
+// preventing duplicate speech delivery on finishDeferred.
+func cutSpokenPrefix(raw, spokenPrefix string) (string, bool) {
+	if rest, ok := strings.CutPrefix(raw, spokenPrefix); ok {
+		return speechText(strings.TrimSpace(rest)), true
+	}
+	normRaw := strings.Join(strings.Fields(raw), " ")
+	normPrefix := strings.Join(strings.Fields(spokenPrefix), " ")
+	if rest, ok := strings.CutPrefix(normRaw, normPrefix); ok {
+		return speechText(strings.TrimSpace(rest)), true
+	}
+	spokenRaw := strings.Join(strings.Fields(speechText(raw)), " ")
+	spokenPref := strings.Join(strings.Fields(speechText(spokenPrefix)), " ")
+	if spokenPref != "" {
+		if rest, ok := strings.CutPrefix(spokenRaw, spokenPref); ok {
+			return strings.TrimSpace(rest), true
+		}
+	}
+	return "", false
 }
 // sendTtsGenerate sends a TtsGenerate event directly without touching n.mu.
 func (n *Native) sendTtsGenerate(ctx context.Context, ttsID, text string, whisper bool) error {

@@ -110,12 +110,14 @@ func Open(configPath string) *Store { return OpenForEcosystem(configPath, Yandex
 func OpenForEcosystem(configPath, ecosystem string) *Store {
 	dir, err := filepath.Abs(filepath.Dir(configPath))
 	s := &Store{root: filepath.Join(dir, "plugins"), GitHub: NewGitHub(), state: Registry{Schema: 1}, broken: map[string]string{}, running: map[string]invocation{}}
-	s.Catalog = newCatalog(s.root, s.GitHub, ecosystem)
 	if err != nil {
 		s.Problem = "Не удалось определить каталог состояния."
 	} else if err := s.load(); err != nil {
 		s.Problem = err.Error()
 	}
+	// Defer embedded script hashing and catalog cache parsing at startup when
+	// zero plugins are installed; any catalog access loads them on demand.
+	s.Catalog = newCatalog(s.root, s.GitHub, ecosystem, len(s.state.Installed) == 0)
 	s.loadVoice()
 	s.activate()
 	return s

@@ -7,12 +7,16 @@ import (
 
 	"github.com/skrashevich/quasar-bridge/internal/bridge"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
+	"github.com/skrashevich/quasar-bridge/internal/netproxy"
 )
 
 // Only the primary provider may reuse its credentials. A separately configured
 // endpoint must never get the ChatGPT token or follow a redirect with dialogue.
 func classifierClient(primary *llm.Client) func(bridge.ClassifierSettings) (bridge.Completer, string) {
-	external := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	external := &http.Client{
+		Transport:     netproxy.DefaultHTTPClient().Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	pinned := strings.TrimRight(os.Getenv("QUASAR_CLASSIFIER_BASE_URL"), "/")
 	key := os.Getenv("QUASAR_CLASSIFIER_API_KEY")
 	return func(s bridge.ClassifierSettings) (bridge.Completer, string) {

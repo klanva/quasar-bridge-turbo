@@ -27,6 +27,40 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 )
 
+func enrichMetricsSnapshot(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	_, hasCached := m["cached_tokens_total"]
+	_, hasInput := m["input_tokens_total"]
+	_, hasWrite := m["cache_write_tokens_total"]
+	_, hasPct := m["cache_hit_pct"]
+	if hasCached && hasInput && hasWrite && hasPct {
+		return m
+	}
+	recent, ok := m["recent"].([]bridge.TurnMetric)
+	if !ok {
+		return m
+	}
+	var cachedTotal int
+	for _, turn := range recent {
+		if turn.CachedTokens > 0 {
+			cachedTotal += turn.CachedTokens
+		}
+	}
+	if !hasCached {
+		m["cached_tokens_total"] = cachedTotal
+	}
+	if !hasPct {
+		if inputTotal, ok := m["input_tokens_total"].(int); ok && inputTotal > 0 {
+			if ct, ok := m["cached_tokens_total"].(int); ok {
+				m["cache_hit_pct"] = (ct * 100) / inputTotal
+			}
+		}
+	}
+	return m
+}
+
 type diagnosticControl struct {
 	ChatGPT       *panelChatGPT
 	Configuration *configurationControl

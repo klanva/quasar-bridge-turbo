@@ -9,9 +9,32 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/playback"
 )
 
+type aliasPair struct {
+	from string
+	to   string
+}
+
+func compileAliasPairs(aliases map[string][]string) []aliasPair {
+	if len(aliases) == 0 {
+		return nil
+	}
+	var pairs []aliasPair
+	for _, key := range slices.Sorted(maps.Keys(aliases)) {
+		to := " " + strings.ToLower(key) + " "
+		for _, alias := range aliases[key] {
+			pairs = append(pairs, aliasPair{from: " " + strings.ToLower(alias) + " ", to: to})
+		}
+	}
+	return pairs
+}
+
 // Exact plugin commands ignore wake words and courtesy markers but reject
 // negation, quoted commands and trailing requests.
 func normalizePhrase(text string, aliases map[string][]string) string {
+	return normalizePhraseCompiled(text, compileAliasPairs(aliases))
+}
+
+func normalizePhraseCompiled(text string, pairs []aliasPair) string {
 	text = strings.ToLower(strings.TrimSpace(text))
 	text = strings.Trim(text, " ,.!?;:")
 	text = strings.Join(strings.Fields(strings.ReplaceAll(text, ",", " ")), " ")
@@ -21,18 +44,50 @@ func normalizePhrase(text string, aliases map[string][]string) string {
 	text = strings.TrimPrefix(text, "please ")
 	text = strings.TrimSuffix(text, " пожалуйста")
 	text = strings.TrimSuffix(text, " please")
+	if len(pairs) == 0 {
+		return text
+	}
 	text = " " + text + " "
-	for _, key := range slices.Sorted(maps.Keys(aliases)) {
-		for _, alias := range aliases[key] {
-			text = strings.ReplaceAll(text, " "+strings.ToLower(alias)+" ", " "+strings.ToLower(key)+" ")
-		}
+	for _, pair := range pairs {
+		text = strings.ReplaceAll(text, pair.from, pair.to)
 	}
 	return strings.TrimSpace(text)
 }
 
-func mediaCommand(text string) string {
-	if command := playback.Command(text); command != "" {
-		return command
+// hasVolumeHint is a zero-allocation UTF-8 pre-filter for Cyrillic "гром" or "тиш"
+// (case-insensitive) so non-volume utterances skip all allocations in mediaVolumeAction.
+func hasVolumeHint(s string) bool {
+	// 'г'=D0 B3, 'Г'=D0 93; 'т'=D1 82, 'Т'=D0 A2.
+	for i := 0; i+5 < len(s); i++ {
+		b0, b1 := s[i], s[i+1]
+		if b0 == 0xD0 && (b1 == 0xB3 || b1 == 0x93) {
+			// Check "ром" ('р'=D1 80 / D0 A0, 'о'=D0 BE / D0 9E, 'м'=D0 BC / D0 9C)
+			if i+7 < len(s) {
+				r0, r1 := s[i+2], s[i+3]
+				o0, o1 := s[i+4], s[i+5]
+				m0, m1 := s[i+6], s[i+7]
+				if ((r0 == 0xD1 && r1 == 0x80) || (r0 == 0xD0 && r1 == 0xA0)) &&
+					o0 == 0xD0 && (o1 == 0xBE || o1 == 0x9E) &&
+					m0 == 0xD0 && (m1 == 0xBC || m1 == 0x9C) {
+					return true
+				}
+			}
+		} else if (b0 == 0xD1 && b1 == 0x82) || (b0 == 0xD0 && b1 == 0xA2) {
+			// Check "иш" ('и'=D0 B8 / D0 98, 'ш'=D1 88 / D0 A8)
+			i0, i1 := s[i+2], s[i+3]
+			s0, s1 := s[i+4], s[i+5]
+			if i0 == 0xD0 && (i1 == 0xB8 || i1 == 0x98) &&
+				((s0 == 0xD1 && s1 == 0x88) || (s0 == 0xD0 && s1 == 0xA8)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mediaVolumeAction(text string) string {
+	if !hasVolumeHint(text) {
+		return ""
 	}
 	text = strings.ToLower(strings.Trim(text, " ,.!?"))
 	text = strings.Join(strings.Fields(strings.ReplaceAll(text, ",", " ")), " ")
@@ -47,6 +102,13 @@ func mediaCommand(text string) string {
 	default:
 		return mediaVolumeCommand(text)
 	}
+}
+
+func mediaCommand(text string) string {
+	if command := playback.Command(text); command != "" {
+		return command
+	}
+	return mediaVolumeAction(text)
 }
 
 func isVolumeAction(action string) bool {

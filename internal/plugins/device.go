@@ -1,13 +1,16 @@
 package plugins
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // The firmware ABI need not match either the kernel or the Bridge executable.
@@ -21,18 +24,22 @@ type Device struct {
 	Temporary int64  `json:"temporary"`
 }
 
-var modelName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,47}$")
+var getModelNameRE = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,47}$")
+})
 
 func validTarget(target string) bool {
 	arch, model, qualified := strings.Cut(target, "@")
 	switch arch {
 	case "linux-sh", "linux-arm64", "linux-armv7", "linux-amd64":
-		return !qualified || modelName.MatchString(model)
+		return !qualified || getModelNameRE().MatchString(model)
 	}
 	return false
 }
 
-func CurrentDevice() Device {
+// staticDevice caches immutable host/firmware attributes once per process so
+// startup, SelectArtifact, and IsBundled avoid repeated flash/VFS/ELF syscalls.
+var staticDevice = sync.OnceValue(func() Device {
 	d := Device{Memory: -1, Temporary: -1}
 	if runtime.GOOS == "linux" {
 		d.Target = "linux-" + runtime.GOARCH
@@ -55,10 +62,7 @@ func CurrentDevice() Device {
 	if label, err := os.ReadFile("/data/fwlabel"); err == nil && strings.HasPrefix(strings.TrimSpace(string(label)), "AS09A_") {
 		d.Model = "as09a"
 	}
-	if model := os.Getenv("QUASAR_DEVICE_MODEL"); model != "" {
-		d.Model = model
-	}
-	if !modelName.MatchString(d.Model) {
+	if !getModelNameRE().MatchString(d.Model) {
 		d.Model = ""
 	}
 	for _, name := range []string{"/system/vendor/quasar/libquasar_gstreamer.so", "/system/vendor/quasar/libs/libquasar_gstreamer.so"} {
@@ -70,24 +74,71 @@ func CurrentDevice() Device {
 		_, err = io.ReadFull(f, hdr[:])
 		f.Close()
 		if err == nil && string(hdr[:4]) == "\x7fELF" {
-			d.GStreamer = map[byte]string{1: "elf32", 2: "elf64"}[hdr[4]]
+			switch hdr[4] {
+			case 1:
+				d.GStreamer = "elf32"
+			case 2:
+				d.GStreamer = "elf64"
+			}
 		}
 		break
 	}
 	if _, err := os.Stat("/dev/snd"); err == nil {
 		d.Audio = true
 	}
+	return d
+})
+
+// deviceForSelect returns cached static device traits (honoring dynamic
+// QUASAR_DEVICE_MODEL overrides) without probing /proc/meminfo or Statfs.
+func deviceForSelect() Device {
+	d := staticDevice()
+	if model := os.Getenv("QUASAR_DEVICE_MODEL"); model != "" {
+		if getModelNameRE().MatchString(model) {
+			d.Model = model
+		} else {
+			d.Model = ""
+		}
+	}
+	return d
+}
+
+func readMemAvailableBytes() (int64, bool) {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return -1, false
+	}
+	const key = "MemAvailable:"
+	idx := bytes.Index(b, []byte(key))
+	if idx < 0 {
+		return -1, false
+	}
+	rest := b[idx+len(key):]
+	if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	rest = bytes.TrimSpace(rest)
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return -1, false
+	}
+	kb, err := strconv.ParseInt(string(rest[:end]), 10, 64)
+	if err != nil {
+		return -1, false
+	}
+	return kb * 1024, true
+}
+
+func CurrentDevice() Device {
+	d := deviceForSelect()
 	if avail, ok := statfsAvailable(os.TempDir()); ok {
 		d.Temporary = avail
 	}
-	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
-		for line := range strings.SplitSeq(string(b), "\n") {
-			var kb int64
-			if _, err := fmt.Sscanf(line, "MemAvailable: %d kB", &kb); err == nil {
-				d.Memory = kb * 1024
-				break
-			}
-		}
+	if mem, ok := readMemAvailableBytes(); ok {
+		d.Memory = mem
 	}
 	return d
 }

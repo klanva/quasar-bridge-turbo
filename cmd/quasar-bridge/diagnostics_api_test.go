@@ -485,3 +485,78 @@ func TestPanelRoutesToRegisteredCommandWithoutExecutingPreviews(t *testing.T) {
 		t.Fatalf("query: %d %s, stdin=%s err=%v", r.Code, r.Body, raw, err)
 	}
 }
+
+func TestEnrichMetricsSnapshotPromptCache(t *testing.T) {
+	// Token-based snapshot from MetricsStore.Snapshot() is preserved verbatim.
+	precomputed := map[string]any{
+		"cached_tokens_total":      900,
+		"input_tokens_total":       1000,
+		"cache_write_tokens_total": 100,
+		"cache_hit_pct":            90,
+	}
+	out := enrichMetricsSnapshot(precomputed)
+	if out["cache_hit_pct"] != 90 || out["cached_tokens_total"] != 900 || out["input_tokens_total"] != 1000 || out["cache_write_tokens_total"] != 100 {
+		t.Fatalf("precomputed cache metrics overwritten: %+v", out)
+	}
+
+	// Fallback computes cached_tokens_total and token-based cache_hit_pct when missing.
+	fallback := enrichMetricsSnapshot(map[string]any{
+		"input_tokens_total": 2000,
+		"recent": []bridge.TurnMetric{
+			{Route: "llm", CachedTokens: 1200, LLMTTFTMS: 350, FirstTTSMS: 600, TotalMS: 1100},
+			{Route: "llm", CachedTokens: 300, LLMTTFTMS: 500, FirstTTSMS: 800, TotalMS: 1400},
+		},
+	})
+	if got, _ := fallback["cached_tokens_total"].(int); got != 1500 {
+		t.Fatalf("cached_tokens_total = %v, want 1500", fallback["cached_tokens_total"])
+	}
+	if got, _ := fallback["cache_hit_pct"].(int); got != 75 {
+		t.Fatalf("cache_hit_pct = %v, want 75", fallback["cache_hit_pct"])
+	}
+}
+
+func TestDiagnosticsPanelLocalizationAndContracts(t *testing.T) {
+	for _, id := range []string{
+		`id="panel-theme"`, `id="routing-test"`, `id="routing-result"`, `id="routing-live"`,
+		`id="routing-live-result"`, `id="rule-extra"`, `id="plugin-cards"`, `id="plugin-dialog"`,
+		`id="turbo-title"`, `id="turbo-tunnel"`, `id="turbo-latency"`, `id="turbo-toggles"`,
+		`id="turbo-message"`, `id="turbo-recent-wrap"`, `id="turbo-recent"`,
+		`data-tuning="search_cues"`, `id="connection-state" class="connection-state" role="status" aria-live="polite"`,
+		`<option value="none">Без рассуждения</option>`, `<option value="max">Максимальное</option>`,
+		`приложите файл к обращению на GitHub`, `Кеш промпта`, `Скорость и туннель`,
+	} {
+		if !strings.Contains(diagnosticsHTML, id) {
+			t.Errorf("diagnostics.html missing %q", id)
+		}
+	}
+	if strings.Contains(diagnosticsHTML, "приложите файл к issue") {
+		t.Error("diagnostics.html still contains English 'issue'")
+	}
+	for _, css := range []string{
+		`--line:rgba(229,239,241,.14);`,
+		`font-variant-numeric:tabular-nums;`,
+		`overflow-y:auto;`,
+		`min-height:44px;`,
+		`min-height:40px;`,
+		`prefers-reduced-motion:reduce`,
+	} {
+		if !strings.Contains(diagnosticsCSS, css) {
+			t.Errorf("diagnostics.css missing %q", css)
+		}
+	}
+	for _, js := range []string{
+		`dialogue: "Контекст диалога"`, `fastpath: "Быстрый ответ"`,
+		`Только локально (localhost)`, `Туннель · активен`, `Кеш промпта`,
+		`path === "streaming_tts"`, `translateAPIError`,
+	} {
+		if !strings.Contains(diagnosticsJS, js) {
+			t.Errorf("diagnostics.js missing %q", js)
+		}
+	}
+	if strings.Contains(diagnosticsJS, `"Trojan OK"`) || strings.Contains(diagnosticsJS, `"Только localhost"`) {
+		t.Error("diagnostics.js still contains unlocalized Turbo/localhost labels")
+	}
+	if !strings.Contains(pluginsJS, `expiry.toLocaleTimeString("ru-RU")`) || !strings.Contains(pluginsJS, `sttLanguageName(code)`) {
+		t.Error("diagnostics_plugins.js missing ru-RU time or language localization")
+	}
+}

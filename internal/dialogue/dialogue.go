@@ -4,13 +4,14 @@ package dialogue
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/skrashevich/quasar-bridge/internal/llm"
@@ -60,7 +61,8 @@ func WithSpeaker(ctx context.Context, id string) context.Context {
 	if c := lastSpeakerHash.Load(); c != nil && c.id == id {
 		return context.WithValue(ctx, speakerKey{}, c.hash)
 	}
-	h := fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
+	sum := sha256.Sum256([]byte(id))
+	h := hex.EncodeToString(sum[:])
 	lastSpeakerHash.Store(&cachedSpeakerHash{id: id, hash: h})
 	return context.WithValue(ctx, speakerKey{}, h)
 }
@@ -71,6 +73,7 @@ func SpeakerKey(ctx context.Context) string { return key(ctx) }
 
 type turn struct {
 	user, answer      string
+	chars             int
 	route             string
 	private           bool
 	at                time.Time
@@ -124,7 +127,8 @@ func (s *Store) expired(e *entry) bool {
 }
 func snapshot(e *entry) Snapshot {
 	var v Snapshot
-	if e != nil {
+	if e != nil && len(e.turns) > 0 {
+		v.Messages = make([]llm.Message, 0, len(e.turns)*2)
 		for _, t := range e.turns {
 			v.Messages = append(v.Messages, llm.Message{Role: "user", Content: t.user}, llm.Message{Role: "assistant", Content: t.answer})
 			v.PrivateHistory = v.PrivateHistory || t.private
@@ -169,21 +173,29 @@ func (s *Store) claimDefaultLocked(k string) *entry {
 	e.at = at
 	return e
 }
+func turnChars(t turn) int {
+	if t.chars > 0 || (t.user == "" && t.answer == "") {
+		return t.chars
+	}
+	return utf8.RuneCountInString(t.user) + utf8.RuneCountInString(t.answer)
+}
 func (s *Store) trimTurns(turns []turn) []turn {
 	chars := 0
 	for _, t := range turns {
-		chars += utf8.RuneCountInString(t.user) + utf8.RuneCountInString(t.answer)
+		chars += turnChars(t)
 	}
 	first := 0
 	for first < len(turns) && (len(turns)-first > s.cfg.MaxTurns || chars > s.cfg.MaxChars) {
-		chars -= utf8.RuneCountInString(turns[first].user) + utf8.RuneCountInString(turns[first].answer)
+		chars -= turnChars(turns[first])
 		first++
 	}
 	if first >= len(turns) {
 		return nil
 	}
 	if first > 0 {
-		return slices.Clone(turns[first:])
+		n := copy(turns, turns[first:])
+		clear(turns[n:])
+		return turns[:n]
 	}
 	return turns
 }
@@ -208,6 +220,7 @@ func (s *Store) normalizeRestored(turns []RestoredTurn) ([]turn, time.Time) {
 		out = append(out, turn{
 			user:   t.User,
 			answer: t.Answer,
+			chars:  utf8.RuneCountInString(t.User) + utf8.RuneCountInString(t.Answer),
 			route:  "llm",
 			at:     at,
 		})
@@ -293,8 +306,10 @@ func (s *Store) Begin(ctx context.Context) (Snapshot, Ticket) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
+	ttl := time.Duration(s.cfg.TTLSeconds) * time.Second
 	for k, e := range s.entries {
-		if s.expired(e) {
+		if now.Sub(e.at) >= ttl {
 			e.turns = nil
 			e.replay = nil
 			e.replayReady = false
@@ -310,7 +325,7 @@ func (s *Store) Begin(ctx context.Context) (Snapshot, Ticket) {
 			e = s.allocEntry(k)
 		}
 	}
-	if s.expired(e) {
+	if now.Sub(e.at) >= ttl {
 		e.turns = nil
 		e.replay = nil
 		e.replayReady = false
@@ -326,7 +341,7 @@ func (s *Store) Begin(ctx context.Context) (Snapshot, Ticket) {
 	e.pending = true
 	s.generation++
 	e.generation = s.generation
-	e.at = s.now()
+	e.at = now
 	return snapshot(e), Ticket{key: k, generation: e.generation, replay: replay}
 }
 func (s *Store) Commit(ctx context.Context, ticket Ticket, user, answer string, private bool) bool {
@@ -352,11 +367,12 @@ func (s *Store) CommitRoute(ctx context.Context, ticket Ticket, route, user, ans
 	if strings.TrimSpace(answer) == "" {
 		return true
 	}
-	if utf8.RuneCountInString(user)+utf8.RuneCountInString(answer) > s.cfg.MaxChars {
+	chars := utf8.RuneCountInString(user) + utf8.RuneCountInString(answer)
+	if chars > s.cfg.MaxChars {
 		e.turns = nil
 		return true
 	}
-	completed := turn{user: user, answer: answer, route: route, private: private, at: e.at}
+	completed := turn{user: user, answer: answer, chars: chars, route: route, private: private, at: e.at}
 	if route == "home" {
 		reply := strings.TrimSpace(answer)
 		if strings.HasSuffix(reply, "?") || strings.HasPrefix(strings.ToLower(reply), "уточните") {
@@ -387,7 +403,8 @@ func (s *Store) FinishAction(ctx context.Context, ticket Ticket, mode ActionMode
 		e.replayReady, e.replayInvalid, e.replayPartial = false, true, ""
 	case Append:
 		// Skip an oversized or silent reply without evicting the current topic.
-		if strings.TrimSpace(answer) == "" || utf8.RuneCountInString(user)+utf8.RuneCountInString(answer) > s.cfg.MaxChars {
+		chars := utf8.RuneCountInString(user) + utf8.RuneCountInString(answer)
+		if strings.TrimSpace(answer) == "" || chars > s.cfg.MaxChars {
 			return true
 		}
 		// Home Assistant and the conversational model never share history.
@@ -395,7 +412,7 @@ func (s *Store) FinishAction(ctx context.Context, ticket Ticket, mode ActionMode
 			e.turns = nil
 		}
 		now := s.now()
-		e.turns = s.trimTurns(append(e.turns, turn{route: "llm", user: user, answer: answer, at: now}))
+		e.turns = s.trimTurns(append(e.turns, turn{route: "llm", user: user, answer: answer, chars: chars, at: now}))
 		e.at = now
 	}
 	return true
@@ -439,9 +456,81 @@ func (s *Store) Reset(ctx context.Context) {
 	defer s.mu.Unlock()
 	delete(s.entries, key(ctx))
 }
-func Normalize(text string) string {
-	return strings.Trim(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(text)), "ё", "е"), " .,!?:;«»\"")
+func isNormTrimASCII(c byte) bool {
+	switch c {
+	case ' ', '.', ',', '!', '?', ':', ';', '"':
+		return true
+	}
+	return false
 }
+
+func trimNormPunct(s string) string {
+	for len(s) > 0 {
+		if isNormTrimASCII(s[0]) {
+			s = s[1:]
+			continue
+		}
+		if len(s) >= 2 && s[0] == 0xc2 && (s[1] == 0xab || s[1] == 0xbb) { // « or »
+			s = s[2:]
+			continue
+		}
+		break
+	}
+	for len(s) > 0 {
+		last := len(s) - 1
+		if isNormTrimASCII(s[last]) {
+			s = s[:last]
+			continue
+		}
+		if len(s) >= 2 && s[last-1] == 0xc2 && (s[last] == 0xab || s[last] == 0xbb) { // « or »
+			s = s[:last-1]
+			continue
+		}
+		break
+	}
+	return s
+}
+
+func Normalize(text string) string {
+	s := trimNormPunct(strings.TrimSpace(text))
+	if s == "" {
+		return ""
+	}
+	needsChange := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= 'A' && b <= 'Z' {
+				needsChange = true
+				break
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 'ё' || r == 'Ё' || unicode.IsUpper(r) || unicode.ToLower(r) != r {
+			needsChange = true
+			break
+		}
+		i += size
+	}
+	if !needsChange {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == 'ё' || r == 'Ё' {
+			b.WriteRune('е')
+		} else {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
+var followupPrefixes = [...]string{"а ", "и ", "еще ", "почему ", "зачем ", "повтори ", "расскажи подробнее", "объясни подробнее", "что из этого", "кто из них", "что ты имеешь в виду"}
+
 func IsReset(text string) bool {
 	switch Normalize(text) {
 	case "начни новый разговор", "начнем новый разговор", "забудь этот разговор", "сбрось контекст", "новый разговор", "новая тема", "сбрось диалог", "забудь все", "хватит об этом":
@@ -457,7 +546,7 @@ func IsFollowup(text string) bool {
 	case "да", "нет", "почему", "зачем", "повтори", "подробнее", "продолжай", "вчера", "сегодня", "позавчера":
 		return true
 	}
-	for _, p := range []string{"а ", "и ", "еще ", "почему ", "зачем ", "повтори ", "расскажи подробнее", "объясни подробнее", "что из этого", "кто из них", "что ты имеешь в виду"} {
+	for _, p := range followupPrefixes {
 		if strings.HasPrefix(text, p) {
 			return true
 		}

@@ -31,6 +31,7 @@ import (
 	tts "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/tts_generate"
 	client "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/client"
 	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
+	deferred "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/streaming"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
@@ -502,6 +503,8 @@ type Native struct {
 	opusPrimer           *opusPrimerCache
 	fastAudio            *ttsAudioCache
 	ttsWatchdogTimeout   time.Duration
+	autoWhisperEnvSet    bool
+	autoWhisperEnv       bool
 	OnRoute              func(id, route string)
 	onLocalText          func(id, text string)
 	OnVoiceWake          func()
@@ -554,6 +557,9 @@ func (n *Native) speculativeASREnabled() bool {
 func (n *Native) autoWhisperEnabled() bool {
 	if n.Tuning != nil {
 		return n.Tuning.AutoWhisper.Load()
+	}
+	if n.autoWhisperEnvSet {
+		return n.autoWhisperEnv
 	}
 	return os.Getenv("QUASAR_AUTO_WHISPER") == "1"
 }
@@ -665,23 +671,25 @@ func NewNative(ctx context.Context, up, down Sender, resolver Resolver) *Native 
 		extensions = engine.Extensions
 	}
 	return &Native{
-		extensions:      extensions,
-		connectionScope: newID(),
-		ctx:             ctx,
-		cancel:          cancel,
-		up:              up,
-		down:            down,
-		resolver:        resolver,
-		ShouldListen:    true,
-		opusPrimer:      &opusPrimerCache{},
-		fastAudio:       newTTSAudioCache(maxFastAudioCacheEntries),
-		requests:        map[string]*nativeRequest{},
-		requestsByReqID: map[string]*nativeRequest{},
-		micStreams:      map[int64]*nativeRequest{},
-		tts:             map[string]*nativeRequest{},
-		streams:         map[uint32]*nativeRequest{},
-		blocked:         map[uint32]*nativeRequest{},
-		cloudStreams:    map[uint32]*nativeRequest{},
+		extensions:        extensions,
+		connectionScope:   newID(),
+		ctx:               ctx,
+		cancel:            cancel,
+		up:                up,
+		down:              down,
+		resolver:          resolver,
+		ShouldListen:      true,
+		opusPrimer:        &opusPrimerCache{},
+		fastAudio:         newTTSAudioCache(maxFastAudioCacheEntries),
+		autoWhisperEnvSet: true,
+		autoWhisperEnv:    os.Getenv("QUASAR_AUTO_WHISPER") == "1",
+		requests:          map[string]*nativeRequest{},
+		requestsByReqID:   map[string]*nativeRequest{},
+		micStreams:        map[int64]*nativeRequest{},
+		tts:               map[string]*nativeRequest{},
+		streams:           map[uint32]*nativeRequest{},
+		blocked:           map[uint32]*nativeRequest{},
+		cloudStreams:      map[uint32]*nativeRequest{},
 	}
 }
 func (n *Native) Close() {
@@ -1611,6 +1619,8 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 			n.sendAbortListen(p, closeAbortBytes)
 			err = n.down(ctx, k, out)
 			var abortBytes []byte
+			var finishPlaybackBase *deferred.TDeferedAliceResponseProto_TBaseResponse
+			deliverReply := false
 			n.mu.Lock()
 			if err != nil {
 				abortBytes = n.prepareAbortListenLocked(p)
@@ -1620,13 +1630,20 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				}
 				n.notify(p, "speech.finished")
 				if p.afterSpeech {
-					err = n.finishPlaybackLocked(p)
+					finishPlaybackBase = n.takeFinishPlaybackLocked(p)
 				}
-				if err == nil {
-					reply.Delivered(p.ctx)
-				}
+				deliverReply = true
 			}
 			n.mu.Unlock()
+			if finishPlaybackBase != nil {
+				err = n.writeDeferredPart(p, finishPlaybackBase, "", true)
+				if err == nil {
+					n.notify(p, "media.changed")
+				}
+			}
+			if deliverReply && err == nil {
+				reply.Delivered(p.ctx)
+			}
 			n.sendAbortListen(p, abortBytes)
 			return err
 		}
@@ -2749,15 +2766,9 @@ func (n *Native) replyWithCancel(p *nativeRequest, result Resolution, cancelErrC
 	}
 	if p.streaming {
 		if p.spokenPrefix != "" {
-			// Compare the original text before URL removal, spacing and TTS transforms.
 			raw := strings.TrimSpace(cmp.Or(result.speech, text))
-			rest, ok := strings.CutPrefix(raw, p.spokenPrefix)
-			if !ok {
-				// Removing late TTS markup may also normalize earlier whitespace.
-				rest, ok = strings.CutPrefix(strings.Join(strings.Fields(raw), " "), strings.Join(strings.Fields(p.spokenPrefix), " "))
-			}
-			if ok {
-				speech = speechText(strings.TrimSpace(rest))
+			if rest, ok := cutSpokenPrefix(raw, p.spokenPrefix); ok {
+				speech = rest
 			}
 		}
 		return n.finishDeferred(p, text, voice, speech)
@@ -4106,18 +4117,20 @@ func (n *Native) recordTurnMetric(p *nativeRequest, route, query string, streami
 		ws = route == "llm" && (p.webSearchSeen.Load() || rt.WebSearchCalls > 0)
 	}
 	m := TurnMetric{
-		Time:           now.UTC(),
-		Route:          route,
-		Model:          n.activeModelName(),
-		WebSearch:      ws,
-		WebSearchMS:    rt.WebSearchMS,
-		CachedTokens:   rt.CachedTokens,
-		StreamingTTS:   streamingTTS,
-		SpeculativeHit: specHit,
-		DecideMS:       decideMS,
-		LLMTTFTMS:      ttftMS,
-		FirstTTSMS:     firstTTSMS,
-		TotalMS:        max(0, now.Sub(turnStart).Milliseconds()),
+		Time:             now.UTC(),
+		Route:            route,
+		Model:            n.activeModelName(),
+		WebSearch:        ws,
+		WebSearchMS:      rt.WebSearchMS,
+		InputTokens:      rt.InputTokens,
+		CachedTokens:     rt.CachedTokens,
+		CacheWriteTokens: rt.CacheWriteTokens,
+		StreamingTTS:     streamingTTS,
+		SpeculativeHit:   specHit,
+		DecideMS:         decideMS,
+		LLMTTFTMS:        ttftMS,
+		FirstTTSMS:       firstTTSMS,
+		TotalMS:          max(0, now.Sub(turnStart).Milliseconds()),
 	}
 	n.Metrics.Record(m)
 }

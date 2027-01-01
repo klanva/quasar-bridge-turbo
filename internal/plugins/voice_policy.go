@@ -20,7 +20,7 @@ type voicePreferences struct {
 func (s *Store) loadVoice() {
 	v := &s.voicePrefs
 	v.changed = make(chan struct{})
-	v.policy = bridge.VoicePolicy{Mode: bridge.VoiceCloud, Language: "ru"}
+	v.policy = (bridge.VoicePolicy{Mode: bridge.VoiceCloud, Language: "ru"}).Prepare()
 	raw, _, err := localfile.Read(s.path("voice.json"), localfile.NoFollow, 64<<10)
 	if errors.Is(err, os.ErrNotExist) {
 		return
@@ -28,10 +28,10 @@ func (s *Store) loadVoice() {
 	var policy bridge.VoicePolicy
 	if err != nil || json.Unmarshal(raw, &policy, json.RejectUnknownMembers(true)) != nil || policy.Validate() != nil {
 		slog.Error("voice_policy_invalid_using_offline")
-		v.policy.Mode = bridge.VoiceOffline
+		v.policy = (bridge.VoicePolicy{Mode: bridge.VoiceOffline, Language: "ru"}).Prepare()
 		return
 	}
-	v.policy = policy
+	v.policy = policy.Prepare()
 }
 
 func (s *Store) VoicePolicy() (bridge.VoicePolicy, <-chan struct{}) {
@@ -53,7 +53,7 @@ func (s *Store) SaveVoicePolicy(p bridge.VoicePolicy) error {
 	if os.MkdirAll(s.root, 0700) != nil || atomicFile(s.path("voice.json"), raw, 0600) != nil {
 		return errors.New("Не удалось сохранить настройки распознавания.")
 	}
-	v.policy = p
+	v.policy = p.Prepare()
 	if v.changed != nil {
 		close(v.changed)
 	}

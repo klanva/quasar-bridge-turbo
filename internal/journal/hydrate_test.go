@@ -184,3 +184,31 @@ func TestReadRecentTurnsTailSeekCorruptLinesAndIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestHydrateLineRelevantPreFilter(t *testing.T) {
+	yes := []string{
+		`{"event":"request","request":"r1","text":"hi"}`,
+		`{"event" : "transcript", "request": "r1", "text": "hi"}`,
+		`{"event":"route","request":"r1","route":"llm"}`,
+		`{"event":"response","request":"r1","delivered":true,"text":"ok"}`,
+		`{"event":"req\u0075est","request":"r1"}`,
+	}
+	for _, line := range yes {
+		if !hydrateLineRelevant([]byte(line)) {
+			t.Errorf("hydrateLineRelevant(%s) = false, want true", line)
+		}
+	}
+	no := []string{
+		``,
+		`not json`,
+		`{"event":"request","text":"truncated`,
+		`{"event":"progress","request":"r1","delivered":true,"text":"part"}`,
+		`{"event":"cancel","request":"r1"}`,
+		`{"event":"response","request":"r1","delivered":false,"text":"draft"}`,
+	}
+	for _, line := range no {
+		if hydrateLineRelevant([]byte(line)) {
+			t.Errorf("hydrateLineRelevant(%s) = true, want false", line)
+		}
+	}
+}

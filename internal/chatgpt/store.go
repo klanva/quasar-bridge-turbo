@@ -175,7 +175,6 @@ func (s *Store) saveFile(c credentials) error {
 	if err != nil || closeErr != nil || os.Rename(temporary, path) != nil {
 		return errors.New("cannot save ChatGPT credentials")
 	}
-	s.invalidateCache()
 	return nil
 }
 
@@ -220,7 +219,7 @@ func (s *Store) updateCache(path string, c credentials) {
 	e.cachedModTime = modTime
 	e.cachedSize = size
 	e.cachedValid = true
-	e.lastStat = time.Time{}
+	e.lastStat = time.Now()
 	storeCacheMu.Unlock()
 }
 
@@ -327,7 +326,10 @@ func (s *Store) ForceRefresh(ctx context.Context, rejectedToken string) (string,
 	return s.refreshLocked(ctx, nil, time.Minute, rejectedToken, true, false)
 }
 
-// RefreshRejected retries only the credential actually rejected, never a different login.
+// RefreshRejected rotates credentials after the server rejects rejected
+// (e.g. HTTP 401). If another goroutine or process concurrently rotated the
+// same account past rejected to a fresh valid token, return that newer token
+// instead of failing. Never return credentials from a different account login.
 func (s *Store) RefreshRejected(ctx context.Context, rejected string) (string, error) {
 	if rejected == "" {
 		return "", errors.New("missing rejected token")
@@ -335,7 +337,15 @@ func (s *Store) RefreshRejected(ctx context.Context, rejected string) (string, e
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return s.refreshLocked(ctx, nil, 0, rejected, true, true)
+	var account *Status
+	if path, err := s.filename(); err == nil && path != "" {
+		storeCacheMu.RLock()
+		if e := storeCaches[path]; e != nil && e.cachedValid && e.cached.AccessToken == rejected && e.cached.Subject != "" && e.cached.ClientID != "" {
+			account = &Status{Subject: e.cached.Subject, ClientID: e.cached.ClientID}
+		}
+		storeCacheMu.RUnlock()
+	}
+	return s.refreshLocked(ctx, account, time.Minute, rejected, true, true)
 }
 
 func nextRefresherWait(err error, expiresAt time.Time, backoff time.Duration) (wait, nextBackoff time.Duration) {
@@ -509,9 +519,14 @@ func (s *Store) refreshLockedWithExpiry(ctx context.Context, account *Status, th
 	path, _ := s.filename()
 	if strictRejected && rejectedToken != "" {
 		if c.AccessToken != rejectedToken {
-			return "", time.Time{}, errors.New("ChatGPT credentials changed")
+			if time.Until(c.ExpiresAt) > cachedTokenMinRemain {
+				s.updateCache(path, c)
+				return c.AccessToken, c.ExpiresAt, nil
+			}
+			s.invalidateCache()
+		} else {
+			s.invalidateCache()
 		}
-		s.invalidateCache()
 	} else if !force && time.Until(c.ExpiresAt) > threshold {
 		s.updateCache(path, c)
 		return c.AccessToken, c.ExpiresAt, nil

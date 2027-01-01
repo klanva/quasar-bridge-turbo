@@ -74,6 +74,13 @@ func RoutingInConversation(text string, earlier []llm.Message) bool {
 	if IsRoutingRequest(text) {
 		return true
 	}
+	return routingFollowupInConversation(text, earlier)
+}
+
+func routingFollowupInConversation(text string, earlier []llm.Message) bool {
+	if len(earlier) == 0 {
+		return false
+	}
 	text = dialogue.Normalize(text)
 	initRequestRegexes()
 	if !routingFollowupRe.MatchString(text) && !routingMutationFollowup.MatchString(text) {
@@ -111,7 +118,10 @@ func InConversation(text string, earlier []llm.Message) bool {
 	if IsRequest(text) {
 		return true
 	}
-	if RoutingInConversation(text, earlier) {
+	if len(earlier) == 0 {
+		return false
+	}
+	if routingFollowupInConversation(text, earlier) {
 		return true
 	}
 	if !isFollowup(text) {

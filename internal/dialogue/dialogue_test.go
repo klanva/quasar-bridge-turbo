@@ -381,3 +381,55 @@ func TestStoreHydrateRespectsTTLResetBoundsAndDefaultClaim(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeEquivalenceAndZeroAllocFastPath(t *testing.T) {
+	ref := func(text string) string {
+		return strings.Trim(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(text)), "ё", "е"), " .,!?:;«»\"")
+	}
+	cases := []string{
+		"",
+		"   ",
+		"привет мир",
+		"  «Привет, Ёжик!»  ",
+		"А ПОЧЕМУ ЁЛКА ЗЕЛЁНАЯ?!",
+		"\"...тест...\"",
+		"Начни новый разговор.",
+		"  \t«Что из этого?»\n ",
+		"12345",
+		"ещё подробнее",
+	}
+	for _, tc := range cases {
+		got, want := Normalize(tc), ref(tc)
+		if got != want {
+			t.Errorf("Normalize(%q) = %q, want %q", tc, got, want)
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if Normalize("почему небо голубое") != "почему небо голубое" {
+			t.Fatal("mismatch")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("already-normalized text allocated %.1f times, want 0", allocs)
+	}
+}
+
+func BenchmarkHotpathDialogueNormalizeFollowup(b *testing.B) {
+	inputs := []string{"почему небо голубое", "А что ещё?", "  «Ёлка!» ", "подробнее"}
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		_ = IsFollowup(inputs[i&3])
+	}
+}
+
+func BenchmarkHotpathDialogueStartCommit(b *testing.B) {
+	cfg := DefaultConfig()
+	cfg.MaxTurns = 6
+	s := New(cfg)
+	ctx := WithSpeaker(b.Context(), "bench-speaker")
+	b.ReportAllocs()
+	for b.Loop() {
+		turnCtx, _, ticket := s.Start(ctx)
+		s.Commit(turnCtx, ticket, "какая погода завтра", "завтра ясно и тепло", false)
+	}
+}

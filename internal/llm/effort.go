@@ -86,6 +86,9 @@ func (cache *EffortCache) Save(path string) error {
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -214,10 +217,12 @@ func (c *Client) CompareEfforts(ctx context.Context, system string, trials []Eff
 	probe.Classifier = false
 	probe.Efforts = nil
 	probe.PromptCache = false
+	failedModes := map[string]bool{}
+	var lastErr error
 	for i, trial := range trials {
 		for j := range fastModes {
 			mode := fastModes[(i+j)%len(fastModes)]
-			if slices.Contains(r.Rejected, mode) {
+			if slices.Contains(r.Rejected, mode) || failedModes[mode] {
 				continue
 			}
 			effort := mode
@@ -252,11 +257,15 @@ func (c *Client) CompareEfforts(ctx context.Context, system string, trials []Eff
 			cancel()
 			if errors.Is(err, errEffortUnsupported) && effort != "" {
 				r.Rejected = append(r.Rejected, mode)
-
 				continue
 			}
 			if err != nil {
-				return r, err
+				if ctx.Err() != nil {
+					return r, ctx.Err()
+				}
+				failedModes[mode] = true
+				lastErr = err
+				continue
 			}
 			if c.Classifier {
 				var choice struct {
@@ -274,7 +283,7 @@ func (c *Client) CompareEfforts(ctx context.Context, system string, trials []Eff
 	}
 	medians := map[string]int64{}
 	for mode, samples := range r.Samples {
-		if len(samples) != len(trials) {
+		if failedModes[mode] || len(samples) != len(trials) {
 			continue
 		}
 		ordered := slices.Clone(samples)
@@ -282,7 +291,7 @@ func (c *Client) CompareEfforts(ctx context.Context, system string, trials []Eff
 		medians[mode] = ordered[len(ordered)/2]
 	}
 	if len(medians) == 0 {
-		return r, errors.New("no mode answered all trials correctly")
+		return r, cmp.Or(lastErr, errors.New("no mode answered all trials correctly"))
 	}
 	for _, mode := range r.Rejected {
 		medians[mode] = -1

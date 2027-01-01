@@ -2,7 +2,6 @@ package bridge
 
 import (
 	"context"
-	"encoding/binary"
 	"math/rand/v2"
 
 	"github.com/coder/websocket"
@@ -39,21 +38,28 @@ func (n *Native) pluginSpeech(p *nativeRequest, audio []byte) (bool, error) {
 		id = rand.Uint32() | 1<<31
 	}
 	n.mu.Unlock()
+	writeCtx := n.writeCtx()
 	send := func(msg *server.TServerMessage) error {
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
 		data, err := (wire.Frame{Server: msg, Prefix: []byte("AAPI")}).Marshal()
 		if err != nil {
 			return err
 		}
-		return n.server(p.ctx, websocket.MessageBinary, data)
+		return n.server(writeCtx, websocket.MessageBinary, data)
 	}
 	open := &server.TServerMessage_TEvent{Header: &header.TEventHeader{MessageId: newID(), RefMessageId: p.ttsID, StreamId: new(int64(id))}, Event: &server.TServerMessage_TEvent_TtsSpeak{TtsSpeak: &speak.TTtsSpeak{Format: "audio/opus"}}}
 	if err := send(&server.TServerMessage{Message: &server.TServerMessage_Event{Event: open}}); err != nil {
 		return true, err
 	}
 	for len(audio) > 0 {
+		if err := p.ctx.Err(); err != nil {
+			return true, err
+		}
 		size := min(len(audio), 16<<10)
-		frame := append(binary.BigEndian.AppendUint32(nil, id), audio[:size]...)
-		if err := n.server(p.ctx, websocket.MessageBinary, frame); err != nil {
+		frame := frameAudio(id, audio[:size])
+		if err := n.server(writeCtx, websocket.MessageBinary, frame); err != nil {
 			return true, err
 		}
 		audio = audio[size:]
@@ -62,9 +68,10 @@ func (n *Native) pluginSpeech(p *nativeRequest, audio []byte) (bool, error) {
 	return true, send(&server.TServerMessage{Message: &server.TServerMessage_StreamControl{StreamControl: closeFrame}})
 }
 
-// The final deferred part carries the player directive only after the last
-// speech frame. Never start a previous turn's track after a new input.
-func (n *Native) finishPlaybackLocked(p *nativeRequest) error {
+// takeFinishPlaybackLocked detaches the deferred playback directive under n.mu
+// so the caller can send the WebSocket frame outside n.mu (never holding n.mu
+// across blocking I/O).
+func (n *Native) takeFinishPlaybackLocked(p *nativeRequest) *deferred.TDeferedAliceResponseProto_TBaseResponse {
 	p.afterSpeech = false
 	p.soundSealed = true
 	if n.listenTurn != p || p.canceled || p.ctx.Err() != nil || p.soundDirective == nil {
@@ -72,11 +79,7 @@ func (n *Native) finishPlaybackLocked(p *nativeRequest) error {
 	}
 	base := &deferred.TDeferedAliceResponseProto_TBaseResponse{Directives: []*soundDirective{p.soundDirective}}
 	p.soundDirective = nil
-	if err := n.writeDeferredPart(p, base, "", true); err != nil {
-		return err
-	}
-	n.notify(p, "media.changed")
-	return nil
+	return base
 }
 
 func (n *Native) finishListening(p *nativeRequest) {

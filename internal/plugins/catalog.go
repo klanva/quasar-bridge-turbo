@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	bundled "github.com/skrashevich/quasar-bridge-plugins/plugins"
@@ -37,20 +38,41 @@ type catalogSource interface {
 
 // Catalog serves immutable snapshots. Network calls never hold mu.
 type Catalog struct {
-	ecosystem string
-	bundled   map[string]string // plugin ID to embedded directory, immutable after init
-	github    catalogSource
-	client    *http.Client
-	url, path string
-	initErr   error
-	mu        sync.RWMutex
-	index     CatalogIndex
-	offline   []Card
-	checked   time.Time
-	revoked   map[string]string
+	ecosystem  string
+	bundled    map[string]string // plugin ID to embedded directory, immutable after load
+	github     catalogSource
+	client     *http.Client
+	url, path  string
+	initErr    error
+	lazyRoot   string
+	loadOnce   sync.Once
+	loaded     atomic.Bool
+	revokedGen atomic.Uint64
+	mu         sync.RWMutex
+	index      CatalogIndex
+	offline    []Card
+	checked    time.Time
+	revoked    map[string]string
 }
 
+type bundledCacheKey struct {
+	dir, target, model, gstreamer string
+	shell, audio                  bool
+}
+type bundledCacheEntry struct {
+	source Source
+	err    error
+}
+
+var bundledSourceCache sync.Map // map[bundledCacheKey]bundledCacheEntry
+
 func bundledSource(dir string) (Source, error) {
+	d := deviceForSelect()
+	key := bundledCacheKey{dir: dir, target: d.Target, model: d.Model, gstreamer: d.GStreamer, shell: d.Shell, audio: d.Audio}
+	if cached, ok := bundledSourceCache.Load(key); ok {
+		e := cached.(bundledCacheEntry)
+		return e.source, e.err
+	}
 	data, err := bundled.Scripts.ReadFile(dir + "/plugin.json")
 	if err != nil {
 		return Source{}, err
@@ -59,22 +81,27 @@ func bundledSource(dir string) (Source, error) {
 	if err != nil {
 		return Source{}, err
 	}
-	target, a, err := m.SelectArtifact()
+	target, a, err := m.selectFor(d)
 	if err != nil {
+		bundledSourceCache.Store(key, bundledCacheEntry{err: err})
 		return Source{}, err
 	}
 	if err := copyBundled(dir, a, io.Discard); err != nil {
+		bundledSourceCache.Store(key, bundledCacheEntry{err: err})
 		return Source{}, err
 	}
-	return Source{
+	src := Source{
 		Manifest: m, Raw: data, Target: target, Artifact: a,
 		Pin: Pin{Repository: "builtin/" + m.ID, Tag: "v" + m.Version, ManifestSHA256: digestOf(data)},
-	}, nil
+	}
+	bundledSourceCache.Store(key, bundledCacheEntry{source: src})
+	return src, nil
 }
 
 // IsBundled checks the actual package, including installed snapshots that
 // no longer carry Raw. A GitHub owner can also be named "builtin".
 func (c *Catalog) IsBundled(pkg Package) bool {
+	c.ensureLoaded()
 	dir, ok := c.bundled[pkg.Manifest.ID]
 	if !pkg.Catalog || !ok {
 		return false
@@ -95,21 +122,58 @@ func copyBundled(dir string, a Artifact, w io.Writer) error {
 }
 
 func NewCatalog(root string, gh *GitHub) *Catalog {
-	return newCatalog(root, gh, Yandex)
+	return newCatalog(root, gh, Yandex, false)
 }
-func newCatalog(root string, gh *GitHub, ecosystem string) *Catalog {
+func newCatalog(root string, gh *GitHub, ecosystem string, deferLoad bool) *Catalog {
 	address, configured := os.LookupEnv("QUASAR_PLUGIN_CATALOG_URL")
 	if !configured || address == legacyCatalogURL || address == "https://raw.githubusercontent.com/skrashevich/quasar-bridge/plugin-catalog/catalog.json" {
 		address = DefaultCatalogURL
 	}
-	c := &Catalog{github: gh, url: address, ecosystem: ecosystem}
-	c.initErr = c.init(root)
+	c := &Catalog{github: gh, url: address, ecosystem: ecosystem, lazyRoot: root}
+	if err := c.validateURL(root); err != nil {
+		c.initErr = err
+		c.loaded.Store(true)
+		return c
+	}
+	if !deferLoad {
+		c.ensureLoaded()
+	}
 	return c
 }
 
-func (c *Catalog) init(root string) error {
+func (c *Catalog) validateURL(root string) error {
+	if c.url == "" {
+		return nil
+	}
+	u, err := url.Parse(c.url)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+		return errors.New("QUASAR_PLUGIN_CATALOG_URL must be an HTTPS URL without credentials or query")
+	}
+	c.client = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c.path = filepath.Join(root, "catalog-url-"+digestOf([]byte(c.url))+".json")
+	return nil
+}
+
+// ensureLoaded populates embedded cards and parses the on-disk catalog cache at
+// most once. When 0 plugins are installed, startup defers all flash/SHA-256 work
+// until the panel or a plugin operation accesses the catalog.
+func (c *Catalog) ensureLoaded() {
+	if c.loaded.Load() {
+		return
+	}
+	c.loadOnce.Do(func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err := c.loadContentLocked(); err != nil {
+			c.initErr = err
+		}
+		c.loaded.Store(true)
+	})
+}
+
+func (c *Catalog) loadContentLocked() error {
 	if c.url == "" || c.url == DefaultCatalogURL {
-		c.bundled = make(map[string]string)
+		c.bundled = make(map[string]string, len(bundledDirs))
 		for _, dir := range bundledDirs {
 			demo, err := bundledSource(dir)
 			if err != nil {
@@ -126,17 +190,11 @@ func (c *Catalog) init(root string) error {
 	if c.url == "" {
 		return nil
 	}
-	u, err := url.Parse(c.url)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
-		return errors.New("QUASAR_PLUGIN_CATALOG_URL must be an HTTPS URL without credentials or query")
-	}
-	c.client = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	c.path = filepath.Join(root, "catalog-url-"+digestOf([]byte(c.url))+".json")
 	raw, _, err := localfile.Read(c.path, localfile.NoFollow, MaxCatalogBytes)
 	// Carry forward sequence and revocations when first upgrading. Never put
 	// extended cards into the cache read by older, strict JSON parsers.
 	if errors.Is(err, os.ErrNotExist) && c.IsDefault() {
-		previous := filepath.Join(root, "catalog-url-"+digestOf([]byte(legacyCatalogURL))+".json")
+		previous := filepath.Join(c.lazyRoot, "catalog-url-"+digestOf([]byte(legacyCatalogURL))+".json")
 		raw, _, err = localfile.Read(previous, localfile.NoFollow, MaxCatalogBytes)
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -160,6 +218,7 @@ func (c *Catalog) publish(idx CatalogIndex) {
 	for _, r := range idx.Revocations {
 		c.revoked[r.SHA256] = r.Reason
 	}
+	c.revokedGen.Add(1)
 }
 
 // Keep bundled scripts available offline. An official newer release replaces
@@ -195,6 +254,7 @@ func (c *Catalog) IsDefault() bool { return c.url == DefaultCatalogURL }
 // RefreshDue is a hint to the web panel. Opening the catalog shows the cache
 // first. CLI invocations and Bridge startup never initiate a catalog fetch.
 func (c *Catalog) RefreshDue() bool {
+	c.ensureLoaded()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.url != "" && c.initErr == nil && (time.Since(c.checked) >= 15*time.Minute ||
@@ -202,6 +262,7 @@ func (c *Catalog) RefreshDue() bool {
 }
 
 func (c *Catalog) List() []Card {
+	c.ensureLoaded()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	entries := c.cards()
@@ -213,6 +274,7 @@ func (c *Catalog) List() []Card {
 }
 
 func (c *Catalog) Status() string {
+	c.ensureLoaded()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	switch {
@@ -235,6 +297,7 @@ func (c *Catalog) Revoked(digest string) bool {
 }
 
 func (c *Catalog) RevocationReason(digest string) string {
+	c.ensureLoaded()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	// The path is set only after URL validation. An unreadable or
@@ -246,6 +309,7 @@ func (c *Catalog) RevocationReason(digest string) string {
 }
 
 func (c *Catalog) Refresh(ctx context.Context) error {
+	c.ensureLoaded()
 	if c.initErr != nil || c.url == "" {
 		return c.initErr
 	}
@@ -330,6 +394,7 @@ func (c *Catalog) find(id string) (Card, error) {
 }
 
 func (c *Catalog) Resolve(ctx context.Context, id string) (Source, error) {
+	c.ensureLoaded()
 	c.mu.RLock()
 	card, err := c.find(id)
 	c.mu.RUnlock()
@@ -355,6 +420,7 @@ func (c *Catalog) Resolve(ctx context.Context, id string) (Source, error) {
 }
 
 func (c *Catalog) Check(s Source) error {
+	c.ensureLoaded()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	card, err := c.find(s.Manifest.ID)

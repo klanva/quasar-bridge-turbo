@@ -40,10 +40,13 @@ func compareReasoning(ctx context.Context, cfg config, path string) error {
 			{Prompt: "Придумай короткую шутку про лето"},
 		})
 	}
-	classErr := run(classifier, bridge.DefaultRoutingConfig().Classifier.Prompt, []llm.EffortTrial{
-		{Prompt: "Сочини стих про космос", ExpectedRoute: "llm"},
-		{Prompt: "Какая сегодня погода", ExpectedRoute: "yandex"},
-		{Prompt: "Включи свет в кабинете", ExpectedRoute: "home"},
-	})
+	var classErr error
+	if cfg.Routing.ClassifierEnabled() {
+		classErr = run(classifier, bridge.DefaultRoutingConfig().Classifier.Prompt, []llm.EffortTrial{
+			{Prompt: "Сочини стих про космос", ExpectedRoute: "llm"},
+			{Prompt: "Какая сегодня погода", ExpectedRoute: "yandex"},
+			{Prompt: "Включи свет в кабинете", ExpectedRoute: "home"},
+		})
+	}
 	return errors.Join(dialogueErr, classErr)
 }

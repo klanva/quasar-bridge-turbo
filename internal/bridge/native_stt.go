@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -27,9 +28,11 @@ import (
 	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
 )
 
-// Access to the decoder, queue and stream table is serialized by Native.mu.
-// Unknown streams are private. Only an explicit cloud input opens forwarding.
+// Stream table lookup is serialized by Native.mu; Opus decoding, AGC and
+// preRoll state are serialized by localSpeech.mu so heavy audio decoding never
+// stalls Native.mu on ARM64 speakers.
 type localSpeech struct {
+	mu             sync.Mutex
 	rule           VoiceRule
 	preRoll        []float32
 	waitUntil      time.Time
@@ -48,6 +51,12 @@ type localSpeech struct {
 }
 
 func (s *localSpeech) end() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.endLocked()
+}
+
+func (s *localSpeech) endLocked() {
 	if !s.closed {
 		close(s.pcm)
 		s.closed = true
@@ -57,20 +66,26 @@ func (s *localSpeech) end() {
 }
 
 func (s *localSpeech) push(chunk []byte, eof bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pushLocked(chunk, eof)
+}
+
+func (s *localSpeech) pushLocked(chunk []byte, eof bool) {
 	if s.closed {
 		return
 	}
-	if !s.decode(chunk, eof) {
+	if !s.decodeLocked(chunk, eof) {
 		s.cancel()
-		s.end()
+		s.endLocked()
 		return
 	}
 	if eof {
-		s.end()
+		s.endLocked()
 	}
 }
 
-func (s *localSpeech) decode(chunk []byte, eof bool) bool {
+func (s *localSpeech) decodeLocked(chunk []byte, eof bool) bool {
 	const maxSamples = 30 * 16000
 	s.bytes += len(chunk)
 	if s.bytes > 1<<20 {
@@ -155,7 +170,7 @@ func (n *Native) voiceMessage(ctx context.Context, m *server.TServerMessage) err
 	if err != nil {
 		return err
 	}
-	return n.down(ctx, websocket.MessageBinary, b)
+	return n.downForTurn(ctx, websocket.MessageBinary, b)
 }
 
 func (n *Native) voiceControl(ctx context.Context, f wire.Frame) (bool, error) {
@@ -179,30 +194,37 @@ func (n *Native) voiceControl(ctx context.Context, f wire.Frame) (bool, error) {
 		sc := f.Client.GetStreamControl()
 		key := uint32(sc.GetStreamId())
 		n.mu.Lock()
-		defer n.mu.Unlock()
 		s, ok := n.voiceStreams[key]
-		if s != nil && !s.closed && sc.GetSpotterEnd() != nil && !s.waitUntil.IsZero() {
-			s.skipped = len(s.preRoll)
-			s.preRoll = nil
-			s.waitUntil = time.Time{}
-		}
 		if sc.GetClose() != nil {
 			delete(n.voiceStreams, key)
-			if s != nil && !s.closed {
+		}
+		n.mu.Unlock()
+		if s != nil {
+			s.mu.Lock()
+			if !s.closed && sc.GetSpotterEnd() != nil && !s.waitUntil.IsZero() {
+				s.skipped = len(s.preRoll)
+				s.preRoll = nil
+				s.waitUntil = time.Time{}
+			}
+			if sc.GetClose() != nil && !s.closed {
 				reason := sc.GetClose().GetReason()
 				s.closeReason = reason.String()
 				// The Station can time out waiting for a cloud ASR result.
 				// Let the local recognizer finish audio already delivered
-				// after the wake word. Never flush a cancelled recording.
+				// after the wake word (or buffered speech after waitUntil
+				// elapsed on clients without SpotterEnd). Never flush an
+				// un-elapsed activation pre-roll or cancelled recording.
+				expiredPreRoll := len(s.preRoll) > 0 && !s.waitUntil.IsZero() && !time.Now().Before(s.waitUntil)
 				if reason == stream.TStreamControl_TActionClose_OK ||
-					(reason == stream.TStreamControl_TActionClose_NO_SPEECH && s.samples > 0) {
-					s.push(nil, true)
+					(reason == stream.TStreamControl_TActionClose_NO_SPEECH && (s.samples > 0 || expiredPreRoll)) {
+					s.pushLocked(nil, true)
 				} else {
 					s.problem = "aborted"
 					s.cancel()
-					s.end()
+					s.endLocked()
 				}
 			}
+			s.mu.Unlock()
 		}
 		return !ok || s != nil, nil
 	case "opaque":
@@ -222,14 +244,15 @@ func (n *Native) inputBytes(data []byte) (bool, bool) {
 	}
 	key := binary.BigEndian.Uint32(data)
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	s, ok := n.voiceStreams[key]
+	n.mu.Unlock()
 	if !ok {
 		return false, false
 	}
 	if s == nil {
 		return true, true
 	}
+	// Decode Opus and run AGC outside n.mu so concurrent Native state never stalls.
 	s.push(data[4:], false)
 	return true, false
 }
@@ -286,16 +309,11 @@ func (n *Native) startRecognition(p *nativeRequest, ctx context.Context) error {
 		}
 		raw := strings.TrimSpace(text)
 		text = trimInvocation(raw, p.request.GetSpotterPhrase())
-		n.mu.Lock()
-		s.end()
+		s.mu.Lock()
+		s.endLocked()
 		// A completed stream can still receive late frames. Retain only
 		// its closed marker, not the remaining buffered microphone data.
 		s.pcm = nil
-		n.finishListening(p)
-		if p.canceled || p.ctx.Err() != nil || n.listenTurn != p {
-			n.mu.Unlock()
-			return
-		}
 		if err != nil || ctx.Err() != nil {
 			if s.problem == "" {
 				s.problem = "provider"
@@ -305,12 +323,21 @@ func (n *Native) startRecognition(p *nativeRequest, ctx context.Context) error {
 			}
 			text = ""
 		}
+		samples, skipped, peak, peakAt, energy, closeReason, problem := s.samples, s.skipped, s.peak, s.peakAt, s.energy, s.closeReason, s.problem
+		s.mu.Unlock()
+
+		n.mu.Lock()
+		n.finishListening(p)
+		if p.canceled || p.ctx.Err() != nil || n.listenTurn != p {
+			n.mu.Unlock()
+			return
+		}
 		n.mu.Unlock()
 		slog.Info("native_local_stt", "request", requestTag(p.id), "mode", s.rule.Mode,
-			"samples", s.samples, "skipped", s.skipped, "peak", int(s.peak*32768),
-			"peak_ms", s.peakAt/16, "rms", int(math.Sqrt(s.energy/float64(max(s.samples, 1)))*32768),
-			"close_reason", s.closeReason, "words", len(strings.Fields(text)), "invocation", raw != text,
-			"issue", s.problem, "recognized", text != "", "elapsed_ms", time.Since(start).Milliseconds())
+			"samples", samples, "skipped", skipped, "peak", int(peak*32768),
+			"peak_ms", peakAt/16, "rms", int(math.Sqrt(energy/float64(max(samples, 1)))*32768),
+			"close_reason", closeReason, "words", len(strings.Fields(text)), "invocation", raw != text,
+			"issue", problem, "recognized", text != "", "elapsed_ms", time.Since(start).Milliseconds())
 		result := &asr.TAsrResult{EndOfUtt: new(true), ResponseCode: recognition.EAsrResponseCode_OK.Enum(), Recognition: []*recognition.TAsrRecognition{{Normalized: new(text)}}}
 		if n.voiceEvent(p.ctx, p.id, &server.TServerMessage_TEvent{Event: &server.TServerMessage_TEvent_AsrResult{AsrResult: result}}) != nil {
 			return

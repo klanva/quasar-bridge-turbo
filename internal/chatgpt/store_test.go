@@ -473,6 +473,95 @@ func TestExchangeRetriesResponseHeaderTimeout(t *testing.T) {
 	}
 }
 
+func TestRefreshRejectedConcurrentRotationAndAccountBoundary(t *testing.T) {
+	var refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"rotated-once","refresh_token":"rotated-ref","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer server.Close()
+
+	s := fixtureStore(t)
+	s.tokenURL = server.URL
+	c := activeCredentials()
+	saveFixture(t, s, c)
+
+	// Warm the cache with access-secret.
+	tok, err := s.Token(t.Context())
+	if err != nil || tok != "access-secret" {
+		t.Fatalf("warm Token: tok=%q err=%v", tok, err)
+	}
+
+	// First 401 caller refreshes access-secret -> rotated-once.
+	tok1, err := s.RefreshRejected(t.Context(), "access-secret")
+	if err != nil || tok1 != "rotated-once" {
+		t.Fatalf("first RefreshRejected: tok=%q err=%v", tok1, err)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("refreshes=%d, want 1", refreshes.Load())
+	}
+
+	// Concurrent second 401 caller with the same old access-secret receives
+	// the freshly rotated token instead of failing with "credentials changed".
+	tok2, err := s.RefreshRejected(t.Context(), "access-secret")
+	if err != nil || tok2 != "rotated-once" {
+		t.Fatalf("concurrent RefreshRejected: tok=%q err=%v", tok2, err)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("expected no duplicate refresh, got %d", refreshes.Load())
+	}
+
+	// If another account replaced credentials on disk while cached entry held
+	// subject-fixture, RefreshRejected must refuse cross-account token reuse.
+	other := activeCredentials()
+	other.Subject = "different-subject"
+	other.AccessToken = "other-account-token"
+	if err := s.saveFile(other); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.RefreshRejected(t.Context(), "rotated-once"); err == nil || got != "" {
+		t.Fatalf("cross-account RefreshRejected succeeded unexpectedly: tok=%q err=%v", got, err)
+	}
+}
+
+func TestTokenCacheNoThrashAcrossTwoMinuteWindow(t *testing.T) {
+	var refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"fresh-access","refresh_token":"fresh-refresh","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer server.Close()
+
+	s := fixtureStore(t)
+	s.tokenURL = server.URL
+	c := activeCredentials()
+	c.ExpiresAt = time.Now().Add(90 * time.Second)
+	saveFixture(t, s, c)
+
+	// Populate cache via initial Token call (90s > 1m refresh threshold).
+	tok, err := s.Token(t.Context())
+	if err != nil || tok != "access-secret" {
+		t.Fatalf("initial Token(90s): tok=%q err=%v", tok, err)
+	}
+	// Subsequent calls inside the 2m..1m window must hit cache (no sync lock thrash)
+	// and trigger at most 1 background refresh to fresh-access.
+	for range 5 {
+		got, err := s.Token(t.Context())
+		if err != nil || (got != "access-secret" && got != "fresh-access") {
+			t.Fatalf("Token in 90s window: got=%q err=%v", got, err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && refreshes.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("refreshes=%d, want 1", refreshes.Load())
+	}
+}
+
 func BenchmarkStoreTokenCached(b *testing.B) {
 	s := &Store{Path: filepath.Join(b.TempDir(), "private", "chatgpt.json")}
 	if err := s.save(activeCredentials()); err != nil {

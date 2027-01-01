@@ -420,7 +420,7 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		if ctx.Value(probeKey{}) == true || c.Classifier || (path == "/responses" && (c.PromptCache || ctx.Value(simpleRequestKey{}) == true)) {
+		if ctx.Value(probeKey{}) == true || c.Classifier || (path == "/responses" && (c.PromptCache || c.PromptCacheKey != "" || ctx.Value(simpleRequestKey{}) == true || len(c.HostedTools) > 0)) {
 			if rejected := rejectedOptimization(resp); rejected != nil {
 				return nil, rejected
 			}

@@ -175,5 +175,5 @@ func (n *Native) pushSound(ctx context.Context, r sound.Request) error {
 	if err != nil {
 		return err
 	}
-	return n.down(ctx, websocket.MessageBinary, b)
+	return n.downForTurn(ctx, websocket.MessageBinary, b)
 }

@@ -129,10 +129,12 @@ func TestTuneBridgeConfigPreservesUserModelAndCredentials(t *testing.T) {
 		cfg.DialogueContext.TTLSeconds != 3600 ||
 		cfg.DialogueContext.MaxTurns != 40 ||
 		cfg.DialogueContext.MaxChars != 16384 ||
+		!cfg.LLMPromptCache ||
+		cfg.ListenAfterReply ||
 		len(cfg.Routing.Rules) != 7 ||
 		!strings.Contains(cfg.LLMSystemPrompt, "Город по умолчанию — Москва.") {
-		t.Fatalf("turbo defaults not applied: enabled=%v ttl=%d max_turns=%d max_chars=%d rules=%d prompt=%q",
-			cfg.DialogueContext.Enabled, cfg.DialogueContext.TTLSeconds, cfg.DialogueContext.MaxTurns, cfg.DialogueContext.MaxChars, len(cfg.Routing.Rules), cfg.LLMSystemPrompt)
+		t.Fatalf("turbo defaults not applied: enabled=%v ttl=%d max_turns=%d max_chars=%d prompt_cache=%v listen_after_reply=%v rules=%d prompt=%q",
+			cfg.DialogueContext.Enabled, cfg.DialogueContext.TTLSeconds, cfg.DialogueContext.MaxTurns, cfg.DialogueContext.MaxChars, cfg.LLMPromptCache, cfg.ListenAfterReply, len(cfg.Routing.Rules), cfg.LLMSystemPrompt)
 	}
 }
 

@@ -90,6 +90,7 @@ type Proxy struct {
 	Journal       *journal.Writer
 	Subscriptions *SubscriptionMonitor
 	Upstream      string
+	HTTPClient    *http.Client // Optional custom HTTP client/transport for upstream WebSocket dial.
 	Observer      func(direction string, kind websocket.MessageType, data []byte)
 	FrameObserver func(direction string, kind websocket.MessageType, data []byte, frame wire.Frame)
 	NewSession    func(context.Context, Sender, Sender) Session
@@ -111,6 +112,9 @@ func (p *Proxy) sharedAudioCaches() (*opusPrimerCache, *ttsAudioCache) {
 }
 
 func (p *Proxy) upstreamHTTPClient() *http.Client {
+	if p.HTTPClient != nil {
+		return p.HTTPClient
+	}
 	p.httpOnce.Do(func() {
 		dialer := &net.Dialer{
 			Timeout:       6 * time.Second,
@@ -176,6 +180,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.Voice != nil && p.NewSession != nil {
 		var changed <-chan struct{}
 		policy, changed = p.Voice()
+		policy = policy.Prepare()
 		go func() {
 			select {
 			case <-changed:

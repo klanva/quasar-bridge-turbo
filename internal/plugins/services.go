@@ -23,18 +23,29 @@ type ServiceOptions struct {
 	Disabled bool
 	Config   any // Optional compatibility settings from the host, never its entire config.
 }
+type serviceToolEntry struct {
+	digest     string
+	needsPlay  bool
+	tools      []llm.Tool
+}
+
 type servicePool struct {
-	outputs     platform.Players
-	engine      *bridge.Engine
-	listen      bool
-	players     []*service
-	background  bool
-	subscribers atomic.Pointer[[]*service]
-	sequence    atomic.Uint64
-	mu          sync.RWMutex
-	current     map[string]*service
-	options     map[string]ServiceOptions
-	closed      bool
+	outputs      platform.Players
+	engine       *bridge.Engine
+	listen       bool
+	players      []*service
+	background   bool
+	hasMedia     atomic.Bool
+	hasProviders atomic.Bool
+	hasTTS       atomic.Bool
+	hasTools     atomic.Bool
+	subscribers  atomic.Pointer[[]*service]
+	sequence     atomic.Uint64
+	mu           sync.RWMutex
+	current      map[string]*service
+	toolEntries  []serviceToolEntry
+	options      map[string]ServiceOptions
+	closed       bool
 }
 type service struct {
 	ready              atomic.Pointer[atomic.Int32]
@@ -42,7 +53,9 @@ type service struct {
 	store              *Store
 	events             chan Request
 	started            bool
-	mediaState         string // serialized by lock
+	mediaState         string         // serialized by lock
+	lastStatus         map[string]any // serialized by lock
+	lastStatusAt       time.Time      // serialized by lock
 	output             *sound.Output
 	track              *sound.Track
 	paused             bool
@@ -99,24 +112,83 @@ func (s *Store) SyncServices(base bridge.RoutingConfig, opts map[string]ServiceO
 	}
 	shutdownServices(old)
 	p.players = nil
+	hasProviders := false
+	hasTTS := false
 	for _, i := range s.state.Installed {
-		if r := next[i.Package.Manifest.ID]; r != nil && i.Package.Manifest.Media {
-			p.players = append(p.players, r)
+		if r := next[i.Package.Manifest.ID]; r != nil {
+			if i.Package.Manifest.Media {
+				p.players = append(p.players, r)
+			}
+			if len(i.Providers) > 0 {
+				hasProviders = true
+				if slices.Contains(i.Providers, "tts") {
+					hasTTS = true
+				}
+			}
 		}
 	}
 	p.current = next
+	p.toolEntries = buildServiceToolEntries(next)
+	p.hasMedia.Store(len(p.players) > 0)
+	p.hasProviders.Store(hasProviders)
+	p.hasTTS.Store(hasTTS)
+	p.hasTools.Store(len(p.toolEntries) > 0)
 	s.backgroundLocked()
 	p.mu.Unlock()
 }
+
+func buildServiceToolEntries(current map[string]*service) []serviceToolEntry {
+	if len(current) == 0 {
+		return nil
+	}
+	var entries []serviceToolEntry
+	for _, id := range slices.Sorted(maps.Keys(current)) {
+		i := current[id].item
+		var tools []llm.Tool
+		for _, key := range slices.Sorted(maps.Keys(i.Package.Manifest.Actions)) {
+			a := i.Package.Manifest.Actions[key]
+			if a.Tool == "" || slices.Contains(i.DisabledTools, key) {
+				continue
+			}
+			props := map[string]any{}
+			required := []string{}
+			for _, name := range slices.Sorted(maps.Keys(a.Parameters)) {
+				props[name] = a.Parameters[name].schema()
+				required = append(required, name)
+			}
+			tools = append(tools, llm.Tool{Type: "function", Function: llm.Function{Name: toolName(id, key), Description: a.Tool, Parameters: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}}})
+		}
+		if len(tools) > 0 {
+			entries = append(entries, serviceToolEntry{
+				digest:    i.Package.Artifact.SHA256,
+				needsPlay: i.Package.Manifest.Media || i.Package.Manifest.Playback,
+				tools:     tools,
+			})
+		}
+	}
+	return entries
+}
+
+// HasMedia reports whether any media player service is active (lock-free).
+func (s *Store) HasMedia() bool { return s != nil && s.services.hasMedia.Load() }
+
+// HasProviders reports whether any extension provider (LLM/memory/STT/TTS/classifier) is active (lock-free).
+func (s *Store) HasProviders() bool { return s != nil && s.services.hasProviders.Load() }
+
 func (s *Store) CloseServices() {
 	p := &s.services
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
+	p.hasMedia.Store(false)
+	p.hasProviders.Store(false)
+	p.hasTTS.Store(false)
+	p.hasTools.Store(false)
 	p.subscribers.Store(nil)
 	shutdownServices(p.current)
 	p.current = nil
 	p.players = nil
+	p.toolEntries = nil
 }
 
 func shutdownServices(items map[string]*service) {
@@ -213,6 +285,7 @@ func (r *service) callLocked(ctx context.Context, req Request) (Response, error)
 			r.clearTrack()
 			r.child.close(false)
 			r.child = nil
+			r.lastStatus = nil
 			r.failure = "Служба завершилась."
 		default:
 		}
@@ -224,9 +297,15 @@ func (r *service) callLocked(ctx context.Context, req Request) (Response, error)
 		if r.child == nil {
 			return Response{}, errUnavailable
 		}
-		status, err := r.send(ctx, Request{Method: "status"})
-		if err != nil || !supportsMedia(status.Status, req) || r.child == nil {
-			return Response{}, errUnavailable
+		if req.skipStatusCheck && r.lastStatus != nil && time.Since(r.lastStatusAt) < 2*time.Second {
+			if !supportsMedia(r.lastStatus, req) {
+				return Response{}, errUnavailable
+			}
+		} else {
+			status, err := r.send(ctx, Request{Method: "status"})
+			if err != nil || !supportsMedia(status.Status, req) || r.child == nil {
+				return Response{}, errUnavailable
+			}
 		}
 	}
 	if r.child == nil {
@@ -286,6 +365,7 @@ func (r *service) send(ctx context.Context, req Request) (Response, error) {
 		r.clearTrack()
 		r.child.close(true)
 		r.child = nil
+		r.lastStatus = nil
 		r.failure = "Служба не ответила или вернула неверные данные."
 		if errors.Is(transport.Err(), context.DeadlineExceeded) {
 			r.failure = "Служба не ответила вовремя. Запустите её снова."
@@ -317,6 +397,7 @@ func (r *service) send(ctx context.Context, req Request) (Response, error) {
 		r.clearTrack()
 		r.child.close(false)
 		r.child = nil
+		r.lastStatus = nil
 		if err != nil {
 			r.failure = err.Error()
 		}
@@ -348,6 +429,10 @@ func (r *service) send(ctx context.Context, req Request) (Response, error) {
 		r.updatePlayback(req, &res, err, time.Now())
 	}
 	if err == nil {
+		if m.Media && res.Status != nil {
+			r.lastStatus = res.Status
+			r.lastStatusAt = time.Now()
+		}
 		if m.Media && (req.Method == "status" || req.Method == "stop" || res.Status["connected"] != nil) {
 			r.observe(ctx, req, res.Status)
 		}
@@ -429,27 +514,21 @@ func (p PlatformTools) Call(ctx context.Context, name, raw string) (any, error) 
 func (s *Store) Definitions() []llm.Tool { return s.definitions(true) }
 func (s *Store) definitions(player bool) []llm.Tool {
 	p := &s.services
+	if !p.hasTools.Load() {
+		return nil
+	}
 	p.mu.RLock()
-	defer p.mu.RUnlock()
+	entries := p.toolEntries
+	p.mu.RUnlock()
+	if len(entries) == 0 {
+		return nil
+	}
 	var result []llm.Tool
-	for _, id := range slices.Sorted(maps.Keys(p.current)) {
-		i := p.current[id].item
-		if !player && (i.Package.Manifest.Media || i.Package.Manifest.Playback) || s.Catalog.Revoked(i.Package.Artifact.SHA256) {
+	for _, entry := range entries {
+		if (!player && entry.needsPlay) || s.Catalog.Revoked(entry.digest) {
 			continue
 		}
-		for _, key := range slices.Sorted(maps.Keys(i.Package.Manifest.Actions)) {
-			a := i.Package.Manifest.Actions[key]
-			if a.Tool == "" || slices.Contains(i.DisabledTools, key) {
-				continue
-			}
-			props := map[string]any{}
-			required := []string{}
-			for _, name := range slices.Sorted(maps.Keys(a.Parameters)) {
-				props[name] = a.Parameters[name].schema()
-				required = append(required, name)
-			}
-			result = append(result, llm.Tool{Type: "function", Function: llm.Function{Name: toolName(id, key), Description: a.Tool, Parameters: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}}})
-		}
+		result = append(result, entry.tools...)
 	}
 	return result
 }

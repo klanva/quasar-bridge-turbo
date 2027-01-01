@@ -120,11 +120,16 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	seen := make(map[string]bool, len(entries))
 	for _, item := range entries {
 		id := item.ID
+		visible := true
 		if c.API == "chatgpt" {
-			if item.Visibility != "list" {
-				continue
-			}
 			id = item.Slug
+			visible = item.Visibility == "list"
+		}
+		if !visible {
+			if c.Efforts != nil && len(item.Supported) > 0 && validModelID(id) {
+				c.rememberCatalog(id, parseSupportedReasoningLevels(item.Supported))
+			}
+			continue
 		}
 		if !validModelID(id) {
 			return nil, errors.New("LLM model catalog contains an invalid model ID")
@@ -134,18 +139,7 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 		}
 		seen[id] = true
 		if c.Efforts != nil && len(item.Supported) > 0 {
-			var entries []struct {
-				Effort string `json:"effort"`
-			}
-			var levels []string
-			if json.Unmarshal(item.Supported, &entries) == nil {
-				for _, level := range entries {
-					levels = append(levels, level.Effort)
-				}
-			} else if json.Unmarshal(item.Supported, &levels) != nil {
-				levels = nil
-			}
-			c.rememberCatalog(id, levels)
+			c.rememberCatalog(id, parseSupportedReasoningLevels(item.Supported))
 		}
 		models = append(models, Model{ID: id, Name: cmp.Or(item.Name, item.DisplayName, id)})
 	}
@@ -153,6 +147,26 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 		return nil, errors.New("LLM provider returned no available models")
 	}
 	return models, nil
+}
+
+func parseSupportedReasoningLevels(raw jsontext.Value) []string {
+	var structured []struct {
+		Effort string `json:"effort"`
+	}
+	if json.Unmarshal(raw, &structured) == nil {
+		levels := make([]string, 0, len(structured))
+		for _, level := range structured {
+			if level.Effort != "" {
+				levels = append(levels, level.Effort)
+			}
+		}
+		return levels
+	}
+	var levels []string
+	if json.Unmarshal(raw, &levels) == nil {
+		return levels
+	}
+	return nil
 }
 
 // IDs are also written as the first TSV field by the CLI and consumed by the

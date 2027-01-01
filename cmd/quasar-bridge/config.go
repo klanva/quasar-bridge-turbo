@@ -91,6 +91,14 @@ func readConfig(path string) (config, error) {
 	return readConfigForCommand(path, false)
 }
 
+func readConfigCompiled(path string) (config, *bridge.RoutingPolicy, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return config{}, nil, errors.New("cannot read configuration file")
+	}
+	return parseConfigCompiled(raw, false)
+}
+
 // Discovery and sign-in run before the installer has selected a model. Every
 // other setting still receives the same validation as the running service.
 func readConfigForCommand(path string, modelOptional bool) (config, error) {
@@ -104,14 +112,20 @@ func readConfigForStartup(path string, modelOptional, skipRuntimeValidation bool
 	if err != nil {
 		return config{}, errors.New("cannot read configuration file")
 	}
-	return parseConfigWithOptions(raw, modelOptional, skipRuntimeValidation)
+	cfg, _, err := parseConfigWithOptions(raw, modelOptional, skipRuntimeValidation)
+	return cfg, err
 }
 
 func parseConfig(raw []byte, modelOptional bool) (config, error) {
+	cfg, _, err := parseConfigWithOptions(raw, modelOptional, false)
+	return cfg, err
+}
+
+func parseConfigCompiled(raw []byte, modelOptional bool) (config, *bridge.RoutingPolicy, error) {
 	return parseConfigWithOptions(raw, modelOptional, false)
 }
 
-func parseConfigWithOptions(raw []byte, modelOptional, skipRuntimeValidation bool) (config, error) {
+func parseConfigWithOptions(raw []byte, modelOptional, skipRuntimeValidation bool) (config, *bridge.RoutingPolicy, error) {
 	cfg := config{Diagnostics: diagnosticsConfig{Port: 2704}, DialogueContext: dialogue.DefaultConfig(), Routing: bridge.DefaultRoutingConfig(), ConversationLog: journal.DefaultConfig(), AssistantTools: assistant.DefaultConfig(), LocalProgress: progressConfig{AfterMS: 2000, IntervalMS: 4000}, LLMAPI: "chat_completions", LLMMaxOutputTokens: 4096, ListenAfterReply: true, LLMStripPrefixes: bridge.DefaultStripPrefixes(), LLMTTSMarkup: true}
 	// Pick defaults before overlaying the user's routes. Never rewrite explicit
 	// Alice rules into permission to send commands to another vendor.
@@ -130,10 +144,10 @@ func parseConfigWithOptions(raw []byte, modelOptional, skipRuntimeValidation boo
 		}
 	}
 	if json.Unmarshal(raw, &cfg, json.RejectUnknownMembers(true)) != nil {
-		return cfg, errors.New("invalid configuration JSON")
+		return cfg, nil, errors.New("invalid configuration JSON")
 	}
 	if cfg.Platforms.Ecosystem != "" && !plugins.ValidEcosystem(cfg.Platforms.Ecosystem) {
-		return cfg, errors.New("invalid platforms.ecosystem")
+		return cfg, nil, errors.New("invalid platforms.ecosystem")
 	}
 	if len(cfg.Routing.Commands) == 0 {
 		cfg.Routing.Commands = nil
@@ -165,7 +179,7 @@ func parseConfigWithOptions(raw []byte, modelOptional, skipRuntimeValidation boo
 		// Replace the complete map: {} also clears parameters from config.json.
 		cfg.LLMChatParameters = nil
 		if !strings.HasPrefix(strings.TrimSpace(value), "{") || json.Unmarshal([]byte(value), &cfg.LLMChatParameters) != nil {
-			return cfg, errors.New("QUASAR_LLM_CHAT_PARAMETERS must be a JSON object")
+			return cfg, nil, errors.New("QUASAR_LLM_CHAT_PARAMETERS must be a JSON object")
 		}
 	}
 	if value, ok := os.LookupEnv("QUASAR_ALLOWED_IPS"); ok {
@@ -192,19 +206,19 @@ func parseConfigWithOptions(raw []byte, modelOptional, skipRuntimeValidation boo
 		cfg.LLMAPI = "chat_completions"
 	}
 	if cfg.LLMAPI != "chat_completions" && cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" {
-		return cfg, errors.New("llm_api must be chat_completions, responses or chatgpt")
+		return cfg, nil, errors.New("llm_api must be chat_completions, responses or chatgpt")
 	}
 	if cfg.LLMAPI == "chatgpt" {
 		if cfg.LLMBaseURL == "" {
 			cfg.LLMBaseURL = "https://api.openai.com/v1"
 		}
 		if strings.TrimRight(cfg.LLMBaseURL, "/") != "https://api.openai.com/v1" {
-			return cfg, errors.New("chatgpt requires llm_base_url https://api.openai.com/v1")
+			return cfg, nil, errors.New("chatgpt requires llm_base_url https://api.openai.com/v1")
 		}
 		if cfg.LLMChatGPTAuthFile == "" {
 			path, err := chatgpt.DefaultPath()
 			if err != nil {
-				return cfg, err
+				return cfg, nil, err
 			}
 			cfg.LLMChatGPTAuthFile = path
 		}
@@ -213,99 +227,101 @@ func parseConfigWithOptions(raw []byte, modelOptional, skipRuntimeValidation boo
 		cfg.LLMChatParameters = nil
 	} else {
 		if cfg.LLMAPI != "chat_completions" {
-			return cfg, errors.New("llm_chat_parameters requires llm_api chat_completions")
+			return cfg, nil, errors.New("llm_chat_parameters requires llm_api chat_completions")
 		}
 		if err := llm.ValidateChatParameters(cfg.LLMChatParameters); err != nil {
-			return cfg, err
+			return cfg, nil, err
 		}
 	}
 	if cfg.LLMMaxOutputTokens <= 0 {
-		return cfg, errors.New("llm_max_output_tokens must be positive")
+		return cfg, nil, errors.New("llm_max_output_tokens must be positive")
 	}
 	if cfg.LLMReasoningEffort != "" {
 		if cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" {
-			return cfg, errors.New("llm_reasoning_effort requires llm_api responses or chatgpt")
+			return cfg, nil, errors.New("llm_reasoning_effort requires llm_api responses or chatgpt")
 		}
 		if !slices.Contains([]string{"auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"}, cfg.LLMReasoningEffort) {
-			return cfg, errors.New("invalid llm_reasoning_effort")
+			return cfg, nil, errors.New("invalid llm_reasoning_effort")
 		}
 	}
 	if len(cfg.LLMHostedTools) == 0 {
 		cfg.LLMHostedTools = nil
 	} else {
 		if cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" {
-			return cfg, errors.New("llm_hosted_tools requires llm_api responses or chatgpt")
+			return cfg, nil, errors.New("llm_hosted_tools requires llm_api responses or chatgpt")
 		}
 		seen := make(map[string]bool, len(cfg.LLMHostedTools))
 		for _, name := range cfg.LLMHostedTools {
 			if cfg.LLMAPI == "chatgpt" && name != "web_search" {
-				return cfg, errors.New("chatgpt llm_hosted_tools supports only web_search")
+				return cfg, nil, errors.New("chatgpt llm_hosted_tools supports only web_search")
 			}
 			if name != "web_search" && name != "code_interpreter" {
-				return cfg, errors.New("llm_hosted_tools supports web_search and code_interpreter")
+				return cfg, nil, errors.New("llm_hosted_tools supports web_search and code_interpreter")
 			}
 			if seen[name] {
-				return cfg, errors.New("duplicate llm_hosted_tools entry")
+				return cfg, nil, errors.New("duplicate llm_hosted_tools entry")
 			}
 			seen[name] = true
 		}
 	}
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
-		return cfg, errors.New("listen must include host and port")
+		return cfg, nil, errors.New("listen must include host and port")
 	}
 	if cfg.Mode != "observe" && cfg.Mode != "hybrid" {
-		return cfg, errors.New("mode must be observe or hybrid")
+		return cfg, nil, errors.New("mode must be observe or hybrid")
 	}
 	if !cfg.aliceEnabled() && cfg.Mode != "hybrid" {
-		return cfg, errors.New("platforms.alice.enabled=false requires hybrid mode")
+		return cfg, nil, errors.New("platforms.alice.enabled=false requires hybrid mode")
 	}
 	if cfg.aliceEnabled() && !validEndpoint(cfg.Upstream, "ws", "wss") {
-		return cfg, errors.New("invalid upstream URL")
+		return cfg, nil, errors.New("invalid upstream URL")
 	}
 	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
-		return cfg, errors.New("TLS certificate and key must be set together")
+		return cfg, nil, errors.New("TLS certificate and key must be set together")
 	}
 	for _, ip := range cfg.AllowedIPs {
 		if _, err := netip.ParseAddr(ip); err != nil {
-			return cfg, errors.New("allowed_ips must contain IP addresses")
+			return cfg, nil, errors.New("allowed_ips must contain IP addresses")
 		}
 	}
 	if cfg.LLMBaseURL != "" && !validEndpoint(cfg.LLMBaseURL, "http", "https") {
-		return cfg, errors.New("invalid LLM URL")
+		return cfg, nil, errors.New("invalid LLM URL")
 	}
 	if cfg.Mode == "hybrid" {
 		if cfg.LLMBaseURL == "" || (!modelOptional && cfg.LLMModel == "") {
-			return cfg, errors.New("hybrid mode requires LLM URL and model")
+			return cfg, nil, errors.New("hybrid mode requires LLM URL and model")
 		}
 		if endpoint := os.Getenv("QUASAR_HOME_MCP_URL"); endpoint != "" && !validEndpoint(endpoint, "http", "https") {
-			return cfg, errors.New("invalid QUASAR_HOME_MCP_URL")
+			return cfg, nil, errors.New("invalid QUASAR_HOME_MCP_URL")
 		}
 	}
 	if cfg.LocalProgress.AfterMS < 100 || cfg.LocalProgress.AfterMS > 10000 || cfg.LocalProgress.IntervalMS < 1000 || cfg.LocalProgress.IntervalMS > 10000 {
-		return cfg, errors.New("invalid local_progress timing")
+		return cfg, nil, errors.New("invalid local_progress timing")
 	}
 	if cfg.Diagnostics.Port < 1 || cfg.Diagnostics.Port > 65535 {
-		return cfg, errors.New("diagnostics.port must be in 1..65535")
+		return cfg, nil, errors.New("diagnostics.port must be in 1..65535")
 	}
 	if err := cfg.DialogueContext.Validate(); err != nil {
-		return cfg, err
+		return cfg, nil, err
 	}
 	if err := cfg.AssistantTools.Validate(); err != nil {
-		return cfg, err
+		return cfg, nil, err
 	}
 	if err := cfg.ConversationLog.Validate(); err != nil {
-		return cfg, err
+		return cfg, nil, err
 	}
 	cfg.AirPlay.defaults()
 	if err := cfg.AirPlay.validate(); err != nil {
-		return cfg, err
+		return cfg, nil, err
 	}
 	if !skipRuntimeValidation {
-		if _, err := bridge.CompileRouting(cfg.Routing); err != nil {
-			return cfg, err
+		policy, err := bridge.CompileRouting(cfg.Routing)
+		if err != nil {
+			return cfg, nil, err
 		}
+		return cfg, policy, nil
 	}
-	return cfg, nil
+	return cfg, nil, nil
 }
 func validEndpoint(raw string, schemes ...string) bool {
 	u, err := url.Parse(raw)

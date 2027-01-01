@@ -262,11 +262,11 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	} else if !structured && c.TextVerbosity != "" {
 		request.Text = &responsesText{Verbosity: c.TextVerbosity}
 	}
-	cache := c.PromptCache && c.PromptCacheKey == "" && !structured
-	if cache {
+	if len(tools) > 1 {
 		tools = slices.Clone(tools)
 		slices.SortStableFunc(tools, func(a, b Tool) int { return strings.Compare(a.Function.Name, b.Function.Name) })
 	}
+	cache := c.PromptCache && c.PromptCacheKey == "" && !structured
 	var definitions []any
 	if len(tools) > 0 {
 		if subscription {
@@ -339,23 +339,26 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 		}
 		request.PromptCacheKey = key
 	}
+	cacheRetryable := request.PromptCacheKey != ""
 	for {
 		logEffort(ctx, model, effort, source, c.Classifier, auto, request.PromptCacheKey != "")
 		msg, err := c.postResponses(ctx, &request, streamResponses)
 		switch {
-		case cache && errors.Is(err, errCacheUnsupported):
-			cache = false
+		case cacheRetryable && errors.Is(err, errCacheUnsupported):
+			cacheRetryable = false
 			request.PromptCacheKey = ""
 			slog.Info("llm_optional_parameter_rejected", "param", "prompt_cache_key")
-		case (auto || c.Classifier) && effort != "" && errors.Is(err, errEffortUnsupported):
-			c.recordEffort(model, effort, -1)
+		case (auto || c.Classifier || includeHosted) && effort != "" && errors.Is(err, errEffortUnsupported):
+			if !includeHosted {
+				c.recordEffort(model, effort, -1)
+			}
 			effort, source = "", "rejected"
 			auto = false
 			request.Reasoning = nil
 			if len(tools) > 0 {
 				request.Include = includeEncryptedReasoning
 			}
-			slog.Info("llm_optional_parameter_rejected", "param", "reasoning.effort")
+			slog.Info("llm_optional_parameter_rejected", "param", "reasoning.effort", "hosted_tools", includeHosted)
 		case err != nil:
 			return Message{}, err
 		default:

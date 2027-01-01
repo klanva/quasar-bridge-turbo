@@ -61,13 +61,16 @@ func (r *service) observe(ctx context.Context, req Request, status map[string]an
 }
 
 func (s *Store) Media(ctx context.Context, action string) (bridge.MediaAction, bool) {
-	req := Request{Method: "media", Args: map[string]any{"action": action}}
+	if !s.HasMedia() {
+		return bridge.MediaAction{}, false
+	}
+	req := Request{Method: "media", Args: map[string]any{"action": action}, skipStatusCheck: true}
 	if raw, ok := strings.CutPrefix(action, "volume:"); ok {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 0 || n > 100 {
 			return bridge.MediaAction{}, false
 		}
-		req = Request{Method: "volume", Args: map[string]any{"volume": float64(n)}}
+		req = Request{Method: "volume", Args: map[string]any{"volume": float64(n)}, skipStatusCheck: true}
 	}
 	p := &s.services
 	p.mu.RLock()

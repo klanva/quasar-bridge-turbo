@@ -62,3 +62,16 @@ func TestChatGPTCredentialsChangeRequiresRestart(t *testing.T) {
 		t.Fatalf("changed account silently reloaded: %v", err)
 	}
 }
+
+func TestNewLLMClientPromptCacheKeyRespectsOptOut(t *testing.T) {
+	for _, api := range []string{"chatgpt", "responses"} {
+		off := newLLMClient(config{LLMAPI: api, LLMPromptCache: false}, "k")
+		if off.PromptCacheKey != "" || off.PromptCache {
+			t.Fatalf("%s with LLMPromptCache=false got PromptCache=%v PromptCacheKey=%q", api, off.PromptCache, off.PromptCacheKey)
+		}
+		on := newLLMClient(config{LLMAPI: api, LLMPromptCache: true}, "k")
+		if on.PromptCacheKey == "" || !on.PromptCache {
+			t.Fatalf("%s with LLMPromptCache=true got PromptCache=%v PromptCacheKey=%q", api, on.PromptCache, on.PromptCacheKey)
+		}
+	}
+}

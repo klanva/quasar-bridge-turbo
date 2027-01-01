@@ -19,9 +19,10 @@ import (
 // Services share one private, sequential JSON stream across requests. A
 // timeout invalidates that stream, so late replies cannot satisfy a new call.
 type Request struct {
-	Commands   map[string]string `json:"commands,omitempty"`
-	callback   *sound.Track
-	pcm        []byte
+	Commands        map[string]string `json:"commands,omitempty"`
+	callback        *sound.Track
+	pcm             []byte
+	skipStatusCheck bool
 	SessionID  string                `json:"session_id,omitempty"`
 	Language   string                `json:"language,omitempty"`
 	Format     string                `json:"format,omitempty"`
@@ -93,6 +94,21 @@ func launchWithRoot(path, dir, settings string, shell bool, root string, cleanup
 		return nil, err
 	}
 	defer out.Close()
+	var audio *os.File
+	var conn net.Conn
+	started := false
+	defer func() {
+		if !started {
+			if conn != nil {
+				conn.Close()
+			}
+			if audio != nil {
+				audio.Close()
+			}
+			read.Close()
+			send.Close()
+		}
+	}()
 	cmd := exec.Command(path)
 	if shell {
 		cmd = exec.Command("/bin/sh", path)
@@ -109,12 +125,9 @@ func launchWithRoot(path, dir, settings string, shell bool, root string, cleanup
 		}
 	}
 	configurePluginProc(cmd)
-	var audio *os.File
 	if stt {
 		stream, writer, err := os.Pipe()
 		if err != nil {
-			read.Close()
-			send.Close()
 			return nil, err
 		}
 		defer stream.Close()
@@ -122,13 +135,10 @@ func launchWithRoot(path, dir, settings string, shell bool, root string, cleanup
 		cmd.ExtraFiles = []*os.File{stream}
 		cmd.Env = append(cmd.Env, "QUASAR_PLUGIN_STT_FD=3")
 	}
-	var conn net.Conn
 	if adapter {
 		var peer *os.File
 		conn, peer, err = platformSocket(cmd)
 		if err != nil {
-			read.Close()
-			send.Close()
 			return nil, err
 		}
 		defer peer.Close()
@@ -136,8 +146,6 @@ func launchWithRoot(path, dir, settings string, shell bool, root string, cleanup
 	if media != nil {
 		closePlayer, err := media.startOutput(cmd)
 		if err != nil {
-			read.Close()
-			send.Close()
 			return nil, err
 		}
 		defer func() {
@@ -154,16 +162,9 @@ func launchWithRoot(path, dir, settings string, shell bool, root string, cleanup
 		}
 	}
 	if err := cmd.Start(); err != nil {
-		if conn != nil {
-			conn.Close()
-		}
-		if audio != nil {
-			audio.Close()
-		}
-		read.Close()
-		send.Close()
 		return nil, err
 	}
+	started = true
 	c := &child{cmd: cmd, platform: conn, audio: audio, write: send, read: read, replies: bufio.NewReaderSize(read, 64<<10), done: make(chan struct{})}
 	go func() {
 		_ = cmd.Wait()

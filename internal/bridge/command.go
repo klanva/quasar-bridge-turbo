@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -45,12 +46,14 @@ type PluginRun struct {
 	Acquire                      func(context.Context) (context.Context, context.CancelFunc, error)
 }
 
-var commandID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+var getCommandIDRE = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+})
 
 func (p *RoutingPolicy) compileCommands(cfg RoutingConfig) error {
 	p.commands = make(map[string]*RoutingCommand, len(cfg.Commands))
 	for id, cmd := range cfg.Commands {
-		if !commandID.MatchString(id) {
+		if !getCommandIDRE().MatchString(id) {
 			return errors.New("invalid routing command ID")
 		}
 		if !filepath.IsAbs(cmd.Path) || strings.ContainsRune(cmd.Path, 0) {
@@ -160,15 +163,15 @@ func (c *RoutingCommand) run(ctx context.Context, text string, decision RouteDec
 		}
 		inputData.commandOrigin, inputData.SpeakerKey, inputData.WakeWordTag = commandOrigin{}, "", ""
 	}
-	input, err := json.Marshal(inputData)
-	if err != nil {
-		log.Error("routing_command_failed", "stage", "stdin", "error", "cannot encode routing command input")
-		return "", errors.New("cannot encode routing command input")
-	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
 	if c.Plugin != nil && c.Plugin.Service != nil {
 		return c.Plugin.Service(ctx, text)
+	}
+	input, err := json.Marshal(inputData)
+	if err != nil {
+		log.Error("routing_command_failed", "stage", "stdin", "error", "cannot encode routing command input")
+		return "", errors.New("cannot encode routing command input")
 	}
 	cmd := exec.CommandContext(ctx, c.Path, c.Args...)
 	cmd.Env = []string{}

@@ -86,7 +86,8 @@ func TestClassifierCacheOnlyStandaloneSuccessfulRoutes(t *testing.T) {
 	cfg.Classifier.ContextMessages = new(0)
 	set()
 	want("Привет", "classifier")
-	want("Привет", "classifier")
+	// ContextMessages=0 passes zero history to the classifier, so the cache applies.
+	want("Привет", "classifier_cache")
 	if history != 0 {
 		t.Fatal(history)
 	}

@@ -42,7 +42,7 @@ func (s *Store) lock(ctx context.Context) (func(), error) {
 		return nil, errors.New("cannot open ChatGPT credential lock")
 	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || f.Chmod(0600) != nil {
+	if err != nil || !info.Mode().IsRegular() || (info.Mode().Perm() != 0600 && f.Chmod(0600) != nil) {
 		f.Close()
 		unlockInProc()
 		return nil, errors.New("cannot protect ChatGPT credential lock")

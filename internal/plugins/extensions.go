@@ -112,6 +112,9 @@ func (r *service) extensionMethod(req Request) (Action, bool) {
 
 func (s *Store) provider(role string) *service {
 	p := &s.services
+	if !p.hasProviders.Load() {
+		return nil
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	for _, r := range p.current {
@@ -123,6 +126,9 @@ func (s *Store) provider(role string) *service {
 }
 
 func (s *Store) DialogueProviders() (llm.ChatProvider, bridge.MemoryProvider) {
+	if !s.services.hasProviders.Load() {
+		return nil, nil
+	}
 	var chat llm.ChatProvider
 	var memory bridge.MemoryProvider
 	if r := s.provider("llm"); r != nil {
@@ -180,7 +186,12 @@ func (s *Store) Classify(ctx context.Context, text string, commands map[string]s
 	return *reply.Classification, nil
 }
 
-func (s *Store) HasTTS() bool { return s.provider("tts") != nil }
+func (s *Store) HasTTS() bool {
+	if !s.services.hasTTS.Load() {
+		return false
+	}
+	return s.provider("tts") != nil
+}
 
 func (s *Store) Synthesize(ctx context.Context, text string) ([]byte, error) {
 	return s.synthesize(ctx, text, false)

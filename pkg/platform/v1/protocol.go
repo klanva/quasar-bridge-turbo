@@ -3,15 +3,14 @@
 package platform
 
 import (
-	"bytes"
 	"encoding/binary"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"strconv"
+	"sync"
 )
 
 const (
@@ -130,6 +129,52 @@ type Frame struct {
 
 var ErrFrame = errors.New("invalid platform frame")
 
+var frameBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 2048)
+		return &b
+	},
+}
+
+// validatePlatformJSON enforces max nesting depth <= 12 and forbids JSON null
+// tokens in a single zero-allocation byte pass before json.Unmarshal.
+func validatePlatformJSON(b []byte) bool {
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := range len(b) {
+		c := b[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{', '[':
+			depth++
+			if depth > 12 {
+				return false
+			}
+		case '}', ']':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		case 'n':
+			// Any valid JSON token outside strings starting with 'n' is null.
+			return false
+		}
+	}
+	return !inStr && depth == 0
+}
+
 func Read(r io.Reader) (Frame, error) {
 	var h [5]byte
 	if _, err := io.ReadFull(r, h[:]); err != nil {
@@ -139,26 +184,40 @@ func Read(r io.Reader) (Frame, error) {
 	if n < 2 || n > MaxJSON+1 || h[4] != 1 && (h[4] != 2 || n < 15 || n > MaxPCM+13 || n%2 == 0) {
 		return Frame{}, ErrFrame
 	}
-	b := make([]byte, n-1)
-	if _, err := io.ReadFull(r, b); err != nil {
-		return Frame{}, err
-	}
 	if h[4] == 2 {
+		b := make([]byte, n-1)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return Frame{}, err
+		}
 		id := binary.BigEndian.Uint64(b)
 		if id == 0 {
 			return Frame{}, ErrFrame
 		}
 		return Frame{StreamID: id, Seq: binary.BigEndian.Uint32(b[8:]), PCM: b[12:]}, nil
 	}
-	dec := jsontext.NewDecoder(bytes.NewReader(b))
-	for {
-		tok, err := dec.ReadToken()
-		if err == io.EOF {
-			break
+	size := int(n - 1)
+	var stack [1024]byte
+	var b []byte
+	var pooled *[]byte
+	if size <= len(stack) {
+		b = stack[:size]
+	} else {
+		pooled = frameBufPool.Get().(*[]byte)
+		if cap(*pooled) < size {
+			*pooled = make([]byte, size)
 		}
-		if err != nil || dec.StackDepth() > 12 || tok.Kind() == 'n' {
-			return Frame{}, ErrFrame
-		}
+		b = (*pooled)[:size]
+		defer func() {
+			if cap(*pooled) <= MaxJSON+1 {
+				frameBufPool.Put(pooled)
+			}
+		}()
+	}
+	if _, err := io.ReadFull(r, b); err != nil {
+		return Frame{}, err
+	}
+	if !validatePlatformJSON(b) {
+		return Frame{}, ErrFrame
 	}
 	var m Message
 	if json.Unmarshal(b, &m) != nil || m.V != Version || len(m.ID) > 96 || len(m.Method) > 64 {
@@ -182,12 +241,28 @@ func Read(r io.Reader) (Frame, error) {
 func (m Message) Write(w io.Writer) error { return (Frame{Message: m}).Write(w) }
 
 func (f Frame) Write(w io.Writer) error {
+	var stack [2048]byte
 	var b []byte
+	var pooled *[]byte
 	if f.PCM != nil {
 		if f.StreamID == 0 || len(f.PCM) == 0 || len(f.PCM) > MaxPCM || len(f.PCM)%2 != 0 {
 			return ErrFrame
 		}
-		b = make([]byte, 17+len(f.PCM))
+		total := 17 + len(f.PCM)
+		if total <= len(stack) {
+			b = stack[:total]
+		} else {
+			pooled = frameBufPool.Get().(*[]byte)
+			if cap(*pooled) < total {
+				*pooled = make([]byte, total)
+			}
+			b = (*pooled)[:total]
+			defer func() {
+				if cap(*pooled) <= MaxJSON+5 {
+					frameBufPool.Put(pooled)
+				}
+			}()
+		}
 		b[4] = 2
 		binary.BigEndian.PutUint64(b[5:], f.StreamID)
 		binary.BigEndian.PutUint32(b[13:], f.Seq)
@@ -197,7 +272,23 @@ func (f Frame) Write(w io.Writer) error {
 		if err != nil || len(data) > MaxJSON {
 			return ErrFrame
 		}
-		b = append([]byte{0, 0, 0, 0, 1}, data...)
+		total := 5 + len(data)
+		if total <= len(stack) {
+			b = stack[:total]
+		} else {
+			pooled = frameBufPool.Get().(*[]byte)
+			if cap(*pooled) < total {
+				*pooled = make([]byte, total)
+			}
+			b = (*pooled)[:total]
+			defer func() {
+				if cap(*pooled) <= MaxJSON+5 {
+					frameBufPool.Put(pooled)
+				}
+			}()
+		}
+		b[4] = 1
+		copy(b[5:], data)
 	}
 	binary.BigEndian.PutUint32(b, uint32(len(b)-4))
 	n, err := w.Write(b)

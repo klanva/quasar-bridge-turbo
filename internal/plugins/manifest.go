@@ -347,5 +347,5 @@ func (s Setting) accepts(v any) bool {
 }
 
 func (m Manifest) SelectArtifact() (string, Artifact, error) {
-	return m.selectFor(CurrentDevice())
+	return m.selectFor(deviceForSelect())
 }

@@ -355,6 +355,9 @@ const plugins = (() => {
     return row;
   }
 
+  const sttLanguageNames = {ru: "Русский", en: "Английский", uk: "Украинский", de: "Немецкий", fr: "Французский", es: "Испанский", it: "Итальянский", kk: "Казахский", be: "Белорусский", tr: "Турецкий", zh: "Китайский", ja: "Японский"};
+  const sttLanguageName = code => sttLanguageNames[code] || code;
+
   function voiceSettings() {
     const current = inventory.voice;
     const provider = inventory.installed.find(i => i.enabled && !i.problem && i.service_key &&
@@ -381,7 +384,7 @@ const plugins = (() => {
         ["offline", "Автономно — только локальные команды"]]) mode.add(new Option(label, id));
       mode.value = rule.mode;
       for (const lang of new Set([...(manifest?.stt.languages || []), rule.language]))
-        language.add(new Option(({ru: "Русский", en: "Английский", uk: "Украинский"})[lang] || lang, lang));
+        language.add(new Option(sttLanguageName(lang), lang));
       language.value = rule.language;
       const info = note("");
       const update = () => {
@@ -937,7 +940,7 @@ const plugins = (() => {
   function sttTest(item) {
     const m = item.source.manifest;
     const language = element("select");
-    for (const code of m.stt.languages) language.add(new Option(code, code));
+    for (const code of m.stt.languages) language.add(new Option(sttLanguageName(code), code));
     const file = element("input");
     file.type = "file";
     file.accept = "audio/*";
@@ -1204,8 +1207,20 @@ const plugins = (() => {
       byId("plugins").before(root);
       const link = element("a", "nav-link");
       link.href = "#" + id;
-      const icon = element("span", "", "◇");
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("class", "nav-icon");
+      icon.setAttribute("width", "18");
+      icon.setAttribute("height", "18");
+      icon.setAttribute("viewBox", "0 0 24 24");
+      icon.setAttribute("fill", "none");
+      icon.setAttribute("stroke", "currentColor");
+      icon.setAttribute("stroke-width", "1.5");
+      icon.setAttribute("stroke-linecap", "round");
+      icon.setAttribute("stroke-linejoin", "round");
       icon.setAttribute("aria-hidden", "true");
+      const shape = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+      shape.setAttribute("points", "12 3 21 12 12 21 3 12");
+      icon.append(shape);
       link.append(icon, " " + m.panel.title);
       document.querySelector('a[href="#history"].nav-link').before(link);
       panels.set(id, { item, root, link });
@@ -1302,7 +1317,7 @@ const plugins = (() => {
           node.replaceChildren(element("code", "", String(value)));
         } else if (f.type === "expires") {
           const expiry = new Date(Number(value) * 1000);
-          if (Number.isFinite(expiry.getTime())) node.textContent = expiry > new Date() ? expiry.toLocaleTimeString() : "Срок истёк";
+          if (Number.isFinite(expiry.getTime())) node.textContent = expiry > new Date() ? expiry.toLocaleTimeString("ru-RU") : "Срок истёк";
         } else node.textContent = mapped ?? String(value);
       });
       panel.controls.forEach((c, index) => {

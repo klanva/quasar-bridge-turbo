@@ -33,7 +33,40 @@ const enumSettings = {
   "routing.default_route": [["classify", "Классификатор"], ["native", "Штатный помощник"], ["yandex", "Алиса"], ["llm", "Модель"], ["home", "Умный дом"]],
   "routing.classifier.on_error": [["yandex", "Алиса"], ["llm", "Модель"], ["home", "Умный дом"]]
 };
-const sourceNames = { classifier_builtin: "Локальные n-граммы", classifier_plugin: "Плагин классификации", classifier_fallback: "Резервный маршрут", home_disabled: "Home Assistant отключён", rule: "Совпало правило", default: "Маршрут по умолчанию", classifier: "Классификатор", classifier_cache: "Кеш классификатора", classifier_error: "Ошибка классификатора; выбран резервный маршрут", service_media: "Команда активного медиасервиса", mode: "Режим Bridge", pending: "Нужен классификатор", builtin: "Встроенная команда", bridge_configuration: "Команда управления Bridge", bridge_diagnostics: "Управление веб-интерфейсом", recovery: "Команда восстановления Bridge", music: "Команда воспроизведения музыки", playback: "Управление воспроизведением" };
+const sourceNames = { classifier_builtin: "Локальные n-граммы", classifier_plugin: "Плагин классификации", classifier_fallback: "Резервный маршрут", home_disabled: "Home Assistant отключён", rule: "Совпало правило", default: "Маршрут по умолчанию", classifier: "Классификатор", classifier_cache: "Кеш классификатора", classifier_error: "Ошибка классификатора; выбран резервный маршрут", dialogue: "Контекст диалога", dialogue_retry: "Повтор прошлого вопроса", dialogue_reset: "Сброс диалога", fastpath: "Быстрый ответ", service_media: "Команда активного медиасервиса", mode: "Режим Bridge", pending: "Нужен классификатор", builtin: "Встроенная команда", bridge_configuration: "Команда управления Bridge", bridge_diagnostics: "Управление веб-интерфейсом", recovery: "Команда восстановления Bridge", music: "Команда воспроизведения музыки", playback: "Управление воспроизведением" };
+const apiErrorMessages = {
+  "Live tuning is unavailable": "Быстрые переключатели недоступны.",
+  "Configuration control is unavailable": "Управление настройками недоступно.",
+  "Configuration action must be reload or restart": "Действие должно быть reload или restart.",
+  "Routing control is unavailable": "Управление маршрутизацией недоступно.",
+  "Live routing control is unavailable": "Проверка живого маршрута недоступна.",
+  "Another diagnostic query or route check is running": "Уже выполняется другой запрос или проверка маршрута. Дождитесь завершения и попробуйте снова.",
+  "Text query control is unavailable": "Обработчик сообщений недоступен. Проверьте состояние Bridge.",
+  "Diagnostic query failed; inspect the operational log": "Не удалось получить ответ. Подробности доступны в журнале событий. Перед повторной отправкой команды проверьте, выполнилась ли она.",
+  "too many active query dialogs; retry after an idle dialog expires": "Достигнут лимит активных диалогов. Подождите, пока завершится один из неиспользуемых диалогов, и попробуйте снова.",
+  "Conversation history is unavailable": "История диалогов недоступна.",
+  "History limit must be an integer from 1 to 20": "Число записей истории должно быть целым от 1 до 20.",
+  "AirPlay volume must be between 0 and 100": "Громкость AirPlay должна быть от 0 до 100.",
+  "Unknown AirPlay action": "Неизвестное действие AirPlay.",
+  "AirPlay is unavailable": "AirPlay недоступен.",
+  "AirPlay control failed; inspect the operational log and sender connection": "Ошибка управления AirPlay. Проверьте журнал событий и подключение отправителя.",
+  "percent must be between 0 and 100": "Громкость должна быть от 0 до 100%.",
+  "Mini 2 RGB ring unavailable": "Светодиодное кольцо недоступно.",
+  "Content-Type must be application/json": "Ожидается запрос в формате JSON.",
+  "Request body exceeds 256 KiB": "Тело запроса превышает 256 КиБ.",
+  "Invalid JSON request or unknown fields": "Некорректный JSON-запрос или неизвестные поля.",
+  "Text must contain between 1 and 8000 characters": "Текст должен содержать от 1 до 8000 символов.",
+  "restart already scheduled; wait for the new process": "Перезапуск уже запланирован. Дождитесь запуска нового процесса Bridge.",
+  "cannot read protected ChatGPT credentials": "Не удалось прочитать защищённые учётные данные ChatGPT.",
+  "ChatGPT sign-in is unavailable": "Вход в ChatGPT недоступен.",
+  "could not start local login": "Не удалось запустить локальный вход в ChatGPT."
+};
+function translateAPIError(raw) {
+  if (!raw) return "";
+  if (Object.hasOwn(apiErrorMessages, raw)) return apiErrorMessages[raw];
+  if (raw.includes("unknown or expired dialog_id")) return "Контекст диалога истёк или Bridge был перезапущен. Нажмите «Новый диалог», чтобы продолжить.";
+  return raw;
+}
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -48,7 +81,7 @@ function message(id, text = "", error = false) {
 }
 function routeName(route, command) {
   if (route === "command") return command ? "Вызов команды · " + command : "Вызов команды";
-  return ({ native: "Штатный помощник", yandex: "Алиса", llm: "Модель", home: "Умный дом", music: "Музыка", playback: "Управление воспроизведением", service_media: "Медиасервис", diagnostics: "Веб-интерфейс", classify: "Классификатор", proxy: "Прокси", observe: "Наблюдение" })[route] || route || "Не определён";
+  return ({ native: "Штатный помощник", yandex: "Алиса", llm: "Модель", fastpath: "Быстрый ответ", home: "Умный дом", music: "Музыка", playback: "Управление воспроизведением", service_media: "Медиасервис", diagnostics: "Веб-интерфейс", classify: "Классификатор", proxy: "Прокси", observe: "Наблюдение" })[route] || route || "Не определён";
 }
 function timeText(value) {
   const date = new Date(value);
@@ -67,8 +100,10 @@ async function request(path, options = {}, timeout = 15000) {
     let data;
     try { data = await response.json(); } catch (_) { throw new Error("Bridge вернул некорректный ответ (HTTP " + response.status + ")."); }
     if (!response.ok) {
-      const error = new Error(data.error || "Ошибка HTTP " + response.status);
+      const rawError = data.error || "";
+      const error = new Error(translateAPIError(rawError) || "Ошибка HTTP " + response.status);
       error.status = response.status;
+      error.raw = rawError;
       throw error;
     }
     return data;
@@ -124,7 +159,7 @@ function renderStatus(data) {
   fillFacts("routing-state", routing);
   const features = [["Инструменты модели", data.assistant_tools_enabled], ["Контекст диалога", data.dialogue_context_enabled], ["Воспроизведение музыки", data.music_playback_enabled], ["MCP-серверы", Number(data.mcp_servers_configured) > 0]];
   byId("feature-state").replaceChildren(...features.map(([name, on]) => element("span", "feature" + (on ? "" : " disabled"), name + (on ? ": включено" : ": отключено"))));
-  fillFacts("technical-state", [["Время работы", uptimeText(data.uptime_seconds)], ["Кадров от колонки", data.client_frames ?? "—"], ["Кадров от Яндекса", data.server_frames ?? "—"], ["Ошибок записи истории", data.conversation_log_failures ?? "—"], ["Ревизия маршрутов", data.routing_revision || "—"], ["Панель по сети", data.diagnostics?.network_access ? "Доступна" : "Только localhost"], ["Адрес панели", data.diagnostics?.address || "—"], ["Порт панели", data.diagnostics?.port ?? "—"]]);
+  fillFacts("technical-state", [["Время работы", uptimeText(data.uptime_seconds)], ["Кадров от колонки", data.client_frames ?? "—"], ["Кадров от Яндекса", data.server_frames ?? "—"], ["Ошибок записи истории", data.conversation_log_failures ?? "—"], ["Ревизия маршрутов", data.routing_revision || "—"], ["Панель по сети", data.diagnostics?.network_access ? "Доступна" : "Только локально (localhost)"], ["Адрес панели", data.diagnostics?.address || "—"], ["Порт панели", data.diagnostics?.port ?? "—"]]);
   byId("status-json").textContent = JSON.stringify(data, null, 2);
   renderTurbo(data);
   setQueryBusy(state.queryBusy);
@@ -138,28 +173,42 @@ function renderTurbo(data) {
   if (!pill) return;
   const tunnel = data.tunnel || {};
   if (!tunnel.enabled) {
-    pill.textContent = "Туннель: прямое подключение";
+    pill.textContent = "Туннель · прямое подключение";
     pill.className = "turbo-pill";
   } else if (tunnel.ok) {
-    const parts = ["Trojan OK"];
+    const parts = ["Туннель · активен"];
     if (tunnel.rtt_ms) parts.push(tunnel.rtt_ms + " мс");
     if (tunnel.proto) parts.push(tunnel.proto);
     pill.textContent = parts.join(" · ");
     pill.className = "turbo-pill ok";
   } else if (tunnel.last_error) {
-    pill.textContent = "Trojan ошибка";
+    pill.textContent = "Туннель · ошибка";
     pill.title = tunnel.last_error;
     pill.className = "turbo-pill err";
   } else {
-    pill.textContent = "Trojan: ожидание прогрева";
+    pill.textContent = "Туннель · ожидание прогрева";
     pill.className = "turbo-pill";
   }
   const m = data.metrics || {};
   const fmtMs = v => (typeof v === "number" && v > 0) ? (v + " мс") : "—";
+  const allRecent = Array.isArray(m.recent) ? m.recent : [];
+  const cachedTotal = typeof m.cached_tokens_total === "number" ? m.cached_tokens_total : allRecent.reduce((sum, item) => sum + (Number(item.cached_tokens) || 0), 0);
+  const inputTotal = typeof m.input_tokens_total === "number" ? m.input_tokens_total : allRecent.reduce((sum, item) => sum + (Number(item.input_tokens) || 0), 0);
+  const writeTotal = typeof m.cache_write_tokens_total === "number" ? m.cache_write_tokens_total : allRecent.reduce((sum, item) => sum + (Number(item.cache_write_tokens) || 0), 0);
+  let cacheText = "—";
+  if (inputTotal > 0) {
+    const pct = typeof m.cache_hit_pct === "number" ? m.cache_hit_pct : Math.round((cachedTotal * 100) / inputTotal);
+    cacheText = Math.round(pct) + "% (" + cachedTotal.toLocaleString("ru-RU") + " / " + inputTotal.toLocaleString("ru-RU") + ")";
+  } else if (cachedTotal > 0) {
+    cacheText = cachedTotal.toLocaleString("ru-RU") + " ток.";
+  } else if (writeTotal > 0) {
+    cacheText = "запись " + writeTotal.toLocaleString("ru-RU") + " ток.";
+  }
   fillFacts("turbo-latency", [
     ["p50 / p95 до первого слова", fmtMs(m.p50_llm_ttft_ms) + " / " + fmtMs(m.p95_llm_ttft_ms)],
     ["p50 / p95 до первого звука", fmtMs(m.p50_first_tts_ms) + " / " + fmtMs(m.p95_first_tts_ms)],
-    ["Запросов / Ранний старт", (m.total_turns ?? 0) + " / " + (m.speculative_hits ?? 0)]
+    ["Запросов / Ранний старт", (m.total_turns ?? 0) + " / " + (m.speculative_hits ?? 0)],
+    ["Кеш промпта", cacheText]
   ]);
   const tuning = data.tuning;
   const canTune = data.capabilities?.tuning !== false && Boolean(tuning);
@@ -168,17 +217,29 @@ function renderTurbo(data) {
     input.disabled = !canTune || state.tuningBusy;
     if (tuning && key in tuning) input.checked = Boolean(tuning[key]);
   });
-  const recent = Array.isArray(m.recent) ? m.recent.slice(0, 6) : [];
+  const recent = allRecent.slice(0, 6);
   const box = byId("turbo-recent");
   if (!recent.length) {
     box.replaceChildren(element("p", "muted small", "Пока нет записей голосовых запросов."));
     return;
   }
   const rows = recent.map(item => {
-    const flags = [item.streaming_tts ? "Stream" : "", item.web_search ? "Web" : "", item.speculative_hit ? "Spec" : ""].filter(Boolean).join("·");
     const ts = item.time ? new Date(item.time).toLocaleTimeString("ru-RU") : "";
-    const line = `${ts} · ${routeName(item.route)}${item.model ? " (" + item.model + ")" : ""} · TTFT ${fmtMs(item.llm_ttft_ms)} · TTS ${fmtMs(item.first_tts_ms)} · всего ${fmtMs(item.total_ms)}${flags ? " [" + flags + "]" : ""}`;
-    return element("div", "turbo-row", line);
+    const summary = `${ts} · ${routeName(item.route)}${item.model ? " (" + item.model + ")" : ""} · первое слово ${fmtMs(item.llm_ttft_ms)} · первый звук ${fmtMs(item.first_tts_ms)} · всего ${fmtMs(item.total_ms)}`;
+    const row = element("div", "turbo-row");
+    row.append(element("span", "", summary));
+    const chips = [];
+    if (item.streaming_tts) chips.push("Поток");
+    if (item.web_search) chips.push(item.web_search_ms > 0 ? "Поиск " + item.web_search_ms + " мс" : "Поиск");
+    if (item.speculative_hit) chips.push("Ранний старт");
+    if (item.cached_tokens > 0) {
+      const pct = item.input_tokens > 0 ? " " + Math.round((item.cached_tokens * 100) / item.input_tokens) + "%" : "";
+      chips.push("Кеш" + pct + " (" + Number(item.cached_tokens).toLocaleString("ru-RU") + ")");
+    } else if (item.cache_write_tokens > 0) {
+      chips.push("Запись кеша " + Number(item.cache_write_tokens).toLocaleString("ru-RU"));
+    }
+    for (const label of chips) row.append(element("span", "turbo-chip", label));
+    return row;
   });
   box.replaceChildren(...rows);
 }
@@ -213,7 +274,7 @@ async function loadStatus(reportError = false) {
 }
 function settingGroup(path) {
   if (path.startsWith("diagnostics.") || ["mode", "listen", "upstream", "allowed_ips"].includes(path)) return "Bridge и доступ к панели";
-  if (path.startsWith("llm_")) return "Модель и ответы";
+  if (path.startsWith("llm_") || path === "streaming_tts") return "Модель и ответы";
   if (path.startsWith("routing.")) return "Маршрутизация";
   if (path.startsWith("dialogue_context.") || path.startsWith("local_progress.") || path === "listen_after_reply") return "Диалог и ожидание";
   if (path.startsWith("assistant_tools.")) return "Инструменты модели";
@@ -640,15 +701,10 @@ async function executeQuery(event) {
     Object.assign(reply, { text: result.answer || "Запрос завершён без текстового ответа.", status: "", retry: "", route: result.route, elapsed_ms: result.elapsed_ms, time: new Date().toISOString(), playback: result.playback, playback_simulated: result.playback_simulated });
     loadStatus(); loadConfig(false);
   } catch (error) {
-    state.queryExpired = error.message.includes("unknown or expired dialog_id");
+    const rawMsg = error.raw || error.message;
+    state.queryExpired = rawMsg.includes("unknown or expired dialog_id");
     reply.status = "error";
-    const errors = {
-      "Diagnostic query failed; inspect the operational log": "Не удалось получить ответ. Подробности доступны в журнале событий. Перед повторной отправкой команды проверьте, выполнилась ли она.",
-      "Another diagnostic query or route check is running": "Уже выполняется другой запрос или проверка маршрута. Дождитесь завершения и попробуйте снова.",
-      "Text query control is unavailable": "Обработчик сообщений недоступен. Проверьте состояние Bridge.",
-      "too many active query dialogs; retry after an idle dialog expires": "Достигнут лимит активных диалогов. Подождите, пока завершится один из неиспользуемых диалогов, и попробуйте снова."
-    };
-    reply.text = state.queryExpired ? "Контекст диалога истёк или Bridge был перезапущен. Нажмите «Новый диалог», чтобы продолжить." : errors[error.message] || error.message;
+    reply.text = state.queryExpired ? "Контекст диалога истёк или Bridge был перезапущен. Нажмите «Новый диалог», чтобы продолжить." : error.message;
   } finally {
     const scroll = byId("chat-scroll"), nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 120;
     pending.replaceWith(chatMessageNode(reply));

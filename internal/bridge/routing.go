@@ -78,6 +78,7 @@ type RouteDecision struct {
 type compiledRule struct {
 	exact                bool
 	aliases              map[string][]string
+	aliasPairs           []aliasPair
 	musicFromSite        bool // Only the unchanged shipped rule uses semantic music negation.
 	name, route, command string
 	wakewordTags         []string
@@ -183,7 +184,7 @@ func DefaultRoutingConfig() RoutingConfig {
 			{Name: "home_devices", Route: "home", Match: RoutingMatch{
 				ContainsAllGroups: [][]string{
 					{"свет", "ламп", "люстр", "розетк", "штор", "кондиционер", "термостат", "обогрев", "вентилятор", "пылесос", "телевизор", "датчик", "температур", "влажност"},
-					{"включ", "выключ", "открой", "закрой", "установ", "постав", "сделай", "прибав", "убав", "температур", "влажност", "состояни", "проверь", "горит", "работает"},
+					{"включ", "выключ", "открой", "закрой", "установ", "постав", "сделай", "прибав", "убав", "состояни", "проверь", "горит", "работает", "дома", "комнат", "спальн", "кухн", "гостин", "кабинет", "ванн", "коридор", "прихож", "детск", "балкон"},
 				}, ContainsNone: []string{"песню", "песни", "музыку", "радио", "трек"},
 			}},
 			{Name: "complex_queries", Route: "llm", Match: RoutingMatch{ContainsAny: append(DefaultStripPrefixes(), "напиши код", "напиши программу", "реши задачу", "проанализируй", "сравни варианты", "объясни подробно")}},
@@ -296,7 +297,7 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 		if len(m.WakeWords) == 0 && len(m.ContainsAny) == 0 && len(m.ContainsAllGroups) == 0 && len(m.StartsWithAny) == 0 && m.Regex == "" {
 			return fail("at least one positive condition is required")
 		}
-		r := compiledRule{exact: m.ExactPlugin, aliases: m.Aliases, name: rule.Name, route: rule.Route, command: rule.Command}
+		r := compiledRule{exact: m.ExactPlugin, aliases: m.Aliases, aliasPairs: compileAliasPairs(m.Aliases), name: rule.Name, route: rule.Route, command: rule.Command}
 		for _, word := range m.WakeWords {
 			if strings.TrimSpace(word) == "" {
 				return fail("wake_words has an empty ID")
@@ -315,7 +316,7 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 		}
 		if r.exact {
 			for n, v := range r.prefix {
-				r.prefix[n] = normalizePhrase(v, r.aliases)
+				r.prefix[n] = normalizePhraseCompiled(v, r.aliasPairs)
 				if r.prefix[n] == "" {
 					return fail("empty normalized phrase")
 				}
@@ -437,7 +438,7 @@ func matchRules(rules []compiledRule, text, wakewordTag string) (RouteDecision, 
 			continue
 		}
 		if r.exact {
-			if !slices.Contains(r.prefix, normalizePhrase(lower, r.aliases)) {
+			if !slices.Contains(r.prefix, normalizePhraseCompiled(lower, r.aliasPairs)) {
 				continue
 			}
 		} else if len(r.prefix) > 0 {

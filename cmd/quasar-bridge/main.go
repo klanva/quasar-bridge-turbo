@@ -545,7 +545,7 @@ func main() {
 	defer logs.Close()
 	proxy.Journal = logs
 	if cfg.Mode == "hybrid" {
-		hydrateDialogueFromJournal(engine.Dialogue, cfg.ConversationLog, cfg.DialogueContext)
+		go hydrateDialogueFromJournal(engine.Dialogue, cfg.ConversationLog, cfg.DialogueContext)
 		if hc != nil && cfg.HomeWarmArea != "" {
 			warmCtx, warmCancel := context.WithCancel(context.Background())
 			defer warmCancel()
@@ -568,14 +568,28 @@ func main() {
 		voice, _ := proxy.Voice()
 		if !voice.Offline() && cfg.LLMAPI == "chatgpt" && (cfg.LLMReasoningEffort == "auto" || cfg.Routing.Classifier.ReasoningEffort == "auto") {
 			go func() {
-				if _, err := lc.Models(ctx); err != nil && ctx.Err() == nil {
-					slog.Warn("reasoning_catalog_unavailable")
+				backoffs := []time.Duration{0, 5 * time.Second, 20 * time.Second, 60 * time.Second}
+				for i, wait := range backoffs {
+					if wait > 0 {
+						timer := time.NewTimer(wait)
+						select {
+						case <-ctx.Done():
+							timer.Stop()
+							return
+						case <-timer.C:
+						}
+					}
+					if _, err := lc.Models(ctx); err == nil {
+						return
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					if i == len(backoffs)-1 {
+						slog.Warn("reasoning_catalog_unavailable")
+					}
 				}
 			}()
-		}
-		var warmConnection func(context.Context)
-		if cfg.LLMConnectionWarmup && cfg.LLMAPI == "chatgpt" {
-			warmConnection = chatGPTWarmup(lc.HTTP)
 		}
 		prewarmBase := strings.TrimRight(cfg.LLMBaseURL, "/")
 		if prewarmBase == "" && cfg.LLMAPI == "chatgpt" {
@@ -584,6 +598,12 @@ func main() {
 		var prewarmURL string
 		if !voice.Offline() && strings.HasPrefix(prewarmBase, "https://") {
 			prewarmURL = prewarmBase + "/models"
+		}
+		var warmConnection func(context.Context)
+		// When prewarmURL is active, netproxy.StartPrewarmer + H2 ReadIdleTimeout PING
+		// + idle-only WarmOnWake keep the connection warm without 401 HEAD spam on every wake.
+		if prewarmURL == "" && cfg.LLMConnectionWarmup && cfg.LLMAPI == "chatgpt" {
+			warmConnection = chatGPTWarmup(lc.HTTP)
 		}
 		var chatGPTStore *chatgpt.Store
 		if cfg.LLMAPI == "chatgpt" {
@@ -672,7 +692,7 @@ func main() {
 		result["uptime_seconds"] = int64(time.Since(startedAt).Seconds())
 		result["diagnostics"] = map[string]any{"network_access": configuration.diagnosticsNetworkAccess(), "port": cfg.Diagnostics.Port, "address": panel.Address()}
 		result["tunnel"] = netproxy.GlobalTunnelHealth()
-		result["metrics"] = metrics.Snapshot()
+		result["metrics"] = enrichMetricsSnapshot(metrics.Snapshot())
 		result["tuning"] = map[string]bool{
 			"streaming_tts":        tuning.StreamingTTS.Load(),
 			"smart_web_search":     tuning.SmartWebSearch.Load(),
@@ -683,7 +703,7 @@ func main() {
 		}
 		return result
 	}
-	panelControl := diagnosticControl{ChatGPT: &panelChatGPT{store: chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: lc.HTTP}}, Configuration: configuration, Engine: engine, Tuning: tuning, Metrics: metrics, Logs: logs, MusicQueue: musicQueue, Status: panelStatus, AirPlay: airPlay, Network: configuration.diagnosticsNetworkAccess, QueryBusy: new(atomic.Bool), YandexQuery: yandexQuery, Dialogs: newQueryDialogs(time.Duration(cfg.DialogueContext.TTLSeconds) * time.Second)}
+	panelControl := diagnosticControl{ChatGPT: &panelChatGPT{store: chatgpt.Store{Path: cfg.LLMChatGPTAuthFile, HTTP: lc.HTTP}, efforts: lc.Efforts}, Configuration: configuration, Engine: engine, Tuning: tuning, Metrics: metrics, Logs: logs, MusicQueue: musicQueue, Status: panelStatus, AirPlay: airPlay, Network: configuration.diagnosticsNetworkAccess, QueryBusy: new(atomic.Bool), YandexQuery: yandexQuery, Dialogs: newQueryDialogs(time.Duration(cfg.DialogueContext.TTLSeconds) * time.Second)}
 	registerPanel := func(m *http.ServeMux) {
 		registerDiagnostics(m, diagnosticLogs, func() map[string]any { return airPlayHealth(airPlay) }, configuration.diagnosticsNetworkAccess)
 		registerDiagnosticsAPI(m, panelControl)

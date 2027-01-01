@@ -3,6 +3,7 @@ package assistant
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	"github.com/skrashevich/quasar-bridge/internal/localfile"
@@ -84,9 +86,15 @@ func SearchHistory(ctx context.Context, c journal.Config, q HistoryQuery, maxSca
 	normalize := func(s string) string { return strings.ReplaceAll(strings.ToLower(s), "ё", "е") }
 	keywords := strings.Fields(normalize(q.Query))
 	trim := func(s string) string {
-		r := []rune(s)
-		if len(r) > 1200 {
-			return string(r[:1200]) + "…"
+		if len(s) <= 1200 || utf8.RuneCountInString(s) <= 1200 {
+			return s
+		}
+		n := 0
+		for i := range s {
+			if n == 1200 {
+				return s[:i] + "…"
+			}
+			n++
 		}
 		return s
 	}
@@ -191,6 +199,38 @@ func SearchHistory(ctx context.Context, c journal.Config, q HistoryQuery, maxSca
 
 	stopped := false
 	processLine := func(line []byte) bool {
+		if len(line) < 2 || line[0] != '{' || line[len(line)-1] != '}' {
+			result.Partial = true
+			return false
+		}
+		// Zero-allocation pre-filter before reflection json.Unmarshal: skip lines
+		// lacking a session key or carrying irrelevant/undelivered events while
+		// still validating JSON syntax to preserve Partial reporting.
+		if !bytes.Contains(line, historyKeySession) {
+			if !jsontext.Value(line).IsValid() {
+				result.Partial = true
+			}
+			return false
+		}
+		if len(hits) < q.Limit || minHitTime.IsZero() {
+			if ev, ok := extractHistoryEventFast(line); ok {
+				switch ev {
+				case "request", "transcript", "cancel", "route":
+				case "progress", "response":
+					if !bytes.Contains(line, historyTrueVal) {
+						if !jsontext.Value(line).IsValid() {
+							result.Partial = true
+						}
+						return false
+					}
+				default:
+					if !jsontext.Value(line).IsValid() {
+						result.Partial = true
+					}
+					return false
+				}
+			}
+		}
 		var e journal.Event
 		if json.Unmarshal(line, &e) != nil {
 			result.Partial = true
@@ -367,4 +407,43 @@ func SearchHistory(ctx context.Context, c journal.Config, q HistoryQuery, maxSca
 	}
 	slices.SortFunc(result.Items, func(a, b HistoryItem) int { return b.Time.Compare(a.Time) })
 	return result, nil
+}
+
+var (
+	historyKeyEvent   = []byte(`"event"`)
+	historyKeySession = []byte(`"session"`)
+	historyTrueVal    = []byte("true")
+)
+
+func extractHistoryEventFast(line []byte) (string, bool) {
+	idx := bytes.Index(line, historyKeyEvent)
+	if idx < 0 {
+		return "", false
+	}
+	i := idx + len(historyKeyEvent)
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != ':' {
+		return "", false
+	}
+	i++
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != '"' {
+		return "", false
+	}
+	i++
+	start := i
+	for i < len(line) && line[i] != '"' {
+		if line[i] == '\\' {
+			return "", false
+		}
+		i++
+	}
+	if i >= len(line) {
+		return "", false
+	}
+	return string(line[start:i]), true
 }

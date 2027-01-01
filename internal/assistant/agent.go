@@ -90,6 +90,11 @@ func (a *Agent) complete(ctx context.Context, messages []llm.Message, structured
 			conversation = append(conversation, message)
 		}
 	}
+	// Static conditional budget rule placed once in the system prompt so
+	// messages[0].Content stays byte-identical across tool rounds (preserving
+	// OpenAI/ChatGPT prompt prefix cache) without appending extra user turns
+	// after tool outputs (which breaks Gemini/Responses tool-result invariants).
+	system += "\nЕсли инструменты не переданы: Лимит вызовов инструментов исчерпан. Дай окончательный ответ на основе полученных данных; если данных недостаточно, скажи об этом."
 	messages = append([]llm.Message{{Role: "system", Content: system}}, conversation...)
 	count := 0
 	seen := map[string]bool{}
@@ -148,7 +153,6 @@ func (a *Agent) complete(ctx context.Context, messages []llm.Message, structured
 		}
 		if round == a.MaxRounds || count >= a.MaxCalls {
 			tools = nil
-			messages[0].Content += "\nЛимит вызовов инструментов исчерпан. Дай окончательный ответ на основе полученных данных; если данных недостаточно, скажи об этом."
 		}
 		callCtx := ctx
 		if *historyRead || count > 0 {

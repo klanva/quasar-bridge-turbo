@@ -1,7 +1,6 @@
 package bridge
 
 import (
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -10,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/skrashevich/quasar-bridge/internal/ngram"
 )
@@ -104,57 +105,183 @@ type routeEntry struct {
 	confidence float64
 	expires    time.Time
 }
+type routeNode struct {
+	entry routeEntry
+	prev  int
+	next  int
+}
 type routeCache struct {
 	mu      sync.Mutex
 	limit   int
 	ttl     time.Duration
-	recent  list.List
-	entries map[routeKey]*list.Element
+	head    int
+	tail    int
+	free    int
+	nodes   []routeNode
+	entries map[routeKey]int
 }
 
 func newRouteCache(c *ClassifierCacheConfig) *routeCache {
 	if c == nil || !c.Enabled {
 		return nil
 	}
-	return &routeCache{limit: c.MaxEntries, ttl: time.Duration(c.TTLSeconds) * time.Second, entries: make(map[routeKey]*list.Element)}
+	return &routeCache{
+		limit:   c.MaxEntries,
+		ttl:     time.Duration(c.TTLSeconds) * time.Second,
+		head:    -1,
+		tail:    -1,
+		free:    -1,
+		entries: make(map[routeKey]int, min(c.MaxEntries, 64)),
+	}
+}
+
+func isClassifierTrimRune(r rune) bool {
+	return r == ' ' || r == '.' || r == '!' || r == '?' || r == '…'
 }
 
 func classifierKey(model, text string) routeKey {
-	phrase := strings.Join(strings.Fields(strings.ToLower(text)), " ")
-	phrase = strings.TrimRight(phrase, " .!?…")
-	return sha256.Sum256([]byte(model + "\x00" + phrase))
+	var stack [512]byte
+	buf := stack[:0]
+	buf = append(buf, model...)
+	buf = append(buf, 0)
+	phraseStart := len(buf)
+	needSpace := false
+	for i := 0; i < len(text); {
+		var r rune
+		var size int
+		if b := text[i]; b < utf8.RuneSelf {
+			r, size = rune(b), 1
+			if b >= 'A' && b <= 'Z' {
+				r = rune(b + ('a' - 'A'))
+			}
+		} else {
+			r, size = utf8.DecodeRuneInString(text[i:])
+			if r >= 'А' && r <= 'Я' {
+				r += 'а' - 'А'
+			} else if r == 'ё' || r == 'Ё' {
+				r = 'е'
+			} else {
+				r = unicode.ToLower(r)
+			}
+		}
+		i += size
+		if unicode.IsSpace(r) {
+			if len(buf) > phraseStart {
+				needSpace = true
+			}
+			continue
+		}
+		if needSpace {
+			buf = append(buf, ' ')
+			needSpace = false
+		}
+		buf = utf8.AppendRune(buf, r)
+	}
+	for len(buf) > phraseStart {
+		r, size := utf8.DecodeLastRune(buf[phraseStart:])
+		if !isClassifierTrimRune(r) {
+			break
+		}
+		buf = buf[:len(buf)-size]
+	}
+	return sha256.Sum256(buf)
 }
 
-func (c *routeCache) remove(e *list.Element) {
-	delete(c.entries, e.Value.(routeEntry).key)
-	c.recent.Remove(e)
+func (c *routeCache) unlink(idx int) {
+	n := &c.nodes[idx]
+	if n.prev >= 0 {
+		c.nodes[n.prev].next = n.next
+	} else {
+		c.head = n.next
+	}
+	if n.next >= 0 {
+		c.nodes[n.next].prev = n.prev
+	} else {
+		c.tail = n.prev
+	}
+	n.prev, n.next = -1, -1
 }
+
+func (c *routeCache) pushFront(idx int) {
+	n := &c.nodes[idx]
+	n.prev = -1
+	n.next = c.head
+	if c.head >= 0 {
+		c.nodes[c.head].prev = idx
+	} else {
+		c.tail = idx
+	}
+	c.head = idx
+}
+
+func (c *routeCache) moveToFront(idx int) {
+	if c.head == idx {
+		return
+	}
+	c.unlink(idx)
+	c.pushFront(idx)
+}
+
+func (c *routeCache) removeIdx(idx int) {
+	delete(c.entries, c.nodes[idx].entry.key)
+	c.unlink(idx)
+	c.nodes[idx].entry = routeEntry{}
+	c.nodes[idx].next = c.free
+	c.free = idx
+}
+
 func (c *routeCache) get(key routeKey, now time.Time) routeEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e := c.entries[key]; e != nil {
-		v := e.Value.(routeEntry)
+	if idx, ok := c.entries[key]; ok {
+		v := c.nodes[idx].entry
 		if now.Before(v.expires) {
-			c.recent.MoveToFront(e)
+			c.moveToFront(idx)
 			return v
 		}
-		c.remove(e)
+		c.removeIdx(idx)
 	}
 	return routeEntry{}
 }
+
 func (c *routeCache) put(key routeKey, route string, confidence float64, now time.Time) {
 	if route != "yandex" && route != "llm" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if prev := c.entries[key]; prev != nil {
-		c.remove(prev)
+	entry := routeEntry{key: key, route: route, confidence: confidence, expires: now.Add(c.ttl)}
+	if idx, ok := c.entries[key]; ok {
+		c.nodes[idx].entry = entry
+		c.moveToFront(idx)
+		return
 	}
-	if c.recent.Len() >= c.limit {
-		c.remove(c.recent.Back())
+	// Purge expired entries from tail first when full.
+	if len(c.entries) >= c.limit {
+		for swept := 0; swept < 8 && c.tail >= 0; swept++ {
+			if !now.Before(c.nodes[c.tail].entry.expires) {
+				c.removeIdx(c.tail)
+			} else {
+				break
+			}
+		}
 	}
-	c.entries[key] = c.recent.PushFront(routeEntry{key, route, confidence, now.Add(c.ttl)})
+	var idx int
+	if c.free >= 0 {
+		idx = c.free
+		c.free = c.nodes[idx].next
+	} else if len(c.nodes) < c.limit {
+		idx = len(c.nodes)
+		c.nodes = append(c.nodes, routeNode{prev: -1, next: -1})
+	} else {
+		// Evict least-recently-used slot in place (0 allocs).
+		idx = c.tail
+		delete(c.entries, c.nodes[idx].entry.key)
+		c.unlink(idx)
+	}
+	c.nodes[idx].entry = entry
+	c.pushFront(idx)
+	c.entries[key] = idx
 }
 
 // ClassifierProvider receives only the current utterance and the descriptions

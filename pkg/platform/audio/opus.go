@@ -21,7 +21,15 @@ type Decoder struct {
 }
 
 func (o *Decoder) Feed(chunk []byte, final bool, limit int) (pcm []float32, err error) {
-	b := append(o.pending, chunk...)
+	var b []byte
+	fromInput := false
+	if len(o.pending) == 0 {
+		b = chunk
+		fromInput = true
+	} else {
+		o.pending = append(o.pending, chunk...)
+		b = o.pending
+	}
 	for len(b) >= 27 {
 		if string(b[:4]) != "OggS" || b[4] != 0 {
 			return nil, errors.New("invalid ogg")
@@ -44,16 +52,24 @@ func (o *Decoder) Feed(chunk []byte, final bool, limit int) (pcm []float32, err 
 		}
 		pos := 27 + count
 		for _, v := range page[27 : 27+count] {
-			o.packet = append(o.packet, page[pos:pos+int(v)]...)
+			seg := page[pos : pos+int(v)]
 			pos += int(v)
-			if len(o.packet) > 65536 {
-				return nil, errors.New("packet limit")
+			var pkt []byte
+			if len(o.packet) == 0 && v != 255 {
+				// Fast path: 99% of Opus packets fit inside a single Ogg segment (<255 bytes).
+				pkt = seg
+			} else {
+				o.packet = append(o.packet, seg...)
+				if len(o.packet) > 65536 {
+					return nil, errors.New("packet limit")
+				}
+				if v == 255 {
+					continue
+				}
+				pkt = o.packet
 			}
-			if v == 255 {
-				continue
-			}
-			if bytes.HasPrefix(o.packet, []byte("OpusHead")) {
-				if len(o.packet) < 19 || o.packet[9] != 1 || o.packet[18] != 0 {
+			if bytes.HasPrefix(pkt, []byte("OpusHead")) {
+				if len(pkt) < 19 || pkt[9] != 1 || pkt[18] != 0 {
 					return nil, errors.New("unsupported audio")
 				}
 				// Station pre-roll may begin a new logical Opus stream. Its
@@ -63,19 +79,19 @@ func (o *Decoder) Feed(chunk []byte, final bool, limit int) (pcm []float32, err 
 					return nil, err
 				}
 				o.headers = 0
-			} else if bytes.HasPrefix(o.packet, []byte("OpusTags")) {
+			} else if bytes.HasPrefix(pkt, []byte("OpusTags")) {
 				if o.headers == 0 {
 					return nil, errors.New("tags before head")
 				}
 				if o.headers > 1 {
-					o.packet = nil
+					o.packet = o.packet[:0]
 					continue
 				}
 			} else {
 				if o.headers < 2 {
 					return nil, errors.New("missing audio headers")
 				}
-				count, err := o.d.DecodeToFloat32(o.packet, o.scratch[:])
+				count, err := o.d.DecodeToFloat32(pkt, o.scratch[:])
 				if err != nil {
 					return nil, err
 				}
@@ -84,18 +100,28 @@ func (o *Decoder) Feed(chunk []byte, final bool, limit int) (pcm []float32, err 
 				}
 				if len(pcm)+count > limit {
 					o.truncated = true
+					o.packet = o.packet[:0]
 					return pcm, nil
 				}
 				pcm = append(pcm, o.scratch[:count]...)
 			}
 			o.headers++
-			o.packet = nil
+			o.packet = o.packet[:0]
 		}
 		if o.PageDone != nil {
 			o.PageDone(len(chunk)-len(b), len(pcm))
 		}
 	}
-	o.pending = b
+	if fromInput {
+		if len(b) > 0 {
+			o.pending = append(o.pending[:0], b...)
+		}
+	} else if len(b) == 0 {
+		o.pending = o.pending[:0]
+	} else if len(b) < len(o.pending) {
+		n := copy(o.pending, b)
+		o.pending = o.pending[:n]
+	}
 	if !final {
 		return pcm, nil
 	}
