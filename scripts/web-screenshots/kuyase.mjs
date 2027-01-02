@@ -286,11 +286,18 @@ async function history(page) {
 
 async function approvePlugin(page, action) {
   const dialog = page.locator("#plugin-dialog");
-  await dialog.getByRole("button", { name: "Озвучить код" }).click();
-  const input = dialog.getByLabel(/Три цифры/);
-  await input.waitFor();
-  await input.fill(heardCode());
-  await dialog.getByRole("button", { name: action, exact: true }).click();
+  const voice = dialog.locator("form").getByRole("button", { name: "Озвучить код" });
+  const direct = dialog.locator("form").getByRole("button", { name: action, exact: true });
+  await voice.or(direct).waitFor();
+  if (await voice.isVisible()) {
+    await voice.click();
+    const input = dialog.getByLabel(/Три цифры/);
+    await input.waitFor();
+    await input.fill(heardCode());
+    await dialog.getByRole("button", { name: action, exact: true }).click();
+  } else {
+    await direct.click();
+  }
   await dialog.getByRole("button", { name: "Готово" }).click({ timeout: 60000 });
 }
 

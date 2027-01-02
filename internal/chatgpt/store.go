@@ -338,8 +338,12 @@ func (s *Store) RefreshRejected(ctx context.Context, rejected string) (string, e
 }
 
 func nextRefresherWait(err error, expiresAt time.Time, backoff time.Duration) (wait, nextBackoff time.Duration) {
+	return nextRefresherWaitWithNow(err, expiresAt, backoff, nowFunc)
+}
+
+func nextRefresherWaitWithNow(err error, expiresAt time.Time, backoff time.Duration, nowFn func() time.Time) (wait, nextBackoff time.Duration) {
 	if err == nil {
-		wait = expiresAt.Sub(nowFunc()) - proactiveRefreshLead
+		wait = expiresAt.Sub(nowFn()) - proactiveRefreshLead
 		if wait < proactiveMinWait {
 			wait = proactiveMinWait
 		}
@@ -369,6 +373,9 @@ func (s *Store) StartRefresher(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	initDelay := proactiveInitialDelay
+	pollWait := clockSyncPollWait
+	nowFn := nowFunc
 	go func() {
 		backoff := proactiveMinWait
 		var timer *time.Timer
@@ -377,8 +384,8 @@ func (s *Store) StartRefresher(ctx context.Context) {
 				timer.Stop()
 			}
 		}()
-		if proactiveInitialDelay > 0 {
-			timer = time.NewTimer(proactiveInitialDelay)
+		if initDelay > 0 {
+			timer = time.NewTimer(initDelay)
 			select {
 			case <-ctx.Done():
 				return
@@ -391,11 +398,11 @@ func (s *Store) StartRefresher(ctx context.Context) {
 			}
 			// Wait for NTP clock sync on embedded speakers booting with a 1970 RTC
 			// so we never cache an expired token as "+56 years valid" or sleep 5m.
-			if nowFunc().Year() < 2024 {
+			if nowFn().Year() < 2024 {
 				if timer == nil {
-					timer = time.NewTimer(clockSyncPollWait)
+					timer = time.NewTimer(pollWait)
 				} else {
-					timer.Reset(clockSyncPollWait)
+					timer.Reset(pollWait)
 				}
 				select {
 				case <-ctx.Done():
@@ -409,7 +416,7 @@ func (s *Store) StartRefresher(ctx context.Context) {
 			cancel()
 
 			var wait time.Duration
-			wait, backoff = nextRefresherWait(err, expiresAt, backoff)
+			wait, backoff = nextRefresherWaitWithNow(err, expiresAt, backoff, nowFn)
 
 			if timer == nil {
 				timer = time.NewTimer(wait)

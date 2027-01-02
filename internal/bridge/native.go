@@ -964,7 +964,8 @@ func (n *Native) ClientFrameWithState(ctx context.Context, k websocket.MessageTy
 		var prevTTSID, prevNextTTSID string
 		var prevNextTTSClosed bool
 		if !isText {
-			if prev := n.listenTurn; prev != nil && prev != p && !prev.canceled && !prev.audioClosed {
+			if prev := n.listenTurn; prev != nil && prev != p && !prev.canceled && !prev.audioClosed &&
+				(prev.local || prev.earlyStream || prev.ttsInFlight || prev.ttsID != "" || prev.nextTTSID != "" || prev.spec != nil) {
 				n.finishListening(prev)
 				prev.canceled = true
 				prev.cancel()
@@ -1312,7 +1313,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 					p.spec.preTTSClosed = false
 				} else {
 					p.spec.preTTSClosed = true
-					if p.spec.result.fastPath && n.fastAudio != nil &&
+					if p.spec.decision.Route == "fastpath" && n.fastAudio != nil &&
 						isStaticFastPathPhrase(p.spec.preTTSText) &&
 						(!n.autoWhisperEnabled() || (p.spec.whisperChecked && !p.spec.whisper)) &&
 						p.spec.preTTSSpeak != nil && len(p.spec.preTTSBuf) > 0 {
@@ -4329,7 +4330,7 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 	}
 	whisper := p.inputWhisper
 	speak := spec.preTTSSpeak
-	wantFastCapture := spec.result.fastPath && !whisper && n.fastAudio != nil && isStaticFastPathPhrase(preText)
+	wantFastCapture := spec.decision.Route == "fastpath" && !whisper && n.fastAudio != nil && isStaticFastPathPhrase(preText)
 	if speak == nil {
 		if wantFastCapture {
 			p.fastAudioCaptureID = preID

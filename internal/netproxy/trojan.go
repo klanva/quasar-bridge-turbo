@@ -367,13 +367,17 @@ func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) 
 		return
 	}
 	host := u.Host
+	initDelay := prewarmInitialDelay
+	retryInterval := prewarmRetryInterval
+	maxWindow := prewarmMaxWindow
+	probeTimeout := prewarmProbeTimeout
 	probe := func() bool {
 		if !bootPrewarmActive.CompareAndSwap(false, true) {
 			return false
 		}
 		defer bootPrewarmActive.Store(false)
 		probeCtx := context.WithValue(ctx, warmProbeKey{}, true)
-		reqCtx, cancel := context.WithTimeout(probeCtx, prewarmProbeTimeout)
+		reqCtx, cancel := context.WithTimeout(probeCtx, probeTimeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
 		if err != nil {
@@ -399,7 +403,7 @@ func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) 
 	}
 	go func() {
 		startedAt := time.Now()
-		delay := prewarmInitialDelay
+		delay := initDelay
 		for {
 			timer := time.NewTimer(delay)
 			select {
@@ -415,10 +419,10 @@ func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) 
 			if probe() {
 				return
 			}
-			if time.Since(startedAt) >= prewarmMaxWindow {
+			if time.Since(startedAt) >= maxWindow {
 				return
 			}
-			delay = prewarmRetryInterval
+			delay = retryInterval
 		}
 	}()
 }

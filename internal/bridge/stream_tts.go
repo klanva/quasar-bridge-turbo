@@ -1134,7 +1134,14 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 	}
 	tail = strings.TrimSpace(speechText(tail))
 	// Dispatch any remaining tail/queued TTS to Yandex before sending the final
-	// deferredPart so synthesis starts immediately while Station receives isLast=true.
+	// deferredPart so synthesis starts immediately while Station receives isLast=true,
+	// but keep p.llmFinished=false until deferredPart(isLast=true) completes so a fast
+	// final TTS Close cannot emit StreamControl(Close) before DeferredAliceResponse(isLast=true).
+	var syncTTSID, syncTTSText string
+	var syncWhisper bool
+	var asyncNextFirstSent <-chan struct{}
+	var asyncNextID, asyncNextText string
+
 	n.serverMu.Lock()
 	n.mu.Lock()
 	if p.canceled || p.ctx.Err() != nil {
@@ -1142,7 +1149,6 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 		n.serverMu.Unlock()
 		return nil
 	}
-	p.llmFinished = true
 	if tail != "" {
 		if p.ttsInFlight {
 			if p.nextTTSID == "" {
@@ -1154,86 +1160,77 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 				} else {
 					nextText = tail
 				}
-				nextID := newID()
-				p.nextTTSID = nextID
-				p.nextTTSText = nextText
-				n.tts[nextID] = p
-				firstSent := p.firstTTSSent
-				n.mu.Unlock()
-				n.serverMu.Unlock()
-				n.wg.Go(func() {
-					n.sendNextTTSAfterFirst(p, firstSent, nextID, nextText)
-				})
-				return n.deferredPart(p, text, voice, true)
+				asyncNextID = newID()
+				asyncNextText = nextText
+				p.nextTTSID = asyncNextID
+				p.nextTTSText = asyncNextText
+				n.tts[asyncNextID] = p
+				asyncNextFirstSent = p.firstTTSSent
+			} else {
+				p.ttsQueue = append(p.ttsQueue, tail)
 			}
-			p.ttsQueue = append(p.ttsQueue, tail)
-			n.mu.Unlock()
-			n.serverMu.Unlock()
-			return n.deferredPart(p, text, voice, true)
+		} else {
+			if len(p.ttsQueue) > 0 {
+				p.ttsQueue = append(p.ttsQueue, tail)
+				tail = strings.Join(p.ttsQueue, " ")
+				p.ttsQueue = nil
+			}
+			syncTTSID = newID()
+			syncTTSText = tail
+			syncWhisper = p.inputWhisper
+			p.ttsID = syncTTSID
+			p.ttsInFlight = true
+			n.tts[syncTTSID] = p
 		}
-		if len(p.ttsQueue) > 0 {
-			p.ttsQueue = append(p.ttsQueue, tail)
-			tail = strings.Join(p.ttsQueue, " ")
-			p.ttsQueue = nil
-		}
-		ttsID := newID()
-		p.ttsID = ttsID
-		p.ttsInFlight = true
-		n.tts[ttsID] = p
-		whisper := p.inputWhisper
-		n.mu.Unlock()
-		n.serverMu.Unlock()
-		if err := n.sendTtsGenerate(p.ctx, ttsID, tail, whisper); err != nil {
-			return err
-		}
-		n.armTTSWatchdog(p, ttsID, tail, whisper)
-		return n.deferredPart(p, text, voice, true)
-	}
-	if len(p.ttsQueue) > 0 && p.ttsInFlight && p.nextTTSID == "" {
+	} else if len(p.ttsQueue) > 0 {
 		merged := strings.Join(p.ttsQueue, " ")
 		p.ttsQueue = nil
-		nextID := newID()
-		p.nextTTSID = nextID
-		p.nextTTSText = merged
-		n.tts[nextID] = p
-		firstSent := p.firstTTSSent
-		n.mu.Unlock()
-		n.serverMu.Unlock()
-		n.wg.Go(func() {
-			n.sendNextTTSAfterFirst(p, firstSent, nextID, merged)
-		})
-		return n.deferredPart(p, text, voice, true)
-	}
-	if len(p.ttsQueue) > 0 && !p.ttsInFlight {
-		merged := strings.Join(p.ttsQueue, " ")
-		p.ttsQueue = nil
-		ttsID := newID()
-		p.ttsID = ttsID
-		p.ttsInFlight = true
-		n.tts[ttsID] = p
-		whisper := p.inputWhisper
-		n.mu.Unlock()
-		n.serverMu.Unlock()
-		if err := n.sendTtsGenerate(p.ctx, ttsID, merged, whisper); err != nil {
-			return err
+		if p.ttsInFlight && p.nextTTSID == "" {
+			asyncNextID = newID()
+			asyncNextText = merged
+			p.nextTTSID = asyncNextID
+			p.nextTTSText = asyncNextText
+			n.tts[asyncNextID] = p
+			asyncNextFirstSent = p.firstTTSSent
+		} else if !p.ttsInFlight {
+			syncTTSID = newID()
+			syncTTSText = merged
+			syncWhisper = p.inputWhisper
+			p.ttsID = syncTTSID
+			p.ttsInFlight = true
+			n.tts[syncTTSID] = p
+		} else {
+			p.ttsQueue = append(p.ttsQueue, merged)
 		}
-		n.armTTSWatchdog(p, ttsID, merged, whisper)
-		return n.deferredPart(p, text, voice, true)
-	}
-	if p.ttsInFlight {
-		n.mu.Unlock()
-		n.serverMu.Unlock()
-		return n.deferredPart(p, text, voice, true)
 	}
 	n.mu.Unlock()
 	n.serverMu.Unlock()
-	// All chunks finished playing while LLM was finalizing; send final card then close Ogg stream.
+
+	if asyncNextID != "" {
+		firstSent, nextID, nextText := asyncNextFirstSent, asyncNextID, asyncNextText
+		n.wg.Go(func() {
+			n.sendNextTTSAfterFirst(p, firstSent, nextID, nextText)
+		})
+	} else if syncTTSID != "" {
+		if err := n.sendTtsGenerate(p.ctx, syncTTSID, syncTTSText, syncWhisper); err != nil {
+			return err
+		}
+		n.armTTSWatchdog(p, syncTTSID, syncTTSText, syncWhisper)
+	}
+
+	// Send final card before marking llmFinished so StreamControl(Close) never precedes isLast=true.
 	if err := n.deferredPart(p, text, voice, true); err != nil {
 		return err
 	}
 	n.serverMu.Lock()
 	n.mu.Lock()
-	if p.canceled || p.ctx.Err() != nil {
+	if p.canceled || p.ctx.Err() != nil || p.audioClosed {
+		n.mu.Unlock()
+		n.serverMu.Unlock()
+		return nil
+	}
+	p.llmFinished = true
+	if p.ttsInFlight || p.nextTTSID != "" || len(p.ttsQueue) > 0 {
 		n.mu.Unlock()
 		n.serverMu.Unlock()
 		return nil
@@ -1249,6 +1246,7 @@ func (n *Native) finishEarlyStream(p *nativeRequest, text, voice, tail string) e
 	}
 	p.audioWaiting = false
 	p.audioWaitGen++
+	p.audioClosed = true
 	streamID := p.audioStream
 	n.mu.Unlock()
 
