@@ -1188,6 +1188,34 @@ func TestEarlySpeech(t *testing.T) {
 			}
 			close(complete)
 			feedSpeech(t, n, synth(last), 91, true, packet)
+			deadline := time.After(2 * time.Second)
+			for final == 0 || closed == 0 {
+				drain()
+				if final > 0 && closed > 0 {
+					break
+				}
+				select {
+				case f := <-down:
+					switch f.Kind() {
+					case "TtsSpeak":
+						starts++
+					case "opaque":
+						if bytes.Contains(f.Raw, packet) {
+							audio++
+						}
+					case "StreamControl":
+						closed++
+					}
+					if r := f.Server.GetEvent().GetDeferredAliceResponse(); r.GetIsLast() {
+						final++
+						if r.GetBaseResponse().GetText() != all {
+							t.Fatalf("final text %q", r.GetBaseResponse().GetText())
+						}
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for final+close: audio %d starts %d final %d closes %d", audio, starts, final, closed)
+				}
+			}
 			drain()
 			if starts != 1 || audio != 3 || final != 1 || closed != 1 {
 				t.Fatalf("audio %d starts %d final %d closes %d", audio, starts, final, closed)
