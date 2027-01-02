@@ -2305,10 +2305,11 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 					return
 				}
 				if decErr == nil {
+					w, suppressed := effectiveWhisper(m)
 					n.mu.Lock()
-					p.inputWhisper = m.Whisper
+					p.inputWhisper = w
 					n.mu.Unlock()
-					slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams)
+					slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", w, "raw_whisper", m.Whisper, "low_contrast", m.LowContrast, "suppressed", suppressed, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams)
 				} else {
 					slog.Info("acoustic_whisper_unavailable", "request", p.reqTag(), "audio_bytes", inputBytes, "reason", decErr.Error())
 				}
@@ -2412,12 +2413,13 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 						audioInputBytes = 0
 						ws = nil
 						if decErr == nil {
-							slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams, "pre_tts_whisper", specWhisper)
+							w, suppressed := effectiveWhisper(m)
+							slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", w, "raw_whisper", m.Whisper, "low_contrast", m.LowContrast, "suppressed", suppressed, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams, "pre_tts_whisper", specWhisper)
 							var requeue []string
 							n.mu.Lock()
-							p.inputWhisper = m.Whisper
+							p.inputWhisper = w
 							whisperChecked = true
-							if m.Whisper != specWhisper {
+							if w != specWhisper {
 								// Discard mismatched pre-TTS and requeue its text so the
 								// reply is synthesized with the final whisper mode.
 								if spec.preTTSText != "" {
@@ -4076,21 +4078,23 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 	n.wg.Go(func() {
 		w := whisper
 		checked := false
+		suppressed := ""
 		var snap whisperMetrics
 		var snapDiag whisperDiag
 		if ws != nil {
 			if m, d, ok := ws.SnapshotMetricsWithDiag(); ok {
 				snap = m
 				snapDiag = d
-				w = m.Whisper
-				checked = true
+				w, suppressed = effectiveWhisper(m)
+				// Re-check at EndOfUtt if mid-utterance snapshot lacked trailing EPD silence.
+				checked = suppressed != "low_contrast"
 			}
 		} else if len(audioSnap) > 0 {
 			if pcm, err := decodeWhisperOpus(audioSnap); err == nil {
 				snap = acousticWhisper(pcm)
 				snapDiag.PCMMS = len(pcm) * 1000 / 16000
-				w = snap.Whisper
-				checked = true
+				w, suppressed = effectiveWhisper(snap)
+				checked = suppressed != "low_contrast"
 			}
 		}
 		if checked {
@@ -4112,7 +4116,7 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 			n.mu.Unlock()
 			return
 		}
-		slog.Info("native_speculative_pre_tts", "request", p.reqTag(), "chunk_bytes", len(chunk), "whisper", w, "checked", checked, "active_frames", snap.Active, "zcr", snap.ZCR, "periodicity", snap.Periodicity, "voiced_fraction", snap.Voiced, "pcm_ms", snapDiag.PCMMS, "streams", snapDiag.Streams)
+		slog.Info("native_speculative_pre_tts", "request", p.reqTag(), "chunk_bytes", len(chunk), "whisper", w, "raw_whisper", snap.Whisper, "low_contrast", snap.LowContrast, "suppressed", suppressed, "checked", checked, "active_frames", snap.Active, "zcr", snap.ZCR, "periodicity", snap.Periodicity, "voiced_fraction", snap.Voiced, "pcm_ms", snapDiag.PCMMS, "streams", snapDiag.Streams)
 		if err := n.sendTtsGenerate(spec.ctx, preID, chunk, w); err != nil {
 			n.mu.Lock()
 			used := spec.preTTSUsed

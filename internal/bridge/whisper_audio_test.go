@@ -278,7 +278,9 @@ func TestWhisperMultiPageOggFullPreservationAndParallelEndOfUtt(t *testing.T) {
 		audio       []byte
 		wantWhisper bool
 	}{
-		{"multi-page-aperiodic", aperiodicLong, true},
+		// Flat continuous noise with zero silence contrast (like appliance steam/hiss)
+		// must not trigger false-positive whisper even when raw aperiodicity matches.
+		{"multi-page-aperiodic-flat-noise", aperiodicLong, false},
 		{"multi-page-voiced", voicedLong, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -597,5 +599,78 @@ func TestWhisperWaitOnlyAtSynthesis(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestEffectiveWhisperGuardsSteamHissWhileKeepingRealWhisper(t *testing.T) {
+	r := rand.New(rand.NewSource(42))
+
+	// 1. Real whisper with room silence/ducked music pauses must trigger whisper.
+	quietWhisper := make([]float32, 16000*5/2)
+	for i := range quietWhisper {
+		amp := 0.0004
+		if i >= 8000 && i < 32000 {
+			amp = 0.02
+		}
+		quietWhisper[i] = float32(amp * (r.Float64()*2 - 1))
+	}
+	mQuiet := acousticWhisper(quietWhisper)
+	if !mQuiet.Whisper || mQuiet.LowContrast {
+		t.Fatalf("real whisper metrics unexpected: %+v", mQuiet)
+	}
+	if w, reason := effectiveWhisper(mQuiet); !w || reason != "" {
+		t.Fatalf("real whisper suppressed unexpectedly: w=%v reason=%q", w, reason)
+	}
+
+	// 2. Real whisper over audible steady background hum (14 dB SNR) must STILL trigger whisper.
+	humWhisper := make([]float32, 16000*3)
+	for i := range humWhisper {
+		amp := 0.004
+		if i >= 12000 && i < 36000 {
+			amp = 0.022
+		}
+		humWhisper[i] = float32(amp * (r.Float64()*2 - 1))
+	}
+	mHumW := acousticWhisper(humWhisper)
+	if !mHumW.Whisper || mHumW.LowContrast {
+		t.Fatalf("whisper over moderate hum unexpected: %+v", mHumW)
+	}
+	if w, reason := effectiveWhisper(mHumW); !w || reason != "" {
+		t.Fatalf("whisper over moderate hum suppressed: w=%v reason=%q", w, reason)
+	}
+
+	// 3. Normal voiced speech next to moderate multicooker/appliance hum: noise-floor gate
+	// strips the constant hum frames so voiced speech is NOT diluted into a false whisper.
+	voicedOverHum := make([]float32, 16000*4)
+	for i := range voicedOverHum {
+		v := 0.014 * (r.Float64()*2 - 1)
+		if i >= 20000 && i < 36000 {
+			v += 0.08 * math.Sin(2*math.Pi*160*float64(i)/16000)
+		}
+		voicedOverHum[i] = float32(v)
+	}
+	mVoicedHum := acousticWhisper(voicedOverHum)
+	if mVoicedHum.Whisper || mVoicedHum.Voiced < 0.7 {
+		t.Fatalf("voiced speech over multicooker hum misclassified: %+v", mVoicedHum)
+	}
+
+	// 4. Loud continuous multicooker steam spanning the full recording (low contrast) -> suppressed.
+	steam := make([]float32, 16000*4)
+	for i := range steam {
+		steam[i] = float32(0.02 * (r.Float64()*2 - 1))
+	}
+	mSteam := acousticWhisper(steam)
+	if !mSteam.Whisper || !mSteam.LowContrast {
+		t.Fatalf("continuous steam expected raw Whisper=true and LowContrast=true, got %+v", mSteam)
+	}
+	if w, reason := effectiveWhisper(mSteam); w || reason != "low_contrast" {
+		t.Fatalf("low-contrast steam not suppressed: w=%v reason=%q", w, reason)
+	}
+
+	// 5. High-frequency steam hiss burst (ZCR > 0.58, e.g. 0.685 on Mini 2 multicooker) -> suppressed.
+	if w, reason := effectiveWhisper(whisperMetrics{
+		Active: 100, ZCR: 0.685, Periodicity: 0.19, Voiced: 0.08, LowContrast: false, Whisper: true,
+	}); w || reason != "hiss" {
+		t.Fatalf("extreme high-frequency hiss not suppressed: w=%v reason=%q", w, reason)
 	}
 }

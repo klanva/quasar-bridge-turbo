@@ -23,9 +23,13 @@ const (
 	whisperMinLag         = 40         // 400Hz max F0
 	whisperMaxLag         = 200        // 80Hz min F0
 	whisperPeakRatio      = 0.2        // exact full-utterance peak-relative gate
-	whisperMinActive      = 35
-	whisperMinPeakEnergy  = whisperFrameLen * 1e-10 // sqrt(e/400) >= 1e-5
-	whisperMinFrameEnergy = whisperMinPeakEnergy * whisperPeakRatio * whisperPeakRatio
+	whisperMinActive        = 35
+	whisperMinPeakEnergy    = whisperFrameLen * 1e-10 // sqrt(e/400) >= 1e-5
+	whisperMinFrameEnergy   = whisperMinPeakEnergy * whisperPeakRatio * whisperPeakRatio
+	whisperLowContrastRatio = 16.0   // >=12 dB p95/p05 dynamic range between speech and background floor
+	whisperLowContrastFloor = 2.5e-8 // 1e-8 * (400/160), matching speechEnds 10ms->25ms scaling
+	whisperNoiseGateFactor  = 4.0    // active frames must also exceed p05 noise floor by +6 dB (2x RMS)
+	whisperMaxHumanZCR      = 0.58   // >9.3k crossings/s median is steady steam/hiss, not whispered speech
 )
 
 // Experimental acoustic heuristic calibrated on this speaker. No audio is
@@ -125,8 +129,9 @@ func (n *Native) startWhisper(p *nativeRequest, audio []byte, timing speechTimin
 		}
 		timing.report(requestTag(p.id), pcm, len(audio))
 		m := acousticWhisper(pcm)
-		p.inputWhisper = m.Whisper
-		slog.Info("acoustic_whisper", "request", requestTag(p.id), "whisper", m.Whisper, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "elapsed_ms", time.Since(start).Milliseconds())
+		w, suppressed := effectiveWhisper(m)
+		p.inputWhisper = w
+		slog.Info("acoustic_whisper", "request", requestTag(p.id), "whisper", w, "raw_whisper", m.Whisper, "low_contrast", m.LowContrast, "suppressed", suppressed, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "elapsed_ms", time.Since(start).Milliseconds())
 	})
 }
 
@@ -142,7 +147,34 @@ func decodeWhisperOpus(b []byte) (pcm []float32, err error) {
 type whisperMetrics struct {
 	Active                   int
 	ZCR, Periodicity, Voiced float64
+	LowContrast              bool
 	Whisper                  bool
+}
+
+func noiseFloorAndContrast(energies []float64) (noise05 float64, lowContrast bool) {
+	if len(energies) < 20 {
+		return 0, false
+	}
+	slices.Sort(energies)
+	noise05 = energies[len(energies)/20]
+	signal95 := energies[len(energies)*95/100]
+	return noise05, signal95 < max(whisperLowContrastFloor, noise05*whisperLowContrastRatio)
+}
+
+// effectiveWhisper suppresses acoustic whisper false positives caused by steady
+// appliance/steam hiss or low-contrast background noise while allowing real
+// whispers even when speaker music is active and ducked during listening.
+func effectiveWhisper(m whisperMetrics) (whisper bool, suppressed string) {
+	if !m.Whisper {
+		return false, ""
+	}
+	if m.LowContrast {
+		return false, "low_contrast"
+	}
+	if m.ZCR > whisperMaxHumanZCR {
+		return false, "hiss"
+	}
+	return true, ""
 }
 
 type whisperDiag struct {
@@ -668,6 +700,21 @@ func whisperMetricsFromFrames(pcm []float32, frames []whisperFrameFeature, peakE
 		return m
 	}
 	threshE := peakE * (whisperPeakRatio * whisperPeakRatio)
+	var eStack [512]float64
+	energies := eStack[:0]
+	if len(frames) > len(eStack) {
+		energies = make([]float64, 0, len(frames))
+	}
+	for _, feat := range frames {
+		energies = append(energies, feat.energy)
+	}
+	noise05, lowContrast := noiseFloorAndContrast(energies)
+	m.LowContrast = lowContrast
+	if !lowContrast && noise05*whisperNoiseGateFactor > threshE {
+		// Exclude steady room/appliance hum (+6 dB above p05 floor) so constant
+		// background noise cannot dilute voiced speech frames into a false whisper.
+		threshE = noise05 * whisperNoiseGateFactor
+	}
 	var zcrStack [512]float64
 	var corrStack [512]float64
 	zcrs := zcrStack[:0]
@@ -727,6 +774,19 @@ func acousticWhisperWithSumSq(pcm []float32, sumSq []float64) whisperMetrics {
 	}
 	// Exact global peak-relative energy gate (rms >= peak*0.2 <=> e >= peakE*0.04).
 	threshE := peakE * (whisperPeakRatio * whisperPeakRatio)
+	var eStack [512]float64
+	energies := eStack[:0]
+	if numFrames > len(eStack) {
+		energies = make([]float64, 0, numFrames)
+	}
+	for fi := range numFrames {
+		energies = append(energies, sumSq[fi*2+5]-sumSq[fi*2])
+	}
+	noise05, lowContrast := noiseFloorAndContrast(energies)
+	m.LowContrast = lowContrast
+	if !lowContrast && noise05*whisperNoiseGateFactor > threshE {
+		threshE = noise05 * whisperNoiseGateFactor
+	}
 	var zcrStack [512]float64
 	var corrStack [512]float64
 	zcrs := zcrStack[:0]
@@ -738,7 +798,8 @@ func acousticWhisperWithSumSq(pcm []float32, sumSq []float64) whisperMetrics {
 	voiced := 0
 	var a [whisperFrameLen]float32
 	for fi := range numFrames {
-		if sumSq[fi*2+5]-sumSq[fi*2] < threshE {
+		e := sumSq[fi*2+5] - sumSq[fi*2]
+		if e < threshE {
 			continue
 		}
 		f := pcm[fi*whisperFrameHop : fi*whisperFrameHop+whisperFrameLen]
