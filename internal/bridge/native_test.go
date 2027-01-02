@@ -200,6 +200,109 @@ func TestNativeListenAfterReply(t *testing.T) {
 	}
 }
 
+func TestBareWakeKeepsListenOpenWhenGlobalListenDisabledAndMusicPlaying(t *testing.T) {
+	t.Run("bare_alisa_voice_fastpath_overrides_disabled_listen_and_music", func(t *testing.T) {
+		e := &Engine{}
+		cfg := DefaultRoutingConfig()
+		cfg.Rules = nil
+		cfg.DefaultRoute = "llm"
+		if err := e.SetRouting(cfg); err != nil {
+			t.Fatal(err)
+		}
+		n, _, down := soundSession(t, e)
+		n.ShouldListen = false
+		defer n.Close()
+
+		voice := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
+			Header: &header.TEventHeader{MessageId: "bare-wake-1"},
+			Event: &client.TClientMessage_TEvent_VoiceInput{VoiceInput: &request.TAliceRequestProto{
+				Header: &request.TAliceRequestProto_THeader{RequestId: new("req-bare-wake-1")},
+				Request: &request.TAliceRequestProto_TRequest{
+					Event: &common.TEvent{Type: new(common.EEventType_voice_input)},
+				},
+			}},
+		}}}
+		if err := n.Client(t.Context(), websocket.MessageBinary, aa(voice)); err != nil {
+			t.Fatal(err)
+		}
+		n.mu.Lock()
+		n.requests["bare-wake-1"].musicPlaying = true
+		n.mu.Unlock()
+
+		asrMsg := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+			Header: &header.TEventHeader{MessageId: "asr-bare-1", RefMessageId: "bare-wake-1"},
+			Event: &server.TServerMessage_TEvent_AsrResult{AsrResult: &asr.TAsrResult{
+				ResponseCode: recognition.EAsrResponseCode_OK.Enum(),
+				EndOfUtt:     new(true),
+				Recognition:  []*recognition.TAsrRecognition{{Normalized: new("Алиса")}},
+			}},
+		}}}
+		if err := n.Server(t.Context(), websocket.MessageBinary, aa(asrMsg)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			f := nextSoundFrame(t, down)
+			if r := f.Server.GetEvent().GetAliceResponse(); r != nil {
+				if !r.GetVoiceResponse().GetShouldListen() {
+					t.Fatalf("bare Alice wake must keep ShouldListen=true even when global ShouldListen=false and musicPlaying=true")
+				}
+				break
+			}
+		}
+	})
+
+	t.Run("empty_voice_preserves_cloud_should_listen_without_affecting_normal_turns", func(t *testing.T) {
+		n, _, down := soundSession(t, resolverFunc(func(context.Context, string) (Resolution, error) {
+			return Resolution{Route: "yandex"}, nil
+		}))
+		n.ShouldListen = false
+		defer n.Close()
+
+		voice := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
+			Header: &header.TEventHeader{MessageId: "empty-wake-1"},
+			Event: &client.TClientMessage_TEvent_VoiceInput{VoiceInput: &request.TAliceRequestProto{
+				Header:  &request.TAliceRequestProto_THeader{RequestId: new("req-empty-wake-1")},
+				Request: &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Type: new(common.EEventType_voice_input)}},
+			}},
+		}}}
+		if err := n.Client(t.Context(), websocket.MessageBinary, aa(voice)); err != nil {
+			t.Fatal(err)
+		}
+		emptyASR := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+			Header: &header.TEventHeader{MessageId: "asr-empty-1", RefMessageId: "empty-wake-1"},
+			Event: &server.TServerMessage_TEvent_AsrResult{AsrResult: &asr.TAsrResult{
+				ResponseCode: recognition.EAsrResponseCode_OK.Enum(),
+				EndOfUtt:     new(true),
+			}},
+		}}}
+		if err := n.Server(t.Context(), websocket.MessageBinary, aa(emptyASR)); err != nil {
+			t.Fatal(err)
+		}
+		cloudReply := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{
+			Header: &header.TEventHeader{MessageId: "cloud-empty-1", RefMessageId: "empty-wake-1"},
+			Event: &server.TServerMessage_TEvent_AliceResponse{AliceResponse: &response.TAliceResponseProto{
+				VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{
+					HasVoiceResponse: true,
+					ShouldListen:     true,
+					OutputSpeech:     &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new("Слушаю?")},
+				},
+			}},
+		}}}
+		if err := n.Server(t.Context(), websocket.MessageBinary, aa(cloudReply)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			f := nextSoundFrame(t, down)
+			if r := f.Server.GetEvent().GetAliceResponse(); r != nil {
+				if !r.GetVoiceResponse().GetShouldListen() {
+					t.Fatalf("empty voice activation stripped cloud ShouldListen=true")
+				}
+				break
+			}
+		}
+	})
+}
+
 func TestNativeRoutesBeforeCloudExecutionAndCorrelatesTTS(t *testing.T) {
 	for _, route := range []string{"yandex", "llm", "no_continue", "home_disabled"} {
 		t.Run(route, func(t *testing.T) {

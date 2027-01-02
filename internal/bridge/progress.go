@@ -281,7 +281,8 @@ func (n *Native) sendDeferredStart(p *nativeRequest) error {
 		n.mu.Unlock()
 		return context.Canceled
 	}
-	shouldListen := n.ShouldListen && p.listenOnStreamStart && !p.silentPlaybackLocked() && !(n.skipListenOnMusicEnabled() && p.musicPlaying) && reply.ListeningAllowed(p.ctx)
+	bareWake := n.bareWakeListenLocked(p)
+	shouldListen := (n.ShouldListen || bareWake) && (p.listenOnStreamStart || bareWake) && !p.silentPlaybackLocked() && (bareWake || !(n.skipListenOnMusicEnabled() && p.musicPlaying)) && reply.ListeningAllowed(p.ctx)
 	responseID := p.responseID
 	n.mu.Unlock()
 
@@ -331,8 +332,9 @@ func (n *Native) deferredPart(p *nativeRequest, text, voice string, last bool) e
 	base := &deferred.TDeferedAliceResponseProto_TBaseResponse{}
 	if last {
 		silentPlayback := n.hasSilentPlayback(p)
-		suppressMusicListen := n.skipListenOnMusicEnabled() && p.musicPlaying && !endsWithQuestion(text)
-		base.ShouldListen = n.ShouldListen && !silentPlayback && !suppressMusicListen && reply.ListeningAllowed(p.ctx)
+		bareWake := n.bareWakeListen(p)
+		suppressMusicListen := !bareWake && n.skipListenOnMusicEnabled() && p.musicPlaying && !endsWithQuestion(text)
+		base.ShouldListen = (n.ShouldListen || bareWake) && !silentPlayback && !suppressMusicListen && reply.ListeningAllowed(p.ctx)
 		if silentPlayback {
 			voice = ""
 		}

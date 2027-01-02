@@ -37,6 +37,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
+	"github.com/skrashevich/quasar-bridge/internal/fastpath"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
 	"github.com/skrashevich/quasar-bridge/internal/reply"
 	"github.com/skrashevich/quasar-bridge/internal/sound"
@@ -368,6 +369,7 @@ type nativeRequest struct {
 	aggregateFinalSeen              bool
 	header                          *header.TEventHeader
 	isText                          bool
+	emptyVoice                      bool
 	ttsStarted                      bool
 	gated                           bool
 	input                           []byte
@@ -554,6 +556,16 @@ func (n *Native) skipListenOnMusicEnabled() bool {
 		return n.Tuning.SkipListenOnMusic.Load()
 	}
 	return n.SkipListenOnMusic
+}
+
+func (n *Native) bareWakeListenLocked(p *nativeRequest) bool {
+	return p != nil && !p.isText && (p.emptyVoice || fastpath.IsBareWake(p.text))
+}
+
+func (n *Native) bareWakeListen(p *nativeRequest) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.bareWakeListenLocked(p)
 }
 
 func (n *Native) speculativeASREnabled() bool {
@@ -2169,8 +2181,12 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 			n.handleSpeculativePartialLocked(p, asr)
 		}
 		emptyFinal = !p.started && asr.GetEndOfUtt() && asr.GetResponseCode() == asrcommon.EAsrResponseCode_OK && strings.TrimSpace(p.text) == ""
+		if emptyFinal && !p.isText {
+			p.emptyVoice = true
+		}
 
 	}
+	keepBareWakeListen := n.bareWakeListenLocked(p)
 	n.mu.Unlock()
 	if logServerReady {
 		slog.Info("native_server_ready", "request", reqTag)
@@ -2192,7 +2208,9 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 	n.maybeResolve(p)
 	// Limit policy changes to replies correlated to this input. Unknown
 	// events, pushes and unmodified frames pass through byte-for-byte.
-	if !n.ShouldListen && suppressCloudListen(e) {
+	// Preserve Yandex's ShouldListen=true on empty/bare wake turns so the user
+	// can speak their request right away without saying "Алиса" twice.
+	if !n.ShouldListen && !keepBareWakeListen && suppressCloudListen(e) {
 		out, err := f.Marshal()
 		if err != nil {
 			return err
@@ -2900,8 +2918,9 @@ func (n *Native) replyWithCancel(p *nativeRequest, result Resolution, cancelErrC
 			localAudio, _ = synth.SynthesizeLocal(p.ctx, speech)
 		}
 	}
-	suppressMusicListen := n.skipListenOnMusicEnabled() && p.musicPlaying && !endsWithQuestion(text)
-	allowListen := n.ShouldListen && !silentPlayback && !suppressMusicListen && reply.ListeningAllowed(p.ctx)
+	bareWake := n.bareWakeListen(p)
+	suppressMusicListen := !bareWake && n.skipListenOnMusicEnabled() && p.musicPlaying && !endsWithQuestion(text)
+	allowListen := (n.ShouldListen || bareWake) && !silentPlayback && !suppressMusicListen && reply.ListeningAllowed(p.ctx)
 	if offline || (p.speech != nil && n.voice.Mode == VoiceCloud) {
 		allowListen = false
 	}

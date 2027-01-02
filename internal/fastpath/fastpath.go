@@ -124,10 +124,10 @@ var (
 		"Вечер добрый! Слушаю тебя.",
 	}
 	RepliesCheck = []string{
-		"Да, я на связи! Чем помочь?",
+		"Да, слушаю?",
 		"Тут, слушаю тебя!",
 		"Слышу отлично! Что нужно?",
-		"На месте и готова помогать.",
+		"Да, я на связи! Чем помочь?",
 	}
 	RepliesHowAreYou = []string{
 		"Отлично, работаю на полной скорости! А у тебя как?",
@@ -193,6 +193,20 @@ func TryAt(text string, timezone string, now time.Time, statusFn StatusFunc) (st
 // If loc is nil, Europe/Moscow is used.
 func TryAtLocation(text string, loc *time.Location, now time.Time, statusFn StatusFunc) (string, bool) {
 	return tryAt(text, "", loc, now, statusFn)
+}
+
+// IsBareWake reports whether text is a bare wake-word invocation ("Алиса",
+// "Алиса, Алиса", "Эй, Алиса", "Слушай, Алиса") without a follow-up request.
+func IsBareWake(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.Contains(lower, "алиса") && !strings.Contains(lower, "яндекс") {
+		return false
+	}
+	return reWakeOnly().MatchString(trimmed)
 }
 
 func stripTrailingWakeVocative(s string) string {
@@ -264,11 +278,6 @@ func tryAt(text string, timezone string, loc *time.Location, now time.Time, stat
 			case "как дела", "как ты":
 				return pickReply("howareyou", RepliesHowAreYou), true
 			}
-		}
-	}
-	if strings.Contains(lower, "алиса") || strings.Contains(lower, "яндекс") {
-		if reWakeOnly().MatchString(trimmed) {
-			return pickReply("check", RepliesCheck), true
 		}
 	}
 	if containsOne(lower, thanksHints) {
