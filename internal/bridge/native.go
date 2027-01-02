@@ -4022,7 +4022,7 @@ func (n *Native) armSpeculativeCandidateLocked(p *nativeRequest, cand, norm, can
 		return
 	}
 	singleWordFastPath := false
-	if len(fields) == 1 && utf8.RuneCountInString(norm) >= 4 {
+	if !fastpath.IsBareWake(cand) && len(fields) == 1 && utf8.RuneCountInString(norm) >= 4 {
 		if fp, ok := n.resolver.(interface{ PreviewFastPath(string) (string, bool) }); ok {
 			if _, matched := fp.PreviewFastPath(cand); matched {
 				singleWordFastPath = true

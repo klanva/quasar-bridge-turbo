@@ -285,7 +285,14 @@ func TestTryFastPathTrailingAliceVocative(t *testing.T) {
 	for _, miss := range []string{
 		"Расскажи мне про мультиварку, Алиса",
 		"Расскажи про Алису",
+		"Алиса, расскажи про космос",
+		"Алиса, какая сегодня погода",
+		"Слушай, Алиса, что приготовить на ужин",
+		"Алиса, включи музыку",
 	} {
+		if IsBareWake(miss) {
+			t.Errorf("IsBareWake(%q) = true, want false", miss)
+		}
 		if got, ok := TryAtLocation(miss, msk, now, nil); ok {
 			t.Errorf("TryAtLocation(%q) unexpectedly matched %q", miss, got)
 		}
