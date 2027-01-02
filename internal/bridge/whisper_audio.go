@@ -185,6 +185,9 @@ func energyEnvelopeStats(energies []float64) (noise05, signal95, robustPeak98, s
 // chatter never pollutes the whisper decision.
 func selectWhisperMetrics(full whisperMetrics, diag whisperDiag) (chosen whisperMetrics, usedTail bool) {
 	if diag.Streams >= 2 && diag.Tail.Active >= whisperMinActive {
+		if full.LowContrast && diag.Tail.LowContrast && full.TotalFrames >= whisperStationaryMinFrame {
+			return full, false
+		}
 		return diag.Tail, true
 	}
 	return full, false
@@ -198,7 +201,7 @@ func effectiveWhisper(m whisperMetrics) (whisper bool, suppressed string) {
 	if !m.Whisper {
 		return false, ""
 	}
-	if m.LowContrast {
+	if m.LowContrast && m.TotalFrames >= whisperStationaryMinFrame {
 		return false, "low_contrast"
 	}
 	if m.MaxVoicedRun >= whisperMaxVoicedRun || m.VoicedStrong >= whisperMaxVoicedStrong {

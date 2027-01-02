@@ -22,11 +22,15 @@
 - **Никаких ложных «Да, слушаю?» на обычных фразах:** проверка жёстко ограничена голым обращением, а спекулятивный Pre-TTS больше не запускается на промежуточном черновике «Алиса», пока вы договариваете сам вопрос.
 - **Хвостовое «, Алиса» в быстрых ответах:** короткие фразы вроде «Который час, Алиса?» или «Спасибо, Алиса» внутри открытого прослушивания теперь тоже срабатывают локально за `< 1 мс`.
 
+**Чистая озвучка веб-поиска**
+- **Больше никаких «икс эн» вслух на ссылках из зоны `.рф`:** если ChatGPT после поиска в интернете прикрепляет источник с кириллическим доменом в punycode (`([xn--...xn--p1ai](https://...))`), очистка речи теперь полностью вырезает его вместе со скобками, а не читает домен по буквам.
+
 <details>
 <summary>Изменения в коде (для разработчиков)</summary>
 
 - `internal/bridge/whisper_audio.go`, `internal/bridge/native.go`, `internal/bridge/whisper_audio_test.go`: `energyEnvelopeStats` (`p05`, `p95`, `p98`, `snr_db`), динамический порог `noise05 * 4`, лаг-1 автокорреляция `r1`, счётчики `MaxVoicedRun` и `VoicedStrong`, контроль стационарного шума, выбор `diag.Tail` при `streams >= 2` (`selectWhisperMetrics`) и расширенная телеметрия `acoustic_whisper`.
 - `internal/fastpath/{fastpath.go,fastpath_test.go}`, `internal/bridge/{native.go,progress.go,native_test.go}`: `IsBareWake`, `stripTrailingWakeVocative`, `p.emptyVoice` + `bareWakeListenLocked`, сохранение `ShouldListen` для пустого/голого обращения в `reply`, `sendDeferredStart`, `deferredPart` и `serverFrameResolved`, пропуск спекулятивного Pre-TTS на голом черновике `IsBareWake`.
+- `internal/bridge/{speech_text.go,speech_text_test.go}`: поддержка punycode-доменов (`xn--...`) и мульти-источников (`+N`) в `speechSourceLabel`, `reBareDomainParen` и `reBarePunycodeDomain`.
 
 </details>
 

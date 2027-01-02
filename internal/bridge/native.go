@@ -4110,14 +4110,14 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 				snapDiag = d
 				w, suppressed = effectiveWhisper(snap)
 				// Re-check at EndOfUtt if mid-utterance snapshot lacked trailing EPD silence.
-				checked = suppressed != "low_contrast" && suppressed != "stationary_noise"
+				checked = !snap.LowContrast && suppressed != "low_contrast" && suppressed != "stationary_noise"
 			}
 		} else if len(audioSnap) > 0 {
 			if pcm, err := decodeWhisperOpus(audioSnap); err == nil {
 				snap = acousticWhisper(pcm)
 				snapDiag.PCMMS = len(pcm) * 1000 / 16000
 				w, suppressed = effectiveWhisper(snap)
-				checked = suppressed != "low_contrast" && suppressed != "stationary_noise"
+				checked = !snap.LowContrast && suppressed != "low_contrast" && suppressed != "stationary_noise"
 			}
 		}
 		if checked {

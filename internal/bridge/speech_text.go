@@ -30,6 +30,7 @@ var (
 	reHorizontalRule     *regexp.Regexp
 	reCitationBracket    *regexp.Regexp
 	reBareDomainParen    *regexp.Regexp
+	reBarePunycodeDomain *regexp.Regexp
 	reEmptyParens        *regexp.Regexp
 	reTextOnlyLinkNotice *regexp.Regexp
 
@@ -87,7 +88,7 @@ var (
 
 func initSpeechLinkRegexes() {
 	speechLinkRegexOnce.Do(func() {
-		speechSourceLabel = regexp.MustCompile(`(?i)^(?:(?:https?://|www\.)\S+|(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,63}(?::[0-9]+)?(?:[/#?]\S*)?)$`)
+		speechSourceLabel = regexp.MustCompile(`(?i)^(?:(?:https?://|www\.)\S+|(?:[\p{L}\p{N}-]+\.)+(?:xn--[a-z0-9-]{2,59}|[\p{L}]{2,63})(?::[0-9]+)?(?:[/#?]\S*)?)(?:[ \t]+\+\d+)?$`)
 		speechAudio = regexp.MustCompile(`(?i)<speaker\s+[^<>]*\baudio\s*=\s*(?:"[^"]+"|'[^']+')`)
 	})
 }
@@ -104,7 +105,9 @@ func initSpeechMarkdownRegexes() {
 		reBullet = regexp.MustCompile(`(?m)^[ \t]*(?:[-*•▪▫–—])[ \t]+`)
 		reHorizontalRule = regexp.MustCompile(`(?m)^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$`)
 		reCitationBracket = regexp.MustCompile(`【[^】]*】|\[\d{1,3}\]`)
-		reBareDomainParen = regexp.MustCompile(`(?i)\(\s*(?:[\p{L}\p{N}-]+\.)+(?:ru|com|org|net|io|su|rf|рф|gov|edu|info|by|kz|ua|uk|de|fr|jp|cn|ai|dev|app|me|tv|news)\s*\)`)
+		const bareDomainPattern = `(?:[\p{L}\p{N}-]+\.)+(?:xn--[a-z0-9-]{2,59}|ru|com|org|net|io|su|rf|рф|gov|edu|info|by|kz|ua|uk|de|fr|jp|cn|ai|dev|app|me|tv|news|pro|co|eu|site|online|store|shop|tech|xyz|media|wiki|moscow|москва|рус|сайт|онлайн|бел|укр|орг)(?::[0-9]+)?(?:[/#?][^\s,)]*)?(?:[ \t]+\+\d+)?`
+		reBareDomainParen = regexp.MustCompile(`(?i)\(\s*` + bareDomainPattern + `(?:\s*,\s*` + bareDomainPattern + `)*\s*\)`)
+		reBarePunycodeDomain = regexp.MustCompile(`(?i)(^|[\s(\[«"'])(?:(?:[\p{L}\p{N}-]+\.)*xn--[a-z0-9-]{2,59}(?:\.(?:xn--[a-z0-9-]{2,59}|[\p{L}]{2,63}))+(?::[0-9]+)?(?:[/#?][^\s)\]"»'.,;!?]*)?)`)
 		reEmptyParens = regexp.MustCompile(`\(\s*\)`)
 		reTextOnlyLinkNotice = regexp.MustCompile(`(?i)ссылка\s+доступна\s+в\s+текстовом\s+ответе[.!]?`)
 	})
@@ -318,6 +321,13 @@ func sanitizeRussianSpeech(text string) (string, bool) {
 		initSpeechMarkdownRegexes()
 		s = reBareDomainParen.ReplaceAllString(s, " ")
 		s = reEmptyParens.ReplaceAllString(s, " ")
+	}
+	if mask&(fASCIIAlpha|fDash|fDot) == fASCIIAlpha|fDash|fDot && hasPunycodeCandidate(s) {
+		initSpeechMarkdownRegexes()
+		s = reBarePunycodeDomain.ReplaceAllString(s, "${1} ")
+		if mask&fParen != 0 {
+			s = reEmptyParens.ReplaceAllString(s, " ")
+		}
 	}
 	if mask&fDigit != 0 {
 		if mask&fByte3Plus != 0 && strings.ContainsRune(s, '₽') {
@@ -582,6 +592,15 @@ func hasASCIIAlpha(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPunycodeCandidate(s string) bool {
+	for i := 0; i+3 < len(s); i++ {
+		if (s[i] == 'x' || s[i] == 'X') && (s[i+1] == 'n' || s[i+1] == 'N') && s[i+2] == '-' && s[i+3] == '-' {
 			return true
 		}
 	}
