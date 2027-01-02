@@ -184,6 +184,7 @@ func (s *Store) compose(base bridge.RoutingConfig, reg Registry, replacing strin
 	cfg.Commands = maps.Clone(base.Commands)
 	cfg.Rules = slices.Clip(base.Rules)
 	var named []bridge.RoutingRule
+	var literalRules []bridge.RoutingRule
 	cfg.Classifier.Commands = maps.Clone(base.Classifier.Commands)
 	if cfg.Commands == nil {
 		cfg.Commands = map[string]bridge.RoutingCommand{}
@@ -251,7 +252,7 @@ func (s *Store) compose(base bridge.RoutingConfig, reg Registry, replacing strin
 				named = append(named, rule)
 			}
 			if len(literal) > 0 || len(binding.Prefixes) == 0 && len(b.WakeWords) > 0 {
-				cfg.Rules = append(cfg.Rules, prefixRule(id, literal))
+				literalRules = append(literalRules, prefixRule(id, literal))
 			}
 			if b.ClassifierHint != "" && len(b.WakeWords) == 0 {
 				cfg.Classifier.Commands[id] = b.ClassifierHint
@@ -261,13 +262,25 @@ func (s *Store) compose(base bridge.RoutingConfig, reg Registry, replacing strin
 	// An explicit service name disambiguates titles even when they contain
 	// words like "свет" or "трек". Preserve rules before the stock catchalls.
 	if len(named) > 0 {
-		n := slices.IndexFunc(base.Rules, func(rule bridge.RoutingRule) bool {
-			return rule.Name == "home_devices" || rule.Name == "yandex_services"
+		n := slices.IndexFunc(cfg.Rules, func(rule bridge.RoutingRule) bool {
+			return rule.Name == "home_devices" || rule.Name == "yandex_actions" || rule.Name == "yandex_services"
 		})
 		if n < 0 {
 			n = len(base.Rules)
 		}
 		cfg.Rules = slices.Insert(cfg.Rules, n, named...)
+	}
+	// Insert literal plugin voice commands before Turbo's broad yandex_actions
+	// catchall (^(включи|выключи|отключи...)) so installed plugins like AirPlay
+	// win over generic Yandex actions; append when yandex_actions is absent.
+	if len(literalRules) > 0 {
+		if idx := slices.IndexFunc(cfg.Rules, func(rule bridge.RoutingRule) bool {
+			return rule.Name == "yandex_actions"
+		}); idx >= 0 {
+			cfg.Rules = slices.Insert(cfg.Rules, idx, literalRules...)
+		} else {
+			cfg.Rules = append(cfg.Rules, literalRules...)
+		}
 	}
 	return cfg
 }

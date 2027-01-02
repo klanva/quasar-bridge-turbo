@@ -488,6 +488,7 @@ func turboRoutingRules() []map[string]any {
 				"regex": bridge.TurboYandexActionsPattern,
 				"contains_none": append(append([]string(nil), turboStripPrefixes...),
 					"как включить", "как выключить", "почему не включается", "сайт", "http",
+					"airplay", "эйрплей", "эйрплэй", "эирплей", "аирплей",
 				),
 			},
 		},
