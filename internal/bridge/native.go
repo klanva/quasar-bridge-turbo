@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -2305,11 +2306,12 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 					return
 				}
 				if decErr == nil {
-					w, suppressed := effectiveWhisper(m)
+					eff, usedTail := selectWhisperMetrics(m, diag)
+					w, suppressed := effectiveWhisper(eff)
 					n.mu.Lock()
 					p.inputWhisper = w
 					n.mu.Unlock()
-					slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", w, "raw_whisper", m.Whisper, "low_contrast", m.LowContrast, "suppressed", suppressed, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams)
+					slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", w, "raw_whisper", eff.Whisper, "low_contrast", eff.LowContrast, "suppressed", suppressed, "used_tail", usedTail, "snr_db", math.Round(eff.SNRDB*10)/10, "active_frames", eff.Active, "active_ratio", math.Round(eff.ActiveRatio*1000)/1000, "voiced_run", eff.MaxVoicedRun, "voiced_strong", eff.VoicedStrong, "r1", math.Round(eff.MedianR1*1000)/1000, "zcr", eff.ZCR, "periodicity", eff.Periodicity, "voiced_fraction", eff.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams)
 				} else {
 					slog.Info("acoustic_whisper_unavailable", "request", p.reqTag(), "audio_bytes", inputBytes, "reason", decErr.Error())
 				}
@@ -2413,8 +2415,9 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 						audioInputBytes = 0
 						ws = nil
 						if decErr == nil {
-							w, suppressed := effectiveWhisper(m)
-							slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", w, "raw_whisper", m.Whisper, "low_contrast", m.LowContrast, "suppressed", suppressed, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams, "pre_tts_whisper", specWhisper)
+							eff, usedTail := selectWhisperMetrics(m, diag)
+							w, suppressed := effectiveWhisper(eff)
+							slog.Info("acoustic_whisper", "request", p.reqTag(), "whisper", w, "raw_whisper", eff.Whisper, "low_contrast", eff.LowContrast, "suppressed", suppressed, "used_tail", usedTail, "snr_db", math.Round(eff.SNRDB*10)/10, "active_frames", eff.Active, "active_ratio", math.Round(eff.ActiveRatio*1000)/1000, "voiced_run", eff.MaxVoicedRun, "voiced_strong", eff.VoicedStrong, "r1", math.Round(eff.MedianR1*1000)/1000, "zcr", eff.ZCR, "periodicity", eff.Periodicity, "voiced_fraction", eff.Voiced, "pcm_ms", diag.PCMMS, "streams", diag.Streams, "pre_tts_whisper", specWhisper)
 							var requeue []string
 							n.mu.Lock()
 							p.inputWhisper = w
@@ -4079,22 +4082,23 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 		w := whisper
 		checked := false
 		suppressed := ""
+		usedTail := false
 		var snap whisperMetrics
 		var snapDiag whisperDiag
 		if ws != nil {
 			if m, d, ok := ws.SnapshotMetricsWithDiag(); ok {
-				snap = m
+				snap, usedTail = selectWhisperMetrics(m, d)
 				snapDiag = d
-				w, suppressed = effectiveWhisper(m)
+				w, suppressed = effectiveWhisper(snap)
 				// Re-check at EndOfUtt if mid-utterance snapshot lacked trailing EPD silence.
-				checked = suppressed != "low_contrast"
+				checked = suppressed != "low_contrast" && suppressed != "stationary_noise"
 			}
 		} else if len(audioSnap) > 0 {
 			if pcm, err := decodeWhisperOpus(audioSnap); err == nil {
 				snap = acousticWhisper(pcm)
 				snapDiag.PCMMS = len(pcm) * 1000 / 16000
 				w, suppressed = effectiveWhisper(snap)
-				checked = suppressed != "low_contrast"
+				checked = suppressed != "low_contrast" && suppressed != "stationary_noise"
 			}
 		}
 		if checked {
@@ -4116,7 +4120,7 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 			n.mu.Unlock()
 			return
 		}
-		slog.Info("native_speculative_pre_tts", "request", p.reqTag(), "chunk_bytes", len(chunk), "whisper", w, "raw_whisper", snap.Whisper, "low_contrast", snap.LowContrast, "suppressed", suppressed, "checked", checked, "active_frames", snap.Active, "zcr", snap.ZCR, "periodicity", snap.Periodicity, "voiced_fraction", snap.Voiced, "pcm_ms", snapDiag.PCMMS, "streams", snapDiag.Streams)
+		slog.Info("native_speculative_pre_tts", "request", p.reqTag(), "chunk_bytes", len(chunk), "whisper", w, "raw_whisper", snap.Whisper, "low_contrast", snap.LowContrast, "suppressed", suppressed, "used_tail", usedTail, "snr_db", math.Round(snap.SNRDB*10)/10, "checked", checked, "active_frames", snap.Active, "voiced_run", snap.MaxVoicedRun, "r1", math.Round(snap.MedianR1*1000)/1000, "zcr", snap.ZCR, "periodicity", snap.Periodicity, "voiced_fraction", snap.Voiced, "pcm_ms", snapDiag.PCMMS, "streams", snapDiag.Streams)
 		if err := n.sendTtsGenerate(spec.ctx, preID, chunk, w); err != nil {
 			n.mu.Lock()
 			used := spec.preTTSUsed

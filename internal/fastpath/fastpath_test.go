@@ -265,6 +265,33 @@ func TestCompoundThanksFastPath(t *testing.T) {
 	}
 }
 
+func TestTryFastPathTrailingAliceVocative(t *testing.T) {
+	msk := time.FixedZone("MSK", 3*3600)
+	now := time.Date(2027, time.January, 2, 12, 30, 0, 0, msk)
+
+	for _, q := range []string{
+		"Который час, Алиса?",
+		"Сколько будет 15 умножить на 17, Алиса",
+		"Спасибо, Алиса!",
+		"Привет, Алиса",
+	} {
+		if got, ok := TryAtLocation(q, msk, now, nil); !ok || got == "" {
+			t.Errorf("TryAtLocation(%q) = (%q, %v), want fastpath match", q, got, ok)
+		}
+	}
+	if got, ok := TryAtLocation("Алиса", msk, now, nil); !ok || got == "" {
+		t.Errorf("bare Alice should still match fastpath, got (%q, %v)", got, ok)
+	}
+	for _, miss := range []string{
+		"Расскажи мне про мультиварку, Алиса",
+		"Расскажи про Алису",
+	} {
+		if got, ok := TryAtLocation(miss, msk, now, nil); ok {
+			t.Errorf("TryAtLocation(%q) unexpectedly matched %q", miss, got)
+		}
+	}
+}
+
 func BenchmarkTryFastPath(b *testing.B) {
 	Warm()
 	msk := time.FixedZone("MSK", 3*3600)

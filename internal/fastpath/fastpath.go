@@ -195,12 +195,56 @@ func TryAtLocation(text string, loc *time.Location, now time.Time, statusFn Stat
 	return tryAt(text, "", loc, now, statusFn)
 }
 
+func stripTrailingWakeVocative(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return trimmed
+	}
+	// Strip trailing vocative ", алиса" / " алиса?" when preceded by real words,
+	// leaving bare "алиса" intact for reWakeOnly.
+	stripped := strings.TrimRightFunc(trimmed, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ',' || r == '.' || r == '!' || r == '?'
+	})
+	lower := strings.ToLower(stripped)
+	const suffix = "алиса"
+	if !strings.HasSuffix(lower, suffix) || len(stripped) <= len(suffix) {
+		return trimmed
+	}
+	head := stripped[:len(stripped)-len(suffix)]
+	if head == "" {
+		return trimmed
+	}
+	last := head[len(head)-1]
+	if last != ' ' && last != ',' && last != '\t' {
+		return trimmed
+	}
+	head = strings.TrimRight(head, " ,\t")
+	if head == "" {
+		return trimmed
+	}
+	// Do not strip when "алиса" is the object of a preposition/verb ("про алису", "привет алиса" stays valid either way).
+	headLower := strings.ToLower(head)
+	if strings.HasSuffix(headLower, "про") || strings.HasSuffix(headLower, "зовут") || strings.HasSuffix(headLower, "имя") {
+		return trimmed
+	}
+	return head
+}
+
 func tryAt(text string, timezone string, loc *time.Location, now time.Time, statusFn StatusFunc) (string, bool) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return "", false
 	}
 	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "алиса") || strings.Contains(lower, "яндекс") {
+		if reWakeOnly().MatchString(trimmed) {
+			return pickReply("check", RepliesCheck), true
+		}
+		if cleaned := stripTrailingWakeVocative(trimmed); cleaned != trimmed {
+			trimmed = cleaned
+			lower = strings.ToLower(trimmed)
+		}
+	}
 	if containsOne(lower, greetingHints) {
 		if m := reGreeting().FindStringSubmatch(trimmed); m != nil {
 			phrase := strings.Join(strings.Fields(strings.ToLower(m[1])), " ")

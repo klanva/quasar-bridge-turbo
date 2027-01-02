@@ -23,13 +23,21 @@ const (
 	whisperMinLag         = 40         // 400Hz max F0
 	whisperMaxLag         = 200        // 80Hz min F0
 	whisperPeakRatio      = 0.2        // exact full-utterance peak-relative gate
-	whisperMinActive        = 35
-	whisperMinPeakEnergy    = whisperFrameLen * 1e-10 // sqrt(e/400) >= 1e-5
-	whisperMinFrameEnergy   = whisperMinPeakEnergy * whisperPeakRatio * whisperPeakRatio
-	whisperLowContrastRatio = 16.0   // >=12 dB p95/p05 dynamic range between speech and background floor
-	whisperLowContrastFloor = 2.5e-8 // 1e-8 * (400/160), matching speechEnds 10ms->25ms scaling
-	whisperNoiseGateFactor  = 4.0    // active frames must also exceed p05 noise floor by +6 dB (2x RMS)
-	whisperMaxHumanZCR      = 0.58   // >9.3k crossings/s median is steady steam/hiss, not whispered speech
+	whisperMinActive          = 35
+	whisperMinPeakEnergy      = whisperFrameLen * 1e-10 // sqrt(e/400) >= 1e-5
+	whisperMinFrameEnergy     = whisperMinPeakEnergy * whisperPeakRatio * whisperPeakRatio
+	whisperLowContrastRatio   = 16.0   // >=12 dB p95/p05 dynamic range between speech and background floor
+	whisperLowContrastFloor   = 2.5e-8 // 1e-8 * (400/160), matching speechEnds 10ms->25ms scaling
+	whisperNoiseGateFactor    = 4.0    // active frames must also exceed p05 noise floor by +6 dB (2x RMS)
+	whisperMaxHumanZCR        = 0.58   // >9.3k crossings/s median is steady steam/hiss, not whispered speech
+	whisperMinHumanR1         = -0.35  // lag-1 autocorr < -0.35 indicates dominant >4.5kHz steam/electronic hiss
+	whisperStrongVoicedCorr   = 0.52   // strong vocal-cord F0 periodicity per frame
+	whisperRunVoicedCorr      = 0.48   // contiguous voiced vowel streak threshold
+	whisperMaxVoicedStrong    = 22     // >=220ms strong periodic pitch is voiced speech, not whisper
+	whisperMaxVoicedRun       = 10     // >=100ms unbroken periodic pitch is voiced speech, not whisper
+	whisperStationaryMinFrame = 200    // >=2s clip for stationary appliance occupancy veto
+	whisperStationaryOcc      = 0.85   // >85% frames active across >=2s clip
+	whisperStationaryMaxSNR   = 15.0   // <15 dB p95/p05 dynamic range
 )
 
 // Experimental acoustic heuristic calibrated on this speaker. No audio is
@@ -131,7 +139,7 @@ func (n *Native) startWhisper(p *nativeRequest, audio []byte, timing speechTimin
 		m := acousticWhisper(pcm)
 		w, suppressed := effectiveWhisper(m)
 		p.inputWhisper = w
-		slog.Info("acoustic_whisper", "request", requestTag(p.id), "whisper", w, "raw_whisper", m.Whisper, "low_contrast", m.LowContrast, "suppressed", suppressed, "active_frames", m.Active, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "elapsed_ms", time.Since(start).Milliseconds())
+		slog.Info("acoustic_whisper", "request", requestTag(p.id), "whisper", w, "raw_whisper", m.Whisper, "low_contrast", m.LowContrast, "suppressed", suppressed, "snr_db", math.Round(m.SNRDB*10)/10, "active_frames", m.Active, "active_ratio", math.Round(m.ActiveRatio*1000)/1000, "voiced_run", m.MaxVoicedRun, "voiced_strong", m.VoicedStrong, "r1", math.Round(m.MedianR1*1000)/1000, "zcr", m.ZCR, "periodicity", m.Periodicity, "voiced_fraction", m.Voiced, "elapsed_ms", time.Since(start).Milliseconds())
 	})
 }
 
@@ -146,24 +154,46 @@ func decodeWhisperOpus(b []byte) (pcm []float32, err error) {
 
 type whisperMetrics struct {
 	Active                   int
+	TotalFrames              int
 	ZCR, Periodicity, Voiced float64
+	MedianR1                 float64
+	SNRDB                    float64
+	ActiveRatio              float64
+	VoicedStrong             int
+	MaxVoicedRun             int
 	LowContrast              bool
 	Whisper                  bool
 }
 
-func noiseFloorAndContrast(energies []float64) (noise05 float64, lowContrast bool) {
+func energyEnvelopeStats(energies []float64) (noise05, signal95, robustPeak98, snrDB float64, lowContrast bool) {
 	if len(energies) < 20 {
-		return 0, false
+		return 0, 0, 0, 0, false
 	}
 	slices.Sort(energies)
 	noise05 = energies[len(energies)/20]
-	signal95 := energies[len(energies)*95/100]
-	return noise05, signal95 < max(whisperLowContrastFloor, noise05*whisperLowContrastRatio)
+	signal95 = energies[len(energies)*95/100]
+	robustPeak98 = energies[len(energies)*98/100]
+	lowContrast = signal95 < max(whisperLowContrastFloor, noise05*whisperLowContrastRatio)
+	if signal95 > 0 {
+		snrDB = 10 * math.Log10(max(signal95, 1e-12)/max(noise05, 1e-12))
+	}
+	return noise05, signal95, robustPeak98, snrDB, lowContrast
+}
+
+// selectWhisperMetrics prefers the post-spotter command stream (diag.Tail) on
+// chained 2-stream VoiceInput turns so pre-spotter full-volume music or room
+// chatter never pollutes the whisper decision.
+func selectWhisperMetrics(full whisperMetrics, diag whisperDiag) (chosen whisperMetrics, usedTail bool) {
+	if diag.Streams >= 2 && diag.Tail.Active >= whisperMinActive {
+		return diag.Tail, true
+	}
+	return full, false
 }
 
 // effectiveWhisper suppresses acoustic whisper false positives caused by steady
-// appliance/steam hiss or low-contrast background noise while allowing real
-// whispers even when speaker music is active and ducked during listening.
+// appliance/steam hiss, low-contrast background noise, or sustained voiced
+// vowels drowned in kitchen noise while allowing real whispers even when
+// speaker music is active and ducked during listening.
 func effectiveWhisper(m whisperMetrics) (whisper bool, suppressed string) {
 	if !m.Whisper {
 		return false, ""
@@ -171,8 +201,14 @@ func effectiveWhisper(m whisperMetrics) (whisper bool, suppressed string) {
 	if m.LowContrast {
 		return false, "low_contrast"
 	}
-	if m.ZCR > whisperMaxHumanZCR {
+	if m.MaxVoicedRun >= whisperMaxVoicedRun || m.VoicedStrong >= whisperMaxVoicedStrong {
+		return false, "voiced_speech"
+	}
+	if m.ZCR > whisperMaxHumanZCR || m.MedianR1 < whisperMinHumanR1 {
 		return false, "hiss"
+	}
+	if m.TotalFrames >= whisperStationaryMinFrame && m.ActiveRatio > whisperStationaryOcc && m.SNRDB < whisperStationaryMaxSNR {
+		return false, "stationary_noise"
 	}
 	return true, ""
 }
@@ -188,6 +224,7 @@ type whisperFrameFeature struct {
 	energy   float64
 	zcr      float64
 	corr     float64
+	r1       float64
 	computed bool
 }
 
@@ -409,7 +446,7 @@ func (s *whisperStream) updateFramesLocked() {
 		feat := whisperFrameFeature{energy: e}
 		if e >= whisperMinFrameEnergy && e >= s.peakE*(whisperPeakRatio*whisperPeakRatio) {
 			f := s.pcm[fi*whisperFrameHop : fi*whisperFrameHop+whisperFrameLen]
-			feat.zcr, feat.corr = computeWhisperFrame(f, &s.frameBuf)
+			feat.zcr, feat.corr, feat.r1 = computeWhisperFrame(f, &s.frameBuf)
 			feat.computed = true
 		}
 		s.frames = append(s.frames, feat)
@@ -491,12 +528,16 @@ func (s *whisperStream) SnapshotMetricsWithDiag() (whisperMetrics, whisperDiag, 
 	pcmSnap := s.pcm[:len(s.pcm):len(s.pcm)]
 	framesSnap := s.frames[:len(s.frames):len(s.frames)]
 	peakSnap := s.peakE
+	lastStreamStart := s.lastStreamStart
 	d := whisperDiag{
 		Streams: s.streams,
 		Frames:  len(framesSnap),
 		PCMMS:   len(pcmSnap) * 1000 / 16000,
 	}
 	s.decMu.Unlock()
+	if d.Streams >= 2 && lastStreamStart > 0 && len(pcmSnap)-lastStreamStart >= 16000/2 {
+		d.Tail = computeTailWhisperMetrics(pcmSnap, framesSnap, lastStreamStart)
+	}
 	return whisperMetricsFromFrames(pcmSnap, framesSnap, peakSnap), d, true
 }
 
@@ -532,6 +573,7 @@ func (s *whisperStream) FinishWithTiming(timing *speechTiming, tag string) (whis
 	pcmSnap := s.pcm[:len(s.pcm):len(s.pcm)]
 	framesSnap := s.frames[:len(s.frames):len(s.frames)]
 	peakSnap := s.peakE
+	lastStreamStart := s.lastStreamStart
 	totalIn := s.totalIn
 	pageEnds := s.pageEnds
 	d := whisperDiag{
@@ -546,7 +588,24 @@ func (s *whisperStream) FinishWithTiming(timing *speechTiming, tag string) (whis
 		}
 		timing.report(tag, pcmSnap, totalIn)
 	}
+	if d.Streams >= 2 && lastStreamStart > 0 && len(pcmSnap)-lastStreamStart >= 16000/2 {
+		d.Tail = computeTailWhisperMetrics(pcmSnap, framesSnap, lastStreamStart)
+	}
 	return whisperMetricsFromFrames(pcmSnap, framesSnap, peakSnap), d, nil
+}
+
+func computeTailWhisperMetrics(pcm []float32, frames []whisperFrameFeature, lastStreamStart int) whisperMetrics {
+	tailStart := (lastStreamStart + whisperFrameHop - 1) / whisperFrameHop
+	if tailStart < 0 || tailStart >= len(frames) {
+		return whisperMetrics{}
+	}
+	tailPeakE := 0.0
+	for fi := tailStart; fi < len(frames); fi++ {
+		if frames[fi].energy > tailPeakE {
+			tailPeakE = frames[fi].energy
+		}
+	}
+	return whisperMetricsFromFramesAt(pcm, frames, tailStart, tailPeakE)
 }
 
 func dotFloat32(x, y []float32) float32 {
@@ -660,7 +719,7 @@ func acousticWhisper(pcm []float32) whisperMetrics {
 	return acousticWhisperWithSumSq(pcm, sumSq)
 }
 
-func computeWhisperFrame(f []float32, a *[whisperFrameLen]float32) (zcr, corr float64) {
+func computeWhisperFrame(f []float32, a *[whisperFrameLen]float32) (zcr, corr, r1 float64) {
 	mean := f[0]
 	z := 0
 	prevGe := f[0] >= 0
@@ -688,66 +747,111 @@ func computeWhisperFrame(f []float32, a *[whisperFrameLen]float32) (zcr, corr fl
 	}
 	den := (d0 + d1) + (d2 + d3)
 	best, _ := maxAutocorrLag(a, den, whisperMinLag, whisperMaxLag)
-	return float64(z) / whisperFrameLen, best
+	if den > 0 {
+		r1 = float64(dotFloat32(a[1:], a[:whisperFrameLen-1])) / float64(den)
+	}
+	return float64(z) / whisperFrameLen, best, r1
 }
 
 func whisperMetricsFromFrames(pcm []float32, frames []whisperFrameFeature, peakE float64) whisperMetrics {
+	return whisperMetricsFromFramesAt(pcm, frames, 0, peakE)
+}
+
+func whisperMetricsFromFramesAt(pcm []float32, frames []whisperFrameFeature, startFrame int, peakE float64) whisperMetrics {
 	var m whisperMetrics
-	if len(pcm) < 16000/2 || len(frames) == 0 {
+	if startFrame < 0 || startFrame >= len(frames) {
+		return m
+	}
+	if len(pcm)-startFrame*whisperFrameHop < 16000/2 {
 		return m
 	}
 	if math.Sqrt(peakE/whisperFrameLen) < 1e-5 {
 		return m
 	}
+	sub := frames[startFrame:]
+	m.TotalFrames = len(sub)
 	threshE := peakE * (whisperPeakRatio * whisperPeakRatio)
 	var eStack [512]float64
 	energies := eStack[:0]
-	if len(frames) > len(eStack) {
-		energies = make([]float64, 0, len(frames))
+	if len(sub) > len(eStack) {
+		energies = make([]float64, 0, len(sub))
 	}
-	for _, feat := range frames {
+	for _, feat := range sub {
 		energies = append(energies, feat.energy)
 	}
-	noise05, lowContrast := noiseFloorAndContrast(energies)
+	noise05, _, robustPeak98, snrDB, lowContrast := energyEnvelopeStats(energies)
 	m.LowContrast = lowContrast
-	if !lowContrast && noise05*whisperNoiseGateFactor > threshE {
-		// Exclude steady room/appliance hum (+6 dB above p05 floor) so constant
-		// background noise cannot dilute voiced speech frames into a false whisper.
-		threshE = noise05 * whisperNoiseGateFactor
+	m.SNRDB = snrDB
+	if !lowContrast {
+		// Robust p98 peak prevents a single 25ms click/pop from starving active
+		// whisper frames, while noise05*4 strips steady room/appliance hum.
+		if robustPeak98 > 0 {
+			threshE = robustPeak98 * (whisperPeakRatio * whisperPeakRatio)
+		}
+		if noise05*whisperNoiseGateFactor > threshE {
+			threshE = noise05 * whisperNoiseGateFactor
+		}
 	}
 	var zcrStack [512]float64
 	var corrStack [512]float64
+	var r1Stack [512]float64
 	zcrs := zcrStack[:0]
 	corrs := corrStack[:0]
-	if len(frames) > len(zcrStack) {
-		zcrs = make([]float64, 0, len(frames))
-		corrs = make([]float64, 0, len(frames))
+	r1s := r1Stack[:0]
+	if len(sub) > len(zcrStack) {
+		zcrs = make([]float64, 0, len(sub))
+		corrs = make([]float64, 0, len(sub))
+		r1s = make([]float64, 0, len(sub))
 	}
 	voiced := 0
+	voicedStrong := 0
+	curRun := 0
+	maxRun := 0
 	var a [whisperFrameLen]float32
-	for fi, feat := range frames {
+	for i, feat := range sub {
 		if feat.energy < threshE {
+			curRun = 0
 			continue
 		}
-		zcr, corr := feat.zcr, feat.corr
+		zcr, corr, r1 := feat.zcr, feat.corr, feat.r1
 		if !feat.computed {
+			fi := startFrame + i
 			f := pcm[fi*whisperFrameHop : fi*whisperFrameHop+whisperFrameLen]
-			zcr, corr = computeWhisperFrame(f, &a)
+			zcr, corr, r1 = computeWhisperFrame(f, &a)
 		}
 		zcrs = append(zcrs, zcr)
 		corrs = append(corrs, corr)
+		r1s = append(r1s, r1)
 		if corr > .45 {
 			voiced++
 		}
+		if corr > whisperStrongVoicedCorr {
+			voicedStrong++
+		}
+		if corr > whisperRunVoicedCorr {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
 	}
 	m.Active = len(zcrs)
+	m.VoicedStrong = voicedStrong
+	m.MaxVoicedRun = maxRun
+	if m.TotalFrames > 0 {
+		m.ActiveRatio = float64(m.Active) / float64(m.TotalFrames)
+	}
 	if m.Active < whisperMinActive {
 		return m
 	}
 	slices.Sort(zcrs)
 	slices.Sort(corrs)
+	slices.Sort(r1s)
 	m.ZCR = zcrs[len(zcrs)/2]
 	m.Periodicity = corrs[len(corrs)/2]
+	m.MedianR1 = r1s[len(r1s)/2]
 	m.Voiced = float64(voiced) / float64(m.Active)
 	m.Whisper = m.ZCR > .22 && m.Periodicity < .30 && m.Voiced < .18
 	return m
@@ -772,6 +876,7 @@ func acousticWhisperWithSumSq(pcm []float32, sumSq []float64) whisperMetrics {
 	if math.Sqrt(peakE/whisperFrameLen) < 1e-5 {
 		return m
 	}
+	m.TotalFrames = numFrames
 	// Exact global peak-relative energy gate (rms >= peak*0.2 <=> e >= peakE*0.04).
 	threshE := peakE * (whisperPeakRatio * whisperPeakRatio)
 	var eStack [512]float64
@@ -782,42 +887,74 @@ func acousticWhisperWithSumSq(pcm []float32, sumSq []float64) whisperMetrics {
 	for fi := range numFrames {
 		energies = append(energies, sumSq[fi*2+5]-sumSq[fi*2])
 	}
-	noise05, lowContrast := noiseFloorAndContrast(energies)
+	noise05, _, robustPeak98, snrDB, lowContrast := energyEnvelopeStats(energies)
 	m.LowContrast = lowContrast
-	if !lowContrast && noise05*whisperNoiseGateFactor > threshE {
-		threshE = noise05 * whisperNoiseGateFactor
+	m.SNRDB = snrDB
+	if !lowContrast {
+		if robustPeak98 > 0 {
+			threshE = robustPeak98 * (whisperPeakRatio * whisperPeakRatio)
+		}
+		if noise05*whisperNoiseGateFactor > threshE {
+			threshE = noise05 * whisperNoiseGateFactor
+		}
 	}
 	var zcrStack [512]float64
 	var corrStack [512]float64
+	var r1Stack [512]float64
 	zcrs := zcrStack[:0]
 	corrs := corrStack[:0]
+	r1s := r1Stack[:0]
 	if numFrames > len(zcrStack) {
 		zcrs = make([]float64, 0, numFrames)
 		corrs = make([]float64, 0, numFrames)
+		r1s = make([]float64, 0, numFrames)
 	}
 	voiced := 0
+	voicedStrong := 0
+	curRun := 0
+	maxRun := 0
 	var a [whisperFrameLen]float32
 	for fi := range numFrames {
 		e := sumSq[fi*2+5] - sumSq[fi*2]
 		if e < threshE {
+			curRun = 0
 			continue
 		}
 		f := pcm[fi*whisperFrameHop : fi*whisperFrameHop+whisperFrameLen]
-		zcr, best := computeWhisperFrame(f, &a)
+		zcr, best, r1 := computeWhisperFrame(f, &a)
 		zcrs = append(zcrs, zcr)
 		corrs = append(corrs, best)
+		r1s = append(r1s, r1)
 		if best > .45 {
 			voiced++
 		}
+		if best > whisperStrongVoicedCorr {
+			voicedStrong++
+		}
+		if best > whisperRunVoicedCorr {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
 	}
 	m.Active = len(zcrs)
+	m.VoicedStrong = voicedStrong
+	m.MaxVoicedRun = maxRun
+	if m.TotalFrames > 0 {
+		m.ActiveRatio = float64(m.Active) / float64(m.TotalFrames)
+	}
 	if m.Active < whisperMinActive {
 		return m
 	}
 	slices.Sort(zcrs)
 	slices.Sort(corrs)
+	slices.Sort(r1s)
 	m.ZCR = zcrs[len(zcrs)/2]
 	m.Periodicity = corrs[len(corrs)/2]
+	m.MedianR1 = r1s[len(r1s)/2]
 	m.Voiced = float64(voiced) / float64(m.Active)
 	m.Whisper = m.ZCR > .22 && m.Periodicity < .30 && m.Voiced < .18
 	return m

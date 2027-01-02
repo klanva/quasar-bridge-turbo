@@ -669,8 +669,79 @@ func TestEffectiveWhisperGuardsSteamHissWhileKeepingRealWhisper(t *testing.T) {
 
 	// 5. High-frequency steam hiss burst (ZCR > 0.58, e.g. 0.685 on Mini 2 multicooker) -> suppressed.
 	if w, reason := effectiveWhisper(whisperMetrics{
-		Active: 100, ZCR: 0.685, Periodicity: 0.19, Voiced: 0.08, LowContrast: false, Whisper: true,
+		Active: 100, TotalFrames: 200, ZCR: 0.685, Periodicity: 0.19, Voiced: 0.08, LowContrast: false, Whisper: true,
 	}); w || reason != "hiss" {
 		t.Fatalf("extreme high-frequency hiss not suppressed: w=%v reason=%q", w, reason)
+	}
+
+	// 6. Real whisper with a loud 30ms click/cup-clink impulse (like Mini 2 turn e2357796):
+	// robust p98 peak must ignore the impulse and STILL detect the real whisper.
+	whisperWithClick := make([]float32, 16000*3)
+	for i := range whisperWithClick {
+		amp := 0.0003
+		if i >= 8000 && i < 36000 {
+			amp = 0.015
+		}
+		if i >= 16000 && i < 16480 { // 30ms loud cup clink (15x louder than whisper)
+			amp = 0.25
+		}
+		whisperWithClick[i] = float32(amp * (r.Float64()*2 - 1))
+	}
+	mClick := acousticWhisper(whisperWithClick)
+	if mClick.Active < 100 || !mClick.Whisper || mClick.LowContrast {
+		t.Fatalf("whisper with loud click starved or misclassified: %+v", mClick)
+	}
+	if w, reason := effectiveWhisper(mClick); !w || reason != "" {
+		t.Fatalf("whisper with loud click suppressed: w=%v reason=%q", w, reason)
+	}
+
+	// 7. High-frequency (>4.5 kHz) steam hiss (first-order differenced white noise, matching
+	// Mini 2 multicooker zcr≈0.67) produces aperiodic noise with strongly negative r1 (< -0.35).
+	hfHiss := make([]float32, 16000*3)
+	var prevW float64
+	for i := range hfHiss {
+		amp := 0.0003
+		if i >= 8000 && i < 36000 {
+			amp = 0.02
+		}
+		w := r.Float64()*2 - 1
+		v := w - prevW
+		prevW = w
+		hfHiss[i] = float32(amp * v)
+	}
+	mHF := acousticWhisper(hfHiss)
+	if !mHF.Whisper || mHF.MedianR1 >= whisperMinHumanR1 {
+		t.Fatalf("high-frequency steam hiss expected raw Whisper=true and r1 < %.2f, got %+v", whisperMinHumanR1, mHF)
+	}
+	if w, reason := effectiveWhisper(mHF); w || reason != "hiss" {
+		t.Fatalf("high-frequency steam hiss not suppressed by hiss/r1 guard: w=%v reason=%q m=%+v", w, reason, mHF)
+	}
+
+	// 8. Sustained voiced vowels drowned inside noisy frames (like turn 717f30e5 with 32 voiced frames).
+	if w, reason := effectiveWhisper(whisperMetrics{
+		Active: 200, TotalFrames: 300, ZCR: 0.32, Periodicity: 0.22, Voiced: 0.14,
+		VoicedStrong: 24, MaxVoicedRun: 12, LowContrast: false, Whisper: true,
+	}); w || reason != "voiced_speech" {
+		t.Fatalf("sustained voiced speech veto failed: w=%v reason=%q", w, reason)
+	}
+
+	// 9. Wall-to-wall stationary noise (>85% active across >=2s clip with <15 dB SNR).
+	if w, reason := effectiveWhisper(whisperMetrics{
+		Active: 270, TotalFrames: 300, ActiveRatio: 0.90, SNRDB: 13.0,
+		ZCR: 0.34, Periodicity: 0.18, Voiced: 0.02, LowContrast: false, Whisper: true,
+	}); w || reason != "stationary_noise" {
+		t.Fatalf("stationary noise occupancy veto failed: w=%v reason=%q", w, reason)
+	}
+
+	// 10. Post-spotter Tail selection prefers Stream 2 on 2-stream VoiceInput turns.
+	fullBad := whisperMetrics{Active: 120, ZCR: 0.40, Periodicity: 0.18, Voiced: 0.05, Whisper: true}
+	tailVoiced := whisperMetrics{Active: 80, ZCR: 0.11, Periodicity: 0.78, Voiced: 0.85, Whisper: false}
+	chosen, usedTail := selectWhisperMetrics(fullBad, whisperDiag{Streams: 2, Tail: tailVoiced})
+	if !usedTail || chosen.Whisper {
+		t.Fatalf("selectWhisperMetrics did not prefer post-spotter Stream 2 tail: usedTail=%v chosen=%+v", usedTail, chosen)
+	}
+	chosen1, usedTail1 := selectWhisperMetrics(fullBad, whisperDiag{Streams: 1, Tail: tailVoiced})
+	if usedTail1 || !chosen1.Whisper {
+		t.Fatalf("selectWhisperMetrics unexpectedly used tail on 1-stream turn: usedTail=%v chosen=%+v", usedTail1, chosen1)
 	}
 }
