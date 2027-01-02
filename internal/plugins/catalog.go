@@ -45,6 +45,7 @@ type Catalog struct {
 	url, path  string
 	initErr    error
 	lazyRoot   string
+	needsLoad  bool
 	loadOnce   sync.Once
 	loaded     atomic.Bool
 	revokedGen atomic.Uint64
@@ -55,24 +56,9 @@ type Catalog struct {
 	revoked    map[string]string
 }
 
-type bundledCacheKey struct {
-	dir, target, model, gstreamer string
-	shell, audio                  bool
-}
-type bundledCacheEntry struct {
-	source Source
-	err    error
-}
-
-var bundledSourceCache sync.Map // map[bundledCacheKey]bundledCacheEntry
+var bundledVerified sync.Map // map[string]error keyed by dir + "\x00" + file + "\x00" + sha256
 
 func bundledSource(dir string) (Source, error) {
-	d := deviceForSelect()
-	key := bundledCacheKey{dir: dir, target: d.Target, model: d.Model, gstreamer: d.GStreamer, shell: d.Shell, audio: d.Audio}
-	if cached, ok := bundledSourceCache.Load(key); ok {
-		e := cached.(bundledCacheEntry)
-		return e.source, e.err
-	}
 	data, err := bundled.Scripts.ReadFile(dir + "/plugin.json")
 	if err != nil {
 		return Source{}, err
@@ -81,21 +67,26 @@ func bundledSource(dir string) (Source, error) {
 	if err != nil {
 		return Source{}, err
 	}
-	target, a, err := m.selectFor(d)
+	target, a, err := m.selectFor(deviceForSelect())
 	if err != nil {
-		bundledSourceCache.Store(key, bundledCacheEntry{err: err})
 		return Source{}, err
 	}
-	if err := copyBundled(dir, a, io.Discard); err != nil {
-		bundledSourceCache.Store(key, bundledCacheEntry{err: err})
-		return Source{}, err
+	vkey := dir + "\x00" + a.File + "\x00" + a.SHA256
+	if v, ok := bundledVerified.Load(vkey); ok {
+		if verr, _ := v.(error); verr != nil {
+			return Source{}, verr
+		}
+	} else {
+		if err := copyBundled(dir, a, io.Discard); err != nil {
+			bundledVerified.Store(vkey, err)
+			return Source{}, err
+		}
+		bundledVerified.Store(vkey, error(nil))
 	}
-	src := Source{
+	return Source{
 		Manifest: m, Raw: data, Target: target, Artifact: a,
 		Pin: Pin{Repository: "builtin/" + m.ID, Tag: "v" + m.Version, ManifestSHA256: digestOf(data)},
-	}
-	bundledSourceCache.Store(key, bundledCacheEntry{source: src})
-	return src, nil
+	}, nil
 }
 
 // IsBundled checks the actual package, including installed snapshots that
@@ -129,7 +120,7 @@ func newCatalog(root string, gh *GitHub, ecosystem string, deferLoad bool) *Cata
 	if !configured || address == legacyCatalogURL || address == "https://raw.githubusercontent.com/skrashevich/quasar-bridge/plugin-catalog/catalog.json" {
 		address = DefaultCatalogURL
 	}
-	c := &Catalog{github: gh, url: address, ecosystem: ecosystem, lazyRoot: root}
+	c := &Catalog{github: gh, url: address, ecosystem: ecosystem, lazyRoot: root, needsLoad: true}
 	if err := c.validateURL(root); err != nil {
 		c.initErr = err
 		c.loaded.Store(true)
@@ -158,7 +149,7 @@ func (c *Catalog) validateURL(root string) error {
 // most once. When 0 plugins are installed, startup defers all flash/SHA-256 work
 // until the panel or a plugin operation accesses the catalog.
 func (c *Catalog) ensureLoaded() {
-	if c.loaded.Load() {
+	if !c.needsLoad || c.loaded.Load() {
 		return
 	}
 	c.loadOnce.Do(func() {

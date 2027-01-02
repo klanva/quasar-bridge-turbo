@@ -47,7 +47,6 @@ type tokenCacheEntry struct {
 	cachedModTime time.Time
 	cachedSize    int64
 	cachedValid   bool
-	lastStat      time.Time
 	bgRefreshing  bool
 	lockSem       chan struct{}
 }
@@ -56,7 +55,6 @@ var (
 	storeCacheMu sync.RWMutex
 	storeCaches  = map[string]*tokenCacheEntry{}
 
-	statCacheTTL          = 5 * time.Second
 	proactiveRefreshLead  = 10 * time.Minute
 	proactiveMinWait      = 30 * time.Second
 	proactiveMaxSleep     = 5 * time.Minute
@@ -200,7 +198,6 @@ func (s *Store) invalidateCache() {
 	if e := storeCaches[path]; e != nil {
 		e.cachedValid = false
 		e.cached = credentials{}
-		e.lastStat = time.Time{}
 	}
 	storeCacheMu.Unlock()
 }
@@ -219,7 +216,6 @@ func (s *Store) updateCache(path string, c credentials) {
 	e.cachedModTime = modTime
 	e.cachedSize = size
 	e.cachedValid = true
-	e.lastStat = time.Now()
 	storeCacheMu.Unlock()
 }
 
@@ -236,22 +232,13 @@ func (s *Store) tryCachedToken(account *Status) (token string, ok bool, triggerR
 	}
 	cachedModTime := e.cachedModTime
 	cachedSize := e.cachedSize
-	lastStat := e.lastStat
 	c := e.cached
 	bgRefreshing := e.bgRefreshing
 	storeCacheMu.RUnlock()
 
-	now := time.Now()
-	if lastStat.IsZero() || now.Sub(lastStat) > statCacheTTL {
-		modTime, size, statOK := statPrivate(path)
-		if !statOK || !cachedModTime.Equal(modTime) || cachedSize != size {
-			return "", false, false
-		}
-		storeCacheMu.Lock()
-		if cur := storeCaches[path]; cur != nil && cur.cachedValid && cur.cachedModTime.Equal(modTime) && cur.cachedSize == size {
-			cur.lastStat = now
-		}
-		storeCacheMu.Unlock()
+	modTime, size, statOK := statPrivate(path)
+	if !statOK || !cachedModTime.Equal(modTime) || cachedSize != size {
+		return "", false, false
 	}
 	if !c.signedIn() {
 		return "", false, false

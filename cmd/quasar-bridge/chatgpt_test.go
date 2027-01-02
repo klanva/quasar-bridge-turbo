@@ -149,8 +149,8 @@ func TestChatGPTWebSearchLocationOptionalEnv(t *testing.T) {
 		t.Fatalf("unexpected WebSearchLocation with explicit tz: %+v", got)
 	}
 
-	// Responses API must receive the same low-latency voice defaults.
-	respCfg := config{LLMAPI: "responses", LLMBaseURL: "https://api.openai.com/v1", LLMModel: "gpt-5.4-nano"}
+	// Responses API must receive the same low-latency voice defaults when prompt cache is enabled.
+	respCfg := config{LLMAPI: "responses", LLMBaseURL: "https://api.openai.com/v1", LLMModel: "gpt-5.4-nano", LLMPromptCache: true}
 	respCfg.AssistantTools.Timezone = "Europe/Berlin"
 	rc := newLLMClient(respCfg, "test-key")
 	if rc.PromptCacheKey != "quasar-bridge-voice-v1" || rc.TextVerbosity != "low" || rc.SearchContextSize != "low" || rc.WebSearchLocation["country"] != "US" {

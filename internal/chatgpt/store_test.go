@@ -378,12 +378,12 @@ func TestTryCachedTokenWindowAndAsyncTrigger(t *testing.T) {
 	seed := func(remain time.Duration) {
 		c := activeCredentials()
 		c.ExpiresAt = time.Now().Add(remain)
+		saveFixture(t, s, c)
+		s.updateCache(s.Path, c)
 		storeCacheMu.Lock()
-		e := tokenCacheFor(s.Path)
-		e.cached = c
-		e.cachedValid = true
-		e.lastStat = time.Now()
-		e.bgRefreshing = false
+		if e := storeCaches[s.Path]; e != nil {
+			e.bgRefreshing = false
+		}
 		storeCacheMu.Unlock()
 	}
 
@@ -411,6 +411,15 @@ func TestTryCachedTokenWindowAndAsyncTrigger(t *testing.T) {
 	tok, ok, trigger = s.tryCachedToken(nil)
 	if !ok || tok != "access-secret" || trigger {
 		t.Fatalf("20m remaining: ok=%v tok=%q trigger=%v, want true/access-secret/false", ok, tok, trigger)
+	}
+
+	// Removing the credentials file must invalidate the cached token immediately.
+	if err := os.Remove(s.Path); err != nil {
+		t.Fatal(err)
+	}
+	tok, ok, trigger = s.tryCachedToken(nil)
+	if ok || tok != "" || trigger {
+		t.Fatalf("after remove: ok=%v tok=%q trigger=%v, want false/empty/false", ok, tok, trigger)
 	}
 }
 
