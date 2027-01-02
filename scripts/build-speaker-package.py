@@ -24,21 +24,30 @@ def check_elf(path, arch):
         raise ValueError(f"package requires a Linux {arch} ELF binary: {path.name}")
 
 
-def build(arch="arm64", output=None, binary=None, tag=None, upx=False, airplay_package=None):
+def build(arch="arm64", output=None, binary=None, tag=None, upx=False, airplay_package=None, fast_ntp=None):
     if tag is not None and not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)|-(?:beta|rc)[1-9][0-9]*(?:\.(?:0|[1-9][0-9]*))?)?", tag):
         raise ValueError("release tag must be vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH.N, or vMAJOR.MINOR.PATCH-(beta|rc)N[.M]")
     version = tag[1:] if tag else "dev"
     output = Path(output or ROOT / f"dist/quasar-bridge-linux-{arch}.tar.gz").resolve()
     with tempfile.TemporaryDirectory(prefix="quasar-speaker-") as tmp:
         executable = Path(tmp) / "quasar-bridge"
+        fast_ntp_exec = None
+        env = dict(os.environ, CGO_ENABLED="0", GOOS="linux",
+                   GOARCH="arm" if arch == "armv7" else "arm64", GOARM="7")
         if binary:
             shutil.copy2(binary, executable)
         else:
-            env = dict(os.environ, CGO_ENABLED="0", GOOS="linux",
-                       GOARCH="arm" if arch == "armv7" else "arm64", GOARM="7")
             subprocess.run(["go", "build", "-trimpath", f"-ldflags=-s -w -X github.com/skrashevich/quasar-bridge/internal/update.Version={version}", "-o",
                             str(executable), "./cmd/quasar-bridge"], cwd=ROOT, env=env, check=True)
+            fast_ntp_exec = Path(tmp) / "fast-ntp"
+            subprocess.run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o",
+                            str(fast_ntp_exec), "./cmd/fast-ntp"], cwd=ROOT, env=env, check=True)
+        if fast_ntp:
+            fast_ntp_exec = Path(tmp) / "fast-ntp"
+            shutil.copy2(fast_ntp, fast_ntp_exec)
         check_elf(executable, arch)
+        if fast_ntp_exec is not None:
+            check_elf(fast_ntp_exec, arch)
         if upx:
             subprocess.run(["upx", "-6", "--no-lzma", str(executable)], check=True)
             subprocess.run(["upx", "-t", str(executable)], check=True)
@@ -48,6 +57,8 @@ def build(arch="arm64", output=None, binary=None, tag=None, upx=False, airplay_p
                   for path in sorted((ROOT / "docs/licenses").glob("*.txt"))]
         files += [("bin/quasar-bridge", executable.read_bytes()),
                   ("ARCH", (arch + "\n").encode()), ("VERSION", (version + "\n").encode())]
+        if fast_ntp_exec is not None:
+            files += [("bin/fast-ntp", fast_ntp_exec.read_bytes())]
         if airplay_package:
             # Optional offline upgrade media only. install.sh never copies
             # this directory into app/ or app.previous/.
@@ -86,9 +97,10 @@ if __name__ == "__main__":
     parser.add_argument("--arch", choices=("arm64", "armv7"), default="arm64")
     parser.add_argument("--output")
     parser.add_argument("--binary", help="prebuilt static Linux executable for the selected architecture")
+    parser.add_argument("--fast-ntp", help="optional prebuilt static Linux fast-ntp executable for the selected architecture")
     parser.add_argument("--tag", help="stable or beta release tag (defaults to a dev archive)")
     parser.add_argument("--airplay-package", help="optional verified files for offline migration of an existing receiver")
     parser.add_argument("--upx", action="store_true",
                         help="compress with UPX -6 --no-lzma and verify before packaging")
     args = parser.parse_args()
-    build(args.arch, args.output, args.binary, args.tag, args.upx, args.airplay_package)
+    build(args.arch, args.output, args.binary, args.tag, args.upx, args.airplay_package, args.fast_ntp)

@@ -53,6 +53,18 @@ for name in bin start.sh control.sh install.sh setup.sh uninstall.sh firmware.sh
  cp -R "$package/$name" "$stage/$name"
 done
 chmod 0755 "$stage/"*.sh "$stage/bin/quasar-bridge"
+if [ -f "$stage/bin/fast-ntp" ]; then
+ chmod 0755 "$stage/bin/fast-ntp"
+ fast_ntp_dir=${QUASAR_FAST_NTP_DIR:-/data/opt/bin}
+ if [ -d /data ] || [ -n "${QUASAR_FAST_NTP_DIR:-}" ]; then
+  if mkdir -p "$fast_ntp_dir" 2>/dev/null; then
+   cp "$stage/bin/fast-ntp" "$fast_ntp_dir/fast-ntp.new" &&
+    chmod 0755 "$fast_ntp_dir/fast-ntp.new" &&
+    mv -f "$fast_ntp_dir/fast-ntp.new" "$fast_ntp_dir/fast-ntp" ||
+    rm -f "$fast_ntp_dir/fast-ntp.new"
+  fi
+ fi
+fi
 if [ ! -e "$state/config.json" ]; then
  cp "$stage/config.device.example.json" "$state/config.json"
 fi

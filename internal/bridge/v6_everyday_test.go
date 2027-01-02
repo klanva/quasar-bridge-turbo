@@ -56,9 +56,9 @@ func TestSentenceSplitterV6ImmediateRussianCutsAndGuards(t *testing.T) {
 		t.Fatalf("abbreviation dot should not cut at EOB, got %q", got)
 	}
 
-	// Bare-number tail guard on word fallback (>=65 runes): must NOT split right after "15 " before "градусов".
+	// Bare-number tail guard on word fallback (>=42 runes): must NOT split right after "15 " before "градусов".
 	var s7 sentenceSplitter
-	prefix := "По текущему прогнозу днём в городе сохранится прохладная погода около 15 "
+	prefix := "Сегодня днём в городе ожидается прохлада 15 "
 	if got := s7.Feed(prefix); len(got) != 0 {
 		t.Fatalf("bare number tail should not split, got %q", got)
 	}

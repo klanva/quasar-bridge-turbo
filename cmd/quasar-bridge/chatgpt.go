@@ -28,6 +28,9 @@ func newLLMClient(cfg config, apiKey string) *llm.Client {
 	if cfg.LLMAPI == "chatgpt" || cfg.LLMAPI == "responses" {
 		if cfg.LLMPromptCache {
 			c.PromptCacheKey = "quasar-bridge-voice-v1"
+			if cfg.LLMAPI == "responses" {
+				c.PromptCacheRetention = "24h"
+			}
 		}
 		c.TextVerbosity = "low"
 		c.SearchContextSize = "low"

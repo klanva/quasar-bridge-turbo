@@ -452,6 +452,72 @@ func TestRefresherWaitAndBackoffCaps(t *testing.T) {
 	}
 }
 
+func TestStartRefresherWaitsForNTPSyncBeforeRefreshing(t *testing.T) {
+	origNow := nowFunc
+	origPoll := clockSyncPollWait
+	origInit := proactiveInitialDelay
+	defer func() {
+		nowFunc = origNow
+		clockSyncPollWait = origPoll
+		proactiveInitialDelay = origInit
+	}()
+
+	var clockSynced atomic.Bool
+	var polls atomic.Int32
+	nowFunc = func() time.Time {
+		polls.Add(1)
+		if !clockSynced.Load() {
+			return time.Date(1970, time.January, 1, 0, 0, 0, 0, time.UTC)
+		}
+		return time.Now()
+	}
+	clockSyncPollWait = 15 * time.Millisecond
+	proactiveInitialDelay = 5 * time.Millisecond
+
+	var refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"post-ntp-access","refresh_token":"post-ntp-refresh","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer server.Close()
+
+	// Use an expired credential file; while clockSynced == false (1970) StartRefresher
+	// must NEVER touch it or enter a 5-minute sleep.
+	s := fixtureStore(t)
+	s.tokenURL = server.URL
+	c := activeCredentials()
+	c.ExpiresAt = time.Now().Add(-time.Hour)
+	saveFixture(t, s, c)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.StartRefresher(ctx)
+
+	// Wait for at least 3 pre-NTP polls: zero refreshes and nothing cached as valid.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && polls.Load() < 3 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if polls.Load() < 3 {
+		t.Fatalf("expected >=3 pre-NTP clock polls, got %d", polls.Load())
+	}
+	if refreshes.Load() != 0 {
+		t.Fatalf("StartRefresher refreshed before NTP clock sync: refreshes=%d", refreshes.Load())
+	}
+
+	// Simulate NTP jump to current wall time: StartRefresher must wake on the next
+	// 15ms poll and refresh the expired credential immediately.
+	clockSynced.Store(true)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && refreshes.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("StartRefresher did not refresh after NTP clock jump: refreshes=%d", refreshes.Load())
+	}
+}
+
 func TestExchangeRetriesResponseHeaderTimeout(t *testing.T) {
 	for _, msg := range []string{
 		"http2: timeout awaiting response headers",

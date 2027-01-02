@@ -7,6 +7,7 @@ export QUASAR_DATA_DIR="$state"
 pidfile=$state/bridge.pid
 # BusyBox firmware clears /tmp at boot; a power loss must not leave autostart locked.
 lock=/tmp/quasar-bridge-service.lock
+logfile=${QUASAR_LOG_FILE:-/tmp/quasar-bridge.log}
 health=http://127.0.0.1:8443/healthz
 fail() { echo "$*" >&2; exit 1; }
 if command -v usleep >/dev/null 2>&1; then
@@ -41,21 +42,21 @@ running() {
 start() {
  if running; then healthy; return; fi
  if port_in_use && healthy; then fail 'Port 8443 already serves another bridge; stop its old launcher first.'; fi
- if [ -f "$state/service.log" ] && [ "$(wc -c < "$state/service.log")" -gt 1048576 ]; then
-  mv -f "$state/service.log" "$state/service.log.1"
+ if [ -f "$logfile" ] && [ "$(wc -c < "$logfile")" -gt 1048576 ]; then
+  mv -f "$logfile" "$logfile.1"
  fi
- nohup "$package/start.sh" >> "$state/service.log" 2>&1 < /dev/null &
+ nohup "$package/start.sh" >> "$logfile" 2>&1 < /dev/null &
  spid=$!
  echo "$spid" > "$pidfile"
  i=0
  while [ "$i" -lt "$poll_max" ]; do
-  if running && port_in_use && healthy; then echo 'Bridge started and healthy'; return; fi
+  if port_in_use && running && healthy; then echo 'Bridge started and healthy'; return; fi
   kill -0 "$spid" 2>/dev/null || break
   nap
   i=$((i+1))
  done
  stop
- fail "Bridge did not become ready; inspect $state/service.log"
+ fail "Bridge did not become ready; inspect $logfile"
 }
 stop() {
  if running; then
@@ -76,7 +77,7 @@ case "$action" in
   exec sh "$package/start.sh" -chatgpt-auth "${action#chatgpt-}"
   ;;
  status) running && healthy || exit 1; echo "Bridge healthy (PID $pid)"; exit 0 ;;
- logs) exec tail -n 100 "$state/service.log" ;;
+ logs) exec tail -n 100 "$logfile" ;;
  start|stop|restart)
   mkdir "$lock" 2>/dev/null || fail "Service operation in progress ($lock)."
   trap 'rmdir "$lock"' EXIT

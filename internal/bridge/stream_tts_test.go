@@ -74,9 +74,9 @@ func TestSentenceSplitterFirstTokenImmediateAndWordFallback(t *testing.T) {
 	longNoPunct := " и обычно подают тёплыми с картофельной или творожной начинкой на завтрак"
 	got := s2.Feed(longNoPunct)
 	if len(got) != 1 {
-		t.Fatalf("expected 1 word-boundary fallback chunk for >65-rune run-on, got %q", got)
+		t.Fatalf("expected 1 word-boundary fallback chunk for >42-rune run-on, got %q", got)
 	}
-	if len([]rune(got[0])) < 60 {
+	if len([]rune(got[0])) < 40 {
 		t.Fatalf("fallback chunk too short (would chop prosody): %q", got[0])
 	}
 }

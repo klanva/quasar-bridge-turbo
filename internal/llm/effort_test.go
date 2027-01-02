@@ -29,7 +29,14 @@ func TestEffortCatalogAndScope(t *testing.T) {
 	}
 	check(client, "one", "low", "catalog")
 	check(client, "two", "minimal", "catalog")
-	check(client, "missing", "", "fallback")
+	check(client, "missing", "none", "fallback")
+	hostedClient := client
+	hostedClient.HostedTools = []string{"web_search"}
+	check(hostedClient, "missing", "low", "fallback")
+	noCacheChatGPT := Client{API: "chatgpt", Model: "missing"}
+	check(noCacheChatGPT, "missing", "none", "fallback")
+	noCacheChatGPT.HostedTools = []string{"web_search"}
+	check(noCacheChatGPT, "missing", "low", "fallback")
 	class := client
 	class.Classifier = true
 	class.recordEffort("one", "none", 22)
@@ -63,9 +70,13 @@ func TestEffortCatalogAndScope(t *testing.T) {
 
 func TestEffortRejectionRemembered(t *testing.T) {
 	for _, classifier := range []bool{true, false} {
-		calls := 0
+		var efforts []string
 		c := testResponses(t, func(r map[string]any) (int, string) {
-			calls++
+			effort := ""
+			if m, ok := r["reasoning"].(map[string]any); ok {
+				effort, _ = m["effort"].(string)
+			}
+			efforts = append(efforts, effort)
 			if r["reasoning"] != nil {
 				return 400, `{"error":{"param":"reasoning.effort","code":"unsupported_value"}}`
 			}
@@ -84,8 +95,9 @@ func TestEffortRejectionRemembered(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if calls != 3 {
-			t.Fatalf("repeated failed attempt %d", calls)
+		// Turn 1 steps down none -> low -> nil (3 calls); Turn 2 remembers both rejections (1 call).
+		if len(efforts) != 4 || efforts[0] != "none" || efforts[1] != "low" || efforts[2] != "" || efforts[3] != "" {
+			t.Fatalf("classifier=%v efforts=%v, want [none low \"\" \"\"]", classifier, efforts)
 		}
 	}
 }

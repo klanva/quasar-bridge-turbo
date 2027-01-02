@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 	"time"
 )
@@ -33,8 +32,8 @@ type Pin struct {
 }
 
 var (
-	githubRepoRE   = regexp.MustCompile("^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?/[a-zA-Z0-9_.-]{1,100}$")
-	githubCommitRE = regexp.MustCompile("^[0-9a-f]{40}$")
+	githubRepoRE   = &lazyRegexp{expr: "^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?/[a-zA-Z0-9_.-]{1,100}$"}
+	githubCommitRE = &lazyRegexp{expr: "^[0-9a-f]{40}$"}
 )
 
 func ValidRepository(repo string) bool {
@@ -43,7 +42,7 @@ func ValidRepository(repo string) bool {
 
 // A legacy release has no ID in its tag. A monorepo release has exactly
 // one plugin, with a tag such as shopping-list-v1.2.0.
-var releaseTagRE = regexp.MustCompile(`^(?:([a-z][a-z0-9-]{0,37})-)?v([0-9.]{1,32})$`)
+var releaseTagRE = &lazyRegexp{expr: `^(?:([a-z][a-z0-9-]{0,37})-)?v([0-9.]{1,32})$`}
 
 func splitTag(tag string) (id, version string, ok bool) {
 	parts := releaseTagRE.FindStringSubmatch(tag)

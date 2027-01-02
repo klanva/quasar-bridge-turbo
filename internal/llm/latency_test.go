@@ -77,8 +77,8 @@ func TestUnsupportedOptionalParameters(t *testing.T) {
 		return 200, responseOK
 	})
 	c.PromptCache = true
-	if got, err := c.Complete(WithSimpleRequest(t.Context()), nil, false); err != nil || got != "ok" || calls != 3 {
-		t.Fatalf("%q %v, calls=%d", got, err, calls)
+	if got, err := c.Complete(WithSimpleRequest(t.Context()), nil, false); err != nil || got != "ok" || calls != 4 {
+		t.Fatalf("%q %v, calls=%d (want 4: drop cache, step none->low->nil)", got, err, calls)
 	}
 	calls = 0
 	c = testResponses(t, func(map[string]any) (int, string) {

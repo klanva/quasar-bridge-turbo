@@ -61,6 +61,8 @@ var (
 	proactiveMaxBackoff   = 2 * time.Minute
 	proactiveInitialDelay = 500 * time.Millisecond
 	cachedTokenMinRemain  = 15 * time.Second
+	clockSyncPollWait     = 500 * time.Millisecond
+	nowFunc               = time.Now
 )
 
 func tokenCacheFor(path string) *tokenCacheEntry {
@@ -337,7 +339,7 @@ func (s *Store) RefreshRejected(ctx context.Context, rejected string) (string, e
 
 func nextRefresherWait(err error, expiresAt time.Time, backoff time.Duration) (wait, nextBackoff time.Duration) {
 	if err == nil {
-		wait = time.Until(expiresAt) - proactiveRefreshLead
+		wait = expiresAt.Sub(nowFunc()) - proactiveRefreshLead
 		if wait < proactiveMinWait {
 			wait = proactiveMinWait
 		}
@@ -386,6 +388,21 @@ func (s *Store) StartRefresher(ctx context.Context) {
 		for {
 			if ctx.Err() != nil {
 				return
+			}
+			// Wait for NTP clock sync on embedded speakers booting with a 1970 RTC
+			// so we never cache an expired token as "+56 years valid" or sleep 5m.
+			if nowFunc().Year() < 2024 {
+				if timer == nil {
+					timer = time.NewTimer(clockSyncPollWait)
+				} else {
+					timer.Reset(clockSyncPollWait)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+				}
+				continue
 			}
 			stepCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			_, expiresAt, err := s.refreshLockedWithExpiry(stepCtx, nil, proactiveRefreshLead, "", false, false)

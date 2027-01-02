@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -129,9 +130,9 @@ func main() {
 		return
 	}
 	// Tune Go GC for 238 MB ARM64 speakers: cut mid-turn GC pauses ~4x while
-	// keeping a hard-ish 48 MiB soft memory ceiling. Operators can override via env.
+	// keeping a hard-ish 56 MiB soft memory ceiling. Operators can override via env.
 	if _, ok := os.LookupEnv("GOMEMLIMIT"); !ok {
-		debug.SetMemoryLimit(48 << 20)
+		debug.SetMemoryLimit(56 << 20)
 	}
 	if _, ok := os.LookupEnv("GOGC"); !ok {
 		debug.SetGCPercent(400)
@@ -152,10 +153,7 @@ func main() {
 		fmt.Println("Speaker endpoint updated; restart the voice service to apply")
 		return
 	}
-	diagnosticLogs := newDiagnosticLog(1 << 20)
-	logger := slog.New(slog.NewJSONHandler(io.MultiWriter(os.Stderr, diagnosticLogs), nil))
-	slog.SetDefault(logger)
-	slog.Info("quasar-bridge starting", "version", update.Version)
+	diagnosticLogs := newDiagnosticLog(256 << 10)
 	diagnostics := 0
 	if *query != "" {
 		diagnostics++
@@ -190,6 +188,14 @@ func main() {
 	if *editPlugin != "" {
 		diagnostics++
 	}
+	var logWriter io.Writer = os.Stderr
+	if diagnostics == 0 {
+		asyncStderr := newAsyncWriter(os.Stderr, 128)
+		defer asyncStderr.Close()
+		logWriter = asyncStderr
+	}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(io.MultiWriter(logWriter, diagnosticLogs), nil)))
+	slog.Info("quasar-bridge starting", "version", update.Version)
 	if diagnostics > 1 {
 		slog.Error("diagnostic flags are mutually exclusive")
 		os.Exit(2)
@@ -276,11 +282,6 @@ func main() {
 		}
 		return
 	}
-	if diagnostics == 0 {
-		asyncStderr := newAsyncWriter(os.Stderr, 128)
-		defer asyncStderr.Close()
-		slog.SetDefault(slog.New(slog.NewJSONHandler(io.MultiWriter(asyncStderr, diagnosticLogs), nil)))
-	}
 	var clientCount, serverCount atomic.Int64
 	subscriptions := new(bridge.SubscriptionMonitor)
 	proxy := &bridge.Proxy{Subscriptions: subscriptions, Upstream: cfg.Upstream, FrameObserver: func(direction string, kind websocket.MessageType, data []byte, frame wire.Frame) {
@@ -336,8 +337,10 @@ func main() {
 	}}
 	logs := new(journal.Writer)
 	startedAt := time.Now()
-	smartWebSearch := strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SMART_WEB_SEARCH")), "1") ||
-		strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SMART_WEB_SEARCH")), "true")
+	smartWebSearch := true
+	if v := strings.TrimSpace(os.Getenv("QUASAR_SMART_WEB_SEARCH")); v != "" {
+		smartWebSearch = !strings.EqualFold(v, "0") && !strings.EqualFold(v, "false")
+	}
 	searchCues := strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SEARCH_CUES")), "1") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("QUASAR_SEARCH_CUES")), "true")
 	tuning := &bridge.RuntimeTuning{}
@@ -566,7 +569,7 @@ func main() {
 
 		proxy.Voice = configuration.plugins.store.VoicePolicy
 		voice, _ := proxy.Voice()
-		if !voice.Offline() && cfg.LLMAPI == "chatgpt" && (cfg.LLMReasoningEffort == "auto" || cfg.Routing.Classifier.ReasoningEffort == "auto") {
+		if !voice.Offline() && cfg.LLMAPI == "chatgpt" && (cfg.LLMReasoningEffort == "auto" || cfg.LLMReasoningEffort == "none" || cfg.Routing.Classifier.ReasoningEffort == "auto") {
 			go func() {
 				backoffs := []time.Duration{0, 5 * time.Second, 20 * time.Second, 60 * time.Second}
 				for i, wait := range backoffs {
@@ -616,7 +619,7 @@ func main() {
 		if prewarmURL != "" || chatGPTStore != nil {
 			proxy.OnConnect = func(c context.Context) {
 				if prewarmURL != "" {
-					netproxy.WarmOnWake(c, lc.HTTP, prewarmURL, 25*time.Second)
+					netproxy.WarmOnWake(c, lc.HTTP, prewarmURL, 60*time.Second)
 				}
 				if chatGPTStore != nil {
 					chatGPTStore.WarmToken(c)
@@ -639,7 +642,7 @@ func main() {
 			if prewarmURL != "" || chatGPTStore != nil {
 				n.OnVoiceWake = func() {
 					if prewarmURL != "" {
-						netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 25*time.Second)
+						netproxy.WarmOnWake(ctx, lc.HTTP, prewarmURL, 60*time.Second)
 					}
 					if chatGPTStore != nil {
 						chatGPTStore.WarmToken(ctx)
@@ -781,6 +784,7 @@ func main() {
 	err = serveBridgeHTTPWithDiagnostics(server, cfg.TLSCert, cfg.TLSKey, cleanupServices, panel, cfg.Diagnostics.NetworkAccess, func() {
 		close(listenersReady)
 		bridge.WarmHotPath()
+		go func() { _, _ = x509.SystemCertPool() }()
 	})
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("listener failed")

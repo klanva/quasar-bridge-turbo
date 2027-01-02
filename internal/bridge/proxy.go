@@ -117,8 +117,13 @@ func (p *Proxy) upstreamHTTPClient() *http.Client {
 	}
 	p.httpOnce.Do(func() {
 		dialer := &net.Dialer{
-			Timeout:       6 * time.Second,
-			KeepAlive:     15 * time.Second,
+			Timeout: 6 * time.Second,
+			KeepAliveConfig: net.KeepAliveConfig{
+				Enable:   true,
+				Idle:     15 * time.Second,
+				Interval: 3 * time.Second,
+				Count:    3,
+			},
 			FallbackDelay: -1, // Skip Happy Eyeballs IPv6 probe stall on IPv4-first speakers.
 		}
 		p.httpClient = &http.Client{

@@ -150,6 +150,25 @@ class PackageTest(unittest.TestCase):
             binary.write_bytes(program + b"x")
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
+    def test_fast_ntp_bundled_and_arch_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge = root / "bridge"
+            fast_ntp = root / "fast-ntp"
+            bridge.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00" + bytes(44))
+            fast_ntp.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00" + bytes(44))
+            output = root / "with-ntp.tar.gz"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/build-speaker-package.py"),
+                "--arch", "arm64", "--binary", str(bridge),
+                "--fast-ntp", str(fast_ntp), "--output", str(output),
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with tarfile.open(output) as archive:
+                self.assertEqual(sorted(n for n in archive.getnames() if n.startswith("bin/")),
+                                 ["bin/fast-ntp", "bin/quasar-bridge"])
+                self.assertEqual(archive.getmember("bin/fast-ntp").mode, 0o755)
+
     def test_wrong_architecture_does_not_produce_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

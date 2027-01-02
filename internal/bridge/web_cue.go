@@ -137,23 +137,21 @@ func (n *Native) cueCache() *webCueCache {
 	return defaultWebCueCache
 }
 
-// startEarlyCueTimer schedules a natural filler phrase when an LLM turn is
-// likely searching the web (EarlyCueDelay) or takes longer than expected before
-// emitting its first text token (SlowCueDelay). Cancelled immediately on the
-// first text delta or turn completion so fast replies stay completely clean.
-func (n *Native) startEarlyCueTimer(p *nativeRequest, text string) func() {
+const defaultSlowCueDelay = 1000 * time.Millisecond
+
+// startEarlyCueTimer schedules a natural filler phrase when SearchCues is
+// explicitly enabled and an LLM turn takes longer than SlowCueDelay (default
+// 1000ms) before emitting its first text token. Real web_search turns fire
+// immediately on the onWebSearchStart SSE event (triggerWebSearchCue) rather
+// than on a blind 350ms false-positive regex timer. Cancelled immediately on
+// the first text delta or turn completion so fast replies stay completely clean.
+func (n *Native) startEarlyCueTimer(p *nativeRequest, _ string) func() {
 	if !n.searchCuesEnabled() {
 		return func() {}
 	}
-	var delay time.Duration
-	if needsWebSearch(text) {
-		delay = n.EarlyCueDelay
-	}
+	delay := n.SlowCueDelay
 	if delay <= 0 {
-		delay = n.SlowCueDelay
-	}
-	if delay <= 0 {
-		return func() {}
+		delay = defaultSlowCueDelay
 	}
 	stop := make(chan struct{})
 	var once sync.Once
@@ -390,8 +388,9 @@ func (n *Native) triggerWebSearchCue(p *nativeRequest) {
 				p.cancel()
 				return
 			}
+			musicPlaying := p.musicPlaying
 			n.mu.Unlock()
-			p.audio.leadInFrames = defaultAudioLeadInFrames
+			p.audio.leadInFrames = audioLeadInFrames(musicPlaying)
 			p.audio.next()
 			p.audio.source.discardAudio = false
 			var outAudio []byte
@@ -613,7 +612,7 @@ func extractOggHeadAndTags(b []byte) (head, tags []byte, ok bool) {
 }
 
 const (
-	maxFastAudioCacheEntries = 24
+	maxFastAudioCacheEntries = 64
 	maxFastAudioEntryBytes   = 64 * 1024
 )
 
@@ -697,6 +696,11 @@ func (c *ttsAudioCache) put(text string, speak *server.TServerMessage, pages [][
 func isStaticFastPathPhrase(speech string) bool {
 	speech = strings.TrimSpace(speech)
 	if speech == "" || len(speech) > 120 || strings.Contains(speech, "<speaker") {
+		return false
+	}
+	// Exclude dynamic Russian spoken time/date answers ("Сейчас четырнадцать часов...",
+	// "Сегодня четверг, второе января.") which contain no ASCII digits yet vary constantly.
+	if strings.HasPrefix(speech, "Сейчас ") || strings.HasPrefix(speech, "Сегодня ") {
 		return false
 	}
 	for i := 0; i < len(speech); i++ {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,9 +105,11 @@ type speculativeRun struct {
 	preNextTTSBytes  int
 	preNextTTSReady  bool
 	preNextTTSClosed bool
-	whisperChecked   bool
-	whisper          bool
-	whisperSnapPCMMS int
+	whisperChecked    bool
+	whisper           bool
+	whisperSnapPCMMS  int
+	whisperSnapActive int
+	whisperSnapFrames int
 
 	result Resolution
 	err    error
@@ -432,11 +435,15 @@ type nativeRequest struct {
 	webSearchSeen                   atomic.Bool
 	telemetryMu                     sync.Mutex
 	telemetry                       llm.ResponseTelemetry
-	specAttempts                    int
-	spec                            *speculativeRun
-	specTimerCancel                 context.CancelFunc
-	specCandidate                   string
-	specPartialN                    int
+	specAttempts          int
+	spec                  *speculativeRun
+	specTimerCancel       context.CancelFunc
+	specCancelGraceCancel context.CancelFunc
+	specFlickerCand       string
+	specFlickerNorm       string
+	specFlickerCanon      string
+	specCandidate         string
+	specPartialN          int
 	turnStarted                     time.Time
 	firstTTSAt                      time.Time
 	soundRequest                    *sound.Request
@@ -503,6 +510,7 @@ type Native struct {
 	opusPrimer           *opusPrimerCache
 	fastAudio            *ttsAudioCache
 	ttsWatchdogTimeout   time.Duration
+	specFlickerGrace     time.Duration
 	autoWhisperEnvSet    bool
 	autoWhisperEnv       bool
 	OnRoute              func(id, route string)
@@ -554,6 +562,16 @@ func (n *Native) speculativeASREnabled() bool {
 	return n.SpeculativeASR
 }
 
+func (n *Native) smartWebSearchEnabled() bool {
+	if n.Tuning != nil {
+		return n.Tuning.SmartWebSearch.Load()
+	}
+	if e, ok := n.resolver.(*Engine); ok {
+		return e.SmartWebSearch
+	}
+	return false
+}
+
 func (n *Native) autoWhisperEnabled() bool {
 	if n.Tuning != nil {
 		return n.Tuning.AutoWhisper.Load()
@@ -582,6 +600,10 @@ func (n *Native) stopSpecLocked(p *nativeRequest) {
 	if p.specTimerCancel != nil {
 		p.specTimerCancel()
 		p.specTimerCancel = nil
+	}
+	if p.specCancelGraceCancel != nil {
+		p.specCancelGraceCancel()
+		p.specCancelGraceCancel = nil
 	}
 	if p.spec != nil {
 		n.cleanupSpecPreTTSLocked(p.spec)
@@ -939,6 +961,38 @@ func (n *Native) ClientFrameWithState(ctx context.Context, k websocket.MessageTy
 			n.micStreams[p.header.GetStreamId()] = p
 		}
 		n.disarmListenLocked()
+		var prevTTSID, prevNextTTSID string
+		var prevNextTTSClosed bool
+		if !isText {
+			if prev := n.listenTurn; prev != nil && prev != p && !prev.canceled && !prev.audioClosed {
+				n.finishListening(prev)
+				prev.canceled = true
+				prev.cancel()
+				n.stopSpecLocked(prev)
+				n.takeCloudLocked(prev, true)
+				if prev.speech == nil || prev.speech.rule.Mode != VoiceOffline {
+					prevTTSID = prev.ttsID
+					prevNextTTSID = prev.nextTTSID
+					prevNextTTSClosed = prev.nextTTSClosed
+				}
+				if prev.nextTTSID != "" {
+					if prev.nextTTSReady || prev.nextTTSClosed {
+						delete(n.tts, prev.nextTTSID)
+					}
+					if prev.nextTTSStream != 0 {
+						delete(n.streams, prev.nextTTSStream)
+						n.blocked[prev.nextTTSStream] = prev
+					}
+					prev.nextTTSID = ""
+					prev.nextTTSText = ""
+					prev.nextTTSStream = 0
+					prev.nextTTSBuf = nil
+					prev.nextTTSBytes = 0
+					prev.nextTTSReady = false
+					prev.nextTTSClosed = false
+				}
+			}
+		}
 		n.listenTurn = p
 		if n.WarmConnection != nil && !p.isText && !p.offline() && !n.voice.Offline() {
 			n.WarmConnection(n.ctx)
@@ -951,6 +1005,14 @@ func (n *Native) ClientFrameWithState(ctx context.Context, k websocket.MessageTy
 			n.notify(p, "listening.started")
 		}
 		n.mu.Unlock()
+		if prevTTSID != "" {
+			id := prevTTSID
+			n.wg.Go(func() { _ = n.sendCancel(n.writeCtx(), id) })
+		}
+		if prevNextTTSID != "" && !prevNextTTSClosed && prevNextTTSID != prevTTSID {
+			id := prevNextTTSID
+			n.wg.Go(func() { _ = n.sendCancel(n.writeCtx(), id) })
+		}
 		if p.speech != nil {
 			return n.startRecognition(p, speechCtx)
 		}
@@ -1250,6 +1312,12 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 					p.spec.preTTSClosed = false
 				} else {
 					p.spec.preTTSClosed = true
+					if p.spec.result.fastPath && n.fastAudio != nil &&
+						isStaticFastPathPhrase(p.spec.preTTSText) &&
+						(!n.autoWhisperEnabled() || (p.spec.whisperChecked && !p.spec.whisper)) &&
+						p.spec.preTTSSpeak != nil && len(p.spec.preTTSBuf) > 0 {
+						n.fastAudio.put(p.spec.preTTSText, p.spec.preTTSSpeak, p.spec.preTTSBuf)
+					}
 					launchNextSpec = p.spec
 				}
 			}
@@ -1873,7 +1941,7 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 					p.firstTTSAt = time.Now()
 				}
 				if !p.audioStarted && !p.audioIsProgress {
-					p.audio.leadInFrames = defaultAudioLeadInFrames
+					p.audio.leadInFrames = audioLeadInFrames(p.musicPlaying)
 				}
 				p.audio.next()
 				p.audio.source.discardAudio = p.audioIsProgress
@@ -1967,7 +2035,8 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 			p.turnStarted = fbStart
 			n.mu.Unlock()
 			n.wg.Go(func() {
-				fbCtx := llm.WithResponseTelemetry(p.ctx, func(rt llm.ResponseTelemetry) {
+				fbCtx := llm.WithTraceTag(p.ctx, p.reqTag())
+				fbCtx = llm.WithResponseTelemetry(fbCtx, func(rt llm.ResponseTelemetry) {
 					p.setTelemetry(rt)
 				})
 				var splitter *sentenceSplitter
@@ -2084,6 +2153,10 @@ func (n *Native) serverFrameResolved(ctx context.Context, k websocket.MessageTyp
 				p.specTimerCancel()
 				p.specTimerCancel = nil
 			}
+			if p.specCancelGraceCancel != nil {
+				p.specCancelGraceCancel()
+				p.specCancelGraceCancel = nil
+			}
 			logFinal = true
 			logAsr = asr
 			logAggregate = aggregate
@@ -2155,6 +2228,10 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 	if p.specTimerCancel != nil {
 		p.specTimerCancel()
 		p.specTimerCancel = nil
+	}
+	if p.specCancelGraceCancel != nil {
+		p.specCancelGraceCancel()
+		p.specCancelGraceCancel = nil
 	}
 	// Keep p.spec intact until either spec miss cleans it up under n.mu or
 	// promoteSpecPreTTS hands off preTTSID/preNextTTSID atomically under serverMu+mu.
@@ -2243,7 +2320,11 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			matched := !spec.aborted.Load() && finalNorm == spec.norm
 			if !matched && !spec.aborted.Load() && specCanonMatch(finalCanon, spec.canonical) && !ShouldUsePerRequestTTSMarkup(text) {
 				if specRes, ok := n.resolver.(speculativeResolver); ok {
-					if specRes.PreviewRoute(p.ctx, text).Route == spec.decision.Route {
+					finalDecision := specRes.PreviewRoute(p.ctx, text)
+					wsMatch := !n.smartWebSearchEnabled() || (skipWebSearchForSmartMode(text, nil) == skipWebSearchForSmartMode(spec.text, nil))
+					if finalDecision.Route == spec.decision.Route &&
+						finalDecision.Rule == spec.decision.Rule &&
+						wsMatch {
 						matched = true
 					}
 				}
@@ -2277,17 +2358,27 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				whisperChecked := spec.whisperChecked
 				specWhisper := spec.whisper
 				specSnapPCMMS := spec.whisperSnapPCMMS
+				specSnapActive := spec.whisperSnapActive
+				specSnapFrames := spec.whisperSnapFrames
 				n.mu.Unlock()
 
 				// When speculative Pre-TTS was synthesized mid-utterance, reuse the
-				// snapshot whisper verdict directly if <400ms of new PCM arrived since
-				// snapshot (0ms wait on the Pre-TTS promotion path); otherwise run
-				// synchronous FinishWithTiming so a pre-roll snapshot never plays loud
-				// Pre-TTS over a whispered request.
+				// snapshot whisper verdict directly when <25 active speech frames
+				// (250ms of actual speech; trailing EPD silence adds 0 active frames)
+				// arrived since snapshot. Otherwise run incremental FinishWithTiming
+				// (<1ms) so a pre-roll snapshot never plays loud Pre-TTS over a whisper.
+				const maxReuseActiveFramesDelta = 25
 				if hasPreTTS && n.autoWhisperEnabled() && (ws != nil || len(audioInput) > 0) {
 					skipSyncWhisper := false
 					if whisperChecked && ws != nil {
-						if curPCMMS, ok := ws.DrainPCMMS(); ok && curPCMMS-specSnapPCMMS < 400 {
+						if specSnapFrames > 0 {
+							if curActive, newActive, ok := ws.ActiveSpeechFramesSince(specSnapFrames); ok &&
+								newActive < maxReuseActiveFramesDelta &&
+								absInt(curActive-specSnapActive) < maxReuseActiveFramesDelta {
+								skipSyncWhisper = true
+								slog.Info("acoustic_whisper_reused", "request", p.reqTag(), "whisper", specWhisper, "snap_active", specSnapActive, "final_active", curActive, "new_active", newActive)
+							}
+						} else if curPCMMS, ok := ws.DrainPCMMS(); ok && curPCMMS-specSnapPCMMS < 400 {
 							skipSyncWhisper = true
 							slog.Info("acoustic_whisper_reused", "request", p.reqTag(), "whisper", specWhisper, "snap_pcm_ms", specSnapPCMMS, "final_pcm_ms", curPCMMS)
 						}
@@ -2906,6 +2997,7 @@ func (n *Native) playCachedStaticTTS(p *nativeRequest, cached *cachedStaticTTS) 
 	if p.firstTTSAt.IsZero() {
 		p.firstTTSAt = time.Now()
 	}
+	musicPlaying := p.musicPlaying
 	n.mu.Unlock()
 
 	speakBytes, err := (wire.Frame{Server: speak, Prefix: []byte("AAPI")}).Marshal()
@@ -2916,7 +3008,7 @@ func (n *Native) playCachedStaticTTS(p *nativeRequest, cached *cachedStaticTTS) 
 		return err
 	}
 	var o oggSpeech
-	o.leadInFrames = defaultAudioLeadInFrames
+	o.leadInFrames = audioLeadInFrames(musicPlaying)
 	o.next()
 	var repacked []byte
 	repackOK := true
@@ -3121,6 +3213,26 @@ var incompleteSpecTailWords = map[string]bool{
 	"можно": true, "нужно": true, "надо": true,
 }
 
+var trailingImperativeSpecWords = map[string]bool{
+	"расскажи": true,
+	"скажи":    true,
+	"объясни":  true,
+}
+
+// isIncompleteSpecTail blocks dangling sentence fragments while allowing
+// complete Russian questions that finish with a trailing imperative
+// (e.g. "...в каких они были нарядах расскажи").
+func isIncompleteSpecTail(fields []string) bool {
+	if len(fields) == 0 {
+		return true
+	}
+	last := fields[len(fields)-1]
+	if len(fields) >= 4 && trailingImperativeSpecWords[last] {
+		return false
+	}
+	return incompleteSpecTailWords[last]
+}
+
 func normalizeSpecText(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = strings.ReplaceAll(s, "ё", "е")
@@ -3220,6 +3332,8 @@ var specBrandBigrams = map[string]string{
 	"ай фон":         "iphone",
 	"плей стейшн":    "playstation",
 	"play station":   "playstation",
+	"скай лейк":      "skylake",
+	"sky lake":       "skylake",
 }
 
 var specBrandTokens = map[string]string{
@@ -3279,6 +3393,8 @@ var specBrandTokens = map[string]string{
 	"клод":        "claude",
 	"дипсик":      "deepseek",
 	"опенаи":      "openai",
+	"натура":      "natura",
+	"датсун":      "datsun",
 	// Unit plural normalization so ITN symbols match singular/genitive spoken forms.
 	"процент":  "процентов",
 	"процента": "процентов",
@@ -3414,6 +3530,320 @@ func collapseRepeatedLetters(s string) string {
 	return b.String()
 }
 
+const defaultSpecFlickerGrace = 150 * time.Millisecond
+
+var specMidFillers = map[string]bool{
+	"ну":  true,
+	"вот": true,
+	"же":  true,
+	"а":   true,
+	"да":  true,
+}
+
+var specInterrogativeWords = map[string]string{
+	"кто": "кто", "кого": "кто", "кому": "кто", "кем": "кто",
+	"что": "что", "чего": "что", "чему": "что", "чем": "что",
+	"где": "где", "куда": "куда", "откуда": "откуда",
+	"когда": "когда", "почему": "почему", "зачем": "зачем",
+	"сколько": "сколько", "почем": "сколько",
+	"как": "как",
+	"какой": "какой", "какая": "какой", "какое": "какой", "какие": "какой", "каких": "какой",
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func sameSpecDigits(a, b string) bool {
+	var da, db []rune
+	for _, r := range a {
+		if unicode.IsDigit(r) {
+			da = append(da, r)
+		}
+	}
+	for _, r := range b {
+		if unicode.IsDigit(r) {
+			db = append(db, r)
+		}
+	}
+	return slices.Equal(da, db)
+}
+
+func sameSpecNegation(a, b string) bool {
+	countNeg := func(s string) (ne, net, ni, bez int) {
+		for w := range strings.FieldsSeq(s) {
+			switch w {
+			case "не":
+				ne++
+			case "нет":
+				net++
+			case "ни":
+				ni++
+			case "без":
+				bez++
+			}
+		}
+		return
+	}
+	a1, a2, a3, a4 := countNeg(a)
+	b1, b2, b3, b4 := countNeg(b)
+	return a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4
+}
+
+func sameSpecInterrogatives(a, b string) bool {
+	collect := func(s string) []string {
+		var out []string
+		for w := range strings.FieldsSeq(s) {
+			if stem, ok := specInterrogativeWords[w]; ok {
+				out = append(out, stem)
+			}
+		}
+		return out
+	}
+	return slices.Equal(collect(a), collect(b))
+}
+
+func hasASCIILetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+// translitLatinToCyrillic maps Latin brand tokens to simple Russian phonetic
+// equivalents so Yandex ASR Cyrillic<->Latin rescoring drift (e.g. "natura"
+// vs "натура", "datsun" vs "дацан") matches without false-matching unrelated words.
+func translitLatinToCyrillic(s string) string {
+	if !hasASCIILetter(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 'a' || c > 'z' {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			b.WriteRune(r)
+			i += size
+			continue
+		}
+		rest := s[i:]
+		switch {
+		case strings.HasPrefix(rest, "shch"):
+			b.WriteString("щ")
+			i += 4
+			continue
+		case strings.HasPrefix(rest, "sch"):
+			b.WriteString("ш")
+			i += 3
+			continue
+		case strings.HasPrefix(rest, "sh"):
+			b.WriteString("ш")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ch"):
+			b.WriteString("ч")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "zh"):
+			b.WriteString("ж")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "kh"):
+			b.WriteString("х")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ts"):
+			b.WriteString("ц")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ph"):
+			b.WriteString("ф")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "th"):
+			b.WriteString("т")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ck"):
+			b.WriteString("к")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "qu"):
+			b.WriteString("кв")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "oo"):
+			b.WriteString("у")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ee"), strings.HasPrefix(rest, "ea"):
+			b.WriteString("и")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ai"), strings.HasPrefix(rest, "ay"):
+			b.WriteString("ай")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ei"), strings.HasPrefix(rest, "ey"):
+			b.WriteString("ей")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "oi"), strings.HasPrefix(rest, "oy"):
+			b.WriteString("ой")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ou"):
+			b.WriteString("ау")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "ya"):
+			b.WriteString("я")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "yu"):
+			b.WriteString("ю")
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "yo"):
+			b.WriteString("е")
+			i += 2
+			continue
+		}
+		switch c {
+		case 'a':
+			b.WriteString("а")
+		case 'b':
+			b.WriteString("б")
+		case 'c':
+			if i+1 < len(s) && (s[i+1] == 'e' || s[i+1] == 'i' || s[i+1] == 'y') {
+				b.WriteString("с")
+			} else {
+				b.WriteString("к")
+			}
+		case 'd':
+			b.WriteString("д")
+		case 'e':
+			b.WriteString("е")
+		case 'f':
+			b.WriteString("ф")
+		case 'g':
+			b.WriteString("г")
+		case 'h':
+			b.WriteString("х")
+		case 'i', 'y':
+			b.WriteString("и")
+		case 'j':
+			b.WriteString("дж")
+		case 'k', 'q':
+			b.WriteString("к")
+		case 'l':
+			b.WriteString("л")
+		case 'm':
+			b.WriteString("м")
+		case 'n':
+			b.WriteString("н")
+		case 'o':
+			b.WriteString("о")
+		case 'p':
+			b.WriteString("п")
+		case 'r':
+			b.WriteString("р")
+		case 's':
+			b.WriteString("с")
+		case 't':
+			b.WriteString("т")
+		case 'u':
+			b.WriteString("у")
+		case 'v', 'w':
+			b.WriteString("в")
+		case 'x':
+			b.WriteString("кс")
+		case 'z':
+			b.WriteString("з")
+		}
+		i++
+	}
+	return b.String()
+}
+
+func tokenMultisetJaccard(a, b []string) float64 {
+	if len(a) == 0 && len(b) == 0 {
+		return 1
+	}
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	counts := make(map[string]int, len(a))
+	for _, w := range a {
+		counts[w]++
+	}
+	inter := 0
+	for _, w := range b {
+		if counts[w] > 0 {
+			counts[w]--
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func stripSpecMidFillers(tokens []string) []string {
+	out := make([]string, 0, len(tokens))
+	for _, w := range tokens {
+		if !specMidFillers[w] {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func levenshteinBounded(a, b []rune, limit int) int {
+	if absInt(len(a)-len(b)) > limit {
+		return limit + 1
+	}
+	if len(a) == 0 {
+		return len(b)
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	prev := make([]int, len(b)+1)
+	curr := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		curr[0] = i
+		rowMin := curr[0]
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			v := min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+			curr[j] = v
+			if v < rowMin {
+				rowMin = v
+			}
+		}
+		if rowMin > limit {
+			return limit + 1
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(b)]
+}
+
 func specCanonMatch(a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -3421,14 +3851,57 @@ func specCanonMatch(a, b string) bool {
 	if a == b {
 		return true
 	}
-	ca := strings.ReplaceAll(a, " ", "")
-	cb := strings.ReplaceAll(b, " ", "")
+	// Hard semantic invariants: never fuzzy-match across different numbers,
+	// negation polarity, or interrogative words.
+	if !sameSpecDigits(a, b) || !sameSpecNegation(a, b) || !sameSpecInterrogatives(a, b) {
+		return false
+	}
+	ta := translitLatinToCyrillic(a)
+	tb := translitLatinToCyrillic(b)
+	if ta == tb {
+		return true
+	}
+	ca := strings.ReplaceAll(ta, " ", "")
+	cb := strings.ReplaceAll(tb, " ", "")
 	if ca == cb && utf8.RuneCountInString(ca) >= 4 {
 		return true
 	}
 	da := collapseRepeatedLetters(ca)
 	db := collapseRepeatedLetters(cb)
-	return da == db && utf8.RuneCountInString(da) >= 4
+	if da == db && utf8.RuneCountInString(da) >= 4 {
+		return true
+	}
+	// Ignore harmless mid/edge filler particles (ну, вот, же, а, да) only when
+	// token Jaccard >= 0.85 and remaining content tokens match.
+	fa := strings.Fields(ta)
+	fb := strings.Fields(tb)
+	if tokenMultisetJaccard(fa, fb) >= 0.85 {
+		sa := stripSpecMidFillers(fa)
+		sb := stripSpecMidFillers(fb)
+		if len(sa) > 0 && len(sb) > 0 {
+			ja := strings.Join(sa, " ")
+			jb := strings.Join(sb, " ")
+			if ja == jb {
+				return true
+			}
+			sca := strings.ReplaceAll(ja, " ", "")
+			scb := strings.ReplaceAll(jb, " ", "")
+			if sca == scb && utf8.RuneCountInString(sca) >= 4 {
+				return true
+			}
+			if collapseRepeatedLetters(sca) == collapseRepeatedLetters(scb) && utf8.RuneCountInString(collapseRepeatedLetters(sca)) >= 4 {
+				return true
+			}
+		}
+	}
+	// Bounded fuzzy tolerance for Yandex final ASR rescoring drift:
+	// allow <=2 rune edit distance on >=12-rune transcripts.
+	ra := []rune(ta)
+	rb := []rune(tb)
+	if len(ra) >= 12 && len(rb) >= 12 && levenshteinBounded(ra, rb, 2) <= 2 {
+		return true
+	}
+	return false
 }
 
 // handleSpeculativePartialLocked inspects non-final AsrResult frames under n.mu.
@@ -3442,20 +3915,73 @@ func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.
 	cand := strings.TrimSpace(extractAsrRecognition(asr))
 	norm := normalizeSpecText(cand)
 	canon := canonicalSpecKey(cand)
+	agg := asr.GetAggregatedRecognition()
+	aggFinal := agg != nil && agg.GetIsFinal()
 	if p.spec != nil {
-		if norm == "" || norm == p.spec.norm || specCanonMatch(canon, p.spec.canonical) {
+		wsMatch := !n.smartWebSearchEnabled() || (skipWebSearchForSmartMode(cand, nil) == skipWebSearchForSmartMode(p.spec.text, nil))
+		if norm == "" || norm == p.spec.norm || (specCanonMatch(canon, p.spec.canonical) && wsMatch) {
+			if p.specCancelGraceCancel != nil {
+				p.specCancelGraceCancel()
+				p.specCancelGraceCancel = nil
+			}
 			return
+		}
+		// Short grace debounce before cancelling an already-running p.spec on
+		// transient mid-utterance shorter/prefix partial flicker.
+		isFlicker := !aggFinal && (strings.HasPrefix(p.spec.norm, norm) || utf8.RuneCountInString(norm) < utf8.RuneCountInString(p.spec.norm))
+		if isFlicker {
+			p.specFlickerCand = cand
+			p.specFlickerNorm = norm
+			p.specFlickerCanon = canon
+			if p.specCancelGraceCancel != nil {
+				return
+			}
+			grace := n.specFlickerGrace
+			if grace <= 0 {
+				grace = defaultSpecFlickerGrace
+			}
+			activeSpec := p.spec
+			gctx, gcancel := context.WithCancel(p.ctx)
+			p.specCancelGraceCancel = gcancel
+			n.wg.Go(func() {
+				timer := time.NewTimer(grace)
+				defer timer.Stop()
+				select {
+				case <-gctx.Done():
+					return
+				case <-timer.C:
+				}
+				n.mu.Lock()
+				if p.started || p.canceled || p.local || p.cloud || p.spec != activeSpec || p.specCancelGraceCancel == nil {
+					n.mu.Unlock()
+					return
+				}
+				p.specCancelGraceCancel = nil
+				n.cleanupSpecPreTTSLocked(p.spec)
+				p.spec.abort()
+				p.spec = nil
+				fc, fn, fcanon := p.specFlickerCand, p.specFlickerNorm, p.specFlickerCanon
+				n.armSpeculativeCandidateLocked(p, fc, fn, fcanon, false)
+				n.mu.Unlock()
+			})
+			return
+		}
+		if p.specCancelGraceCancel != nil {
+			p.specCancelGraceCancel()
+			p.specCancelGraceCancel = nil
 		}
 		n.cleanupSpecPreTTSLocked(p.spec)
 		p.spec.abort()
 		p.spec = nil
 	}
+	n.armSpeculativeCandidateLocked(p, cand, norm, canon, aggFinal)
+}
+
+func (n *Native) armSpeculativeCandidateLocked(p *nativeRequest, cand, norm, canon string, aggFinal bool) {
 	if p.specTimerCancel != nil {
 		p.specTimerCancel()
 		p.specTimerCancel = nil
 	}
-	agg := asr.GetAggregatedRecognition()
-	aggFinal := agg != nil && agg.GetIsFinal()
 	if !aggFinal && p.specAttempts >= 4 {
 		return
 	}
@@ -3483,7 +4009,7 @@ func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.
 		p.specPartialN = 0
 		return
 	}
-	if incompleteSpecTailWords[fields[len(fields)-1]] {
+	if isIncompleteSpecTail(fields) {
 		p.specCandidate = norm
 		p.specPartialN = 0
 		return
@@ -3498,7 +4024,9 @@ func (n *Native) handleSpeculativePartialLocked(p *nativeRequest, asr *asrproto.
 	idleDelay := n.SpeculativeIdleDelay
 	if idleDelay <= 0 {
 		idleDelay = 180 * time.Millisecond
-		if len(fields) >= 3 {
+		if singleWordFastPath {
+			idleDelay = 80 * time.Millisecond
+		} else if len(fields) >= 3 {
 			idleDelay = 140 * time.Millisecond
 		}
 	}
@@ -3569,6 +4097,8 @@ func (n *Native) startSpecPreTTS(p *nativeRequest, spec *speculativeRun, rawChun
 			spec.whisperChecked = true
 			spec.whisper = w
 			spec.whisperSnapPCMMS = snapDiag.PCMMS
+			spec.whisperSnapActive = snap.Active
+			spec.whisperSnapFrames = snapDiag.Frames
 			n.mu.Unlock()
 		}
 		if spec.aborted.Load() || p.ctx.Err() != nil {
@@ -3799,7 +4329,16 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 	}
 	whisper := p.inputWhisper
 	speak := spec.preTTSSpeak
+	wantFastCapture := spec.result.fastPath && !whisper && n.fastAudio != nil && isStaticFastPathPhrase(preText)
 	if speak == nil {
+		if wantFastCapture {
+			p.fastAudioCaptureID = preID
+			p.fastAudioCaptureText = preText
+			p.fastAudioCaptureStream = 0
+			p.fastAudioCaptureSpeak = nil
+			p.fastAudioCapturePages = nil
+			p.fastAudioCaptureBytes = 0
+		}
 		// Pre-TTS is still in flight upstream; serverFrame will deliver it directly.
 		n.mu.Unlock()
 		n.armTTSWatchdog(p, preID, preText, whisper)
@@ -3812,6 +4351,27 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 	spec.preTTSSpeak = nil
 	spec.preTTSBuf = nil
 	spec.preTTSBytes = 0
+	if wantFastCapture {
+		if closed && len(buf) > 0 {
+			n.fastAudio.put(preText, speak, buf)
+		} else if !closed {
+			p.fastAudioCaptureID = preID
+			p.fastAudioCaptureText = preText
+			p.fastAudioCaptureStream = streamID
+			p.fastAudioCaptureSpeak = proto.Clone(speak).(*server.TServerMessage)
+			p.fastAudioCapturePages = make([][]byte, 0, len(buf))
+			p.fastAudioCaptureBytes = 0
+			for _, pg := range buf {
+				if p.fastAudioCaptureBytes+len(pg) > maxFastAudioEntryBytes {
+					break
+				}
+				cp := make([]byte, len(pg))
+				copy(cp, pg)
+				p.fastAudioCapturePages = append(p.fastAudioCapturePages, cp)
+				p.fastAudioCaptureBytes += len(cp)
+			}
+		}
+	}
 
 	var nextID, nextText string
 	var nextReady, nextClosed bool
@@ -3852,10 +4412,11 @@ func (n *Native) promoteSpecPreTTS(p *nativeRequest, spec *speculativeRun, specD
 	}
 	singleShotComplete := closed && (nextID == "" || nextClosed) &&
 		specDone && spec.err == nil && spec.result.Route != "yandex" && !spec.hasPendingText()
+	musicPlaying := p.musicPlaying
 	n.mu.Unlock()
 
 	// p.audio is exclusively owned by n.serverMu; perform Ogg repacking outside n.mu.
-	p.audio.leadInFrames = defaultAudioLeadInFrames
+	p.audio.leadInFrames = audioLeadInFrames(musicPlaying)
 	p.audio.next()
 	p.audio.source.discardAudio = false
 	var outAudio []byte
@@ -4068,12 +4629,18 @@ func (n *Native) tryLaunchSpeculative(p *nativeRequest, text, norm, canonical st
 	}
 	if decision.Route == "fastpath" {
 		spec.result = Resolution{Route: "llm", Answer: fastAns, fastPath: true}
+		// If static audio is already in RAM cache, skip live WAN TtsGenerate so
+		// EndOfUtt replays locally in <1ms (and whisper turns still synthesize cleanly).
+		if n.fastAudio != nil && isStaticFastPathPhrase(fastAns) && n.fastAudio.get(fastAns) != nil {
+			return
+		}
 		if n.streamingTTSEnabled() {
 			spec.handleCompleteForPreTTS(fastAns, launchPreTTS)
 		}
 		return
 	}
-	resolveCtx := llm.WithWebSearchStart(withSpeculativeRun(specCtx), func() {
+	resolveCtx := llm.WithTraceTag(withSpeculativeRun(specCtx), p.reqTag())
+	resolveCtx = llm.WithWebSearchStart(resolveCtx, func() {
 		spec.markWebSearchStart()
 	})
 	resolveCtx = llm.WithResponseTelemetry(resolveCtx, func(rt llm.ResponseTelemetry) {

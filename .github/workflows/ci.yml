@@ -125,25 +125,15 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-      - name: Install UPX 5.2.1
-        shell: bash
-        run: |
-          archive="$RUNNER_TEMP/upx-5.2.1-amd64_linux.tar.xz"
-          curl --fail --location --retry 3 \
-            https://github.com/upx/upx/releases/download/v5.2.1/upx-5.2.1-amd64_linux.tar.xz \
-            --output "$archive"
-          echo "402162aad30af47e60dbd767fb2e64ca394ace9727ba1f40283641f1d1b91657  $archive" | sha256sum --check --strict
-          tar -xJf "$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/upx-5.2.1-amd64_linux" >> "$GITHUB_PATH"
-      - name: Build UPX-compressed standalone speaker archive
+      - name: Build standalone speaker archive
         shell: bash
         env:
           PACKAGE_ARCH: ${{ matrix.arch }}
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            python3 scripts/build-speaker-package.py --arch "$PACKAGE_ARCH" --upx --tag "$GITHUB_REF_NAME"
+            python3 scripts/build-speaker-package.py --arch "$PACKAGE_ARCH" --tag "$GITHUB_REF_NAME"
           else
-            python3 scripts/build-speaker-package.py --arch "$PACKAGE_ARCH" --upx
+            python3 scripts/build-speaker-package.py --arch "$PACKAGE_ARCH"
           fi
       - name: Keep speaker release assets
         if: inputs.upload-speaker

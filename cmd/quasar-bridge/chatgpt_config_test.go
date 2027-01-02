@@ -66,12 +66,22 @@ func TestChatGPTCredentialsChangeRequiresRestart(t *testing.T) {
 func TestNewLLMClientPromptCacheKeyRespectsOptOut(t *testing.T) {
 	for _, api := range []string{"chatgpt", "responses"} {
 		off := newLLMClient(config{LLMAPI: api, LLMPromptCache: false}, "k")
-		if off.PromptCacheKey != "" || off.PromptCache {
-			t.Fatalf("%s with LLMPromptCache=false got PromptCache=%v PromptCacheKey=%q", api, off.PromptCache, off.PromptCacheKey)
+		if off.PromptCacheKey != "" || off.PromptCache || off.PromptCacheRetention != "" {
+			t.Fatalf("%s with LLMPromptCache=false got PromptCache=%v PromptCacheKey=%q PromptCacheRetention=%q", api, off.PromptCache, off.PromptCacheKey, off.PromptCacheRetention)
+		}
+		if off.TextVerbosity != "low" || off.SearchContextSize != "low" {
+			t.Fatalf("%s missing low-latency defaults: verbosity=%q search=%q", api, off.TextVerbosity, off.SearchContextSize)
 		}
 		on := newLLMClient(config{LLMAPI: api, LLMPromptCache: true}, "k")
 		if on.PromptCacheKey == "" || !on.PromptCache {
 			t.Fatalf("%s with LLMPromptCache=true got PromptCache=%v PromptCacheKey=%q", api, on.PromptCache, on.PromptCacheKey)
+		}
+		wantRetention := ""
+		if api == "responses" {
+			wantRetention = "24h"
+		}
+		if on.PromptCacheRetention != wantRetention {
+			t.Fatalf("%s with LLMPromptCache=true got PromptCacheRetention=%q, want %q", api, on.PromptCacheRetention, wantRetention)
 		}
 	}
 }

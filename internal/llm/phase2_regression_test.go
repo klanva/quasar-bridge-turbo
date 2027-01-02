@@ -108,12 +108,16 @@ func TestUnlistedModelEffortCatalog(t *testing.T) {
 }
 
 func TestInvalidValueEffortFallbackAndNoWebSearchPoisoning(t *testing.T) {
-	t.Run("invalid_value falls back and caches without hosted tools", func(t *testing.T) {
-		calls := 0
+	t.Run("invalid_value falls back none->low->nil and caches without hosted tools", func(t *testing.T) {
+		var efforts []string
 		c := testResponses(t, func(r map[string]any) (int, string) {
-			calls++
+			effort := ""
+			if m, ok := r["reasoning"].(map[string]any); ok {
+				effort, _ = m["effort"].(string)
+			}
+			efforts = append(efforts, effort)
 			if r["reasoning"] != nil {
-				return http.StatusBadRequest, `{"error":{"param":"reasoning.effort","code":"invalid_value","message":"Invalid value: 'none'. Supported values are: 'low', 'medium', and 'high'."}}`
+				return http.StatusBadRequest, `{"error":{"param":"reasoning.effort","code":"invalid_value","message":"Invalid value: 'none'. Supported values are: 'medium', and 'high'."}}`
 			}
 			return http.StatusOK, responseOK
 		})
@@ -123,14 +127,14 @@ func TestInvalidValueEffortFallbackAndNoWebSearchPoisoning(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		// Turn 1: try none -> 400 invalid_value -> retry without reasoning (2 calls).
-		// Turn 2: remembers rejection -> skips none (1 call). Total = 3.
-		if calls != 3 {
-			t.Fatalf("calls = %d, want 3", calls)
+		// Turn 1: try none (400) -> low (400) -> nil (200) = 3 calls.
+		// Turn 2: remembers both rejections -> sends nil directly = 1 call. Total = 4.
+		if len(efforts) != 4 || efforts[0] != "none" || efforts[1] != "low" || efforts[2] != "" || efforts[3] != "" {
+			t.Fatalf("efforts = %v, want [none low \"\" \"\"]", efforts)
 		}
 	})
 
-	t.Run("web_search rejection does not poison EffortCache", func(t *testing.T) {
+	t.Run("web_search proactively clamps to low and isolates rejection cache from non-hosted turns", func(t *testing.T) {
 		var efforts []string
 		c := testResponses(t, func(r map[string]any) (int, string) {
 			effort := ""
@@ -147,16 +151,16 @@ func TestInvalidValueEffortFallbackAndNoWebSearchPoisoning(t *testing.T) {
 		c.HostedTools = []string{"web_search"}
 		c.Efforts = LoadEffortCache("")
 
-		// Turn 1: hosted web_search active -> none rejected -> retried without reasoning.
+		// Turn 1: hosted web_search active -> proactively clamped to "low" on attempt 1 (ZERO 400 roundtrips!).
 		if _, err := c.Complete(WithSimpleRequest(t.Context()), []Message{{Role: "user", Content: "курс доллара"}}, false); err != nil {
 			t.Fatalf("web_search turn failed: %v", err)
 		}
-		// Turn 2: WithoutHostedTools -> EffortCache must NOT be poisoned, so effort="none" is still sent!
+		// Turn 2: WithoutHostedTools -> effort="none" is sent directly.
 		if _, err := c.Complete(WithoutHostedTools(WithSimpleRequest(t.Context())), []Message{{Role: "user", Content: "привет"}}, false); err != nil {
 			t.Fatalf("non-web turn failed: %v", err)
 		}
-		if len(efforts) != 3 || efforts[0] != "none" || efforts[1] != "" || efforts[2] != "none" {
-			t.Fatalf("efforts sequence = %v, want [none \"\" none]", efforts)
+		if len(efforts) != 2 || efforts[0] != "low" || efforts[1] != "none" {
+			t.Fatalf("efforts sequence = %v, want [low none]", efforts)
 		}
 	})
 }

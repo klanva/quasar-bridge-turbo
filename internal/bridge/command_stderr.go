@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -22,7 +23,9 @@ func (s *commandStderr) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-var stderrCredential = regexp.MustCompile(`(?i)authorization|cookie|password|passwd|secret|api[-_ ]?key|(?:access|refresh|auth|id)[_-]?token|--token\b|\btoken["']?\s*[:=]|bearer\s|https?://[^\s]*[?@]|\b(?:sk-|gh[pousr]_)[a-z0-9_-]{12,}|"text"\s*:`)
+var getStderrCredential = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)authorization|cookie|password|passwd|secret|api[-_ ]?key|(?:access|refresh|auth|id)[_-]?token|--token\b|\btoken["']?\s*[:=]|bearer\s|https?://[^\s]*[?@]|\b(?:sk-|gh[pousr]_)[a-z0-9_-]{12,}|"text"\s*:`)
+})
 
 func (s *commandStderr) excerpt(text string, args []string, identifiers ...string) string {
 	const hidden = "[скрыто]"
@@ -40,7 +43,7 @@ func (s *commandStderr) excerpt(text string, args []string, identifiers ...strin
 	}
 	lines := strings.Split(strings.ToValidUTF8(string(raw), "�"), "\n")
 	for i, line := range lines {
-		if stderrCredential.MatchString(line) {
+		if getStderrCredential().MatchString(line) {
 			lines[i] = hidden
 		}
 	}

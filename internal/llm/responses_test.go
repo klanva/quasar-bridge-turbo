@@ -90,6 +90,10 @@ func TestResponsesHostedToolsAndDefaults(t *testing.T) {
 					if !reflect.DeepEqual(body["reasoning"], map[string]any{"effort": "none"}) {
 						t.Errorf("structured reasoning=%v want none", body["reasoning"])
 					}
+				} else if tc.wantTools {
+					if !reflect.DeepEqual(body["reasoning"], map[string]any{"effort": "low"}) {
+						t.Errorf("hosted tools reasoning=%v want low", body["reasoning"])
+					}
 				} else if _, ok := body["reasoning"]; ok {
 					t.Error("unspecified reasoning sent")
 				}

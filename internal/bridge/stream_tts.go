@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/skrashevich/quasar-bridge/internal/llm"
 	"github.com/skrashevich/quasar-bridge/internal/reply"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
 	header "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/common/event_header"
@@ -44,14 +45,17 @@ func (n *Native) canStream(p *nativeRequest) bool {
 }
 
 const (
-	firstSentenceMinRunes  = 4
-	nextSentenceMinRunes   = 18
-	firstClauseMinRunes    = 24
-	firstWordFallbackRunes = 65
-	nextClauseMinRunes     = 90
-	nextWordFallbackRunes  = 140
-	earlyKeepaliveInterval = 4 * time.Second
-	defaultTTSWatchdog     = 2500 * time.Millisecond
+	firstSentenceMinRunes   = 3
+	nextSentenceMinRunes    = 18
+	firstClauseMinRunes     = 18
+	firstWordFallbackRunes  = 42
+	secondClauseMinRunes    = 38
+	secondWordFallbackRunes = 70
+	nextClauseMinRunes      = 90
+	nextWordFallbackRunes   = 140
+	earlyKeepaliveInterval  = 4 * time.Second
+	defaultTTSWatchdog      = 2500 * time.Millisecond
+	whisperReadyWaitCap     = 20 * time.Millisecond
 )
 
 // Word-boundary regexes for live web-search intent. Using explicit boundaries
@@ -140,11 +144,126 @@ func needsWebSearch(text string) bool {
 	return false
 }
 
+var (
+	smartSkipRegexOnce     sync.Once
+	reSmartStrongLiveVeto  *regexp.Regexp
+	reSmartTemporalVeto    *regexp.Regexp
+	reSmartQuestionOrLook  *regexp.Regexp
+	reSmartPureReaction    *regexp.Regexp
+	reSmartTimelessExplain *regexp.Regexp
+	reSmartCreativeOrMath  *regexp.Regexp
+)
+
+func initSmartSkipRegexes() {
+	smartSkipRegexOnce.Do(func() {
+		reSmartStrongLiveVeto = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:` +
+			`поищ\p{L}*|погугл\p{L}*|загугл\p{L}*|гугл\p{L}*|ресерч\p{L}*|исследован\p{L}*|в интернете|в сети|на сайте|озон\p{L}*|вайлдберриз|авито|яндекс маркет\p{L}*|` +
+			`новост\p{L}*|сводк\p{L}*|погод\p{L}*|прогноз\p{L}*|курс\p{L}*|доллар\p{L}*|евро|юан\p{L}*|биткоин\p{L}*|крипт\p{L}*|акци(?:я|и|й|ю|ями|ях)|цен(?:а|ы|е|у|ой|ах|ник\p{L}*)|стои(?:т|л|ла|ли)|почем|скидк\p{L}*|распродаж\p{L}*|куп(?:ить|и|лю|им|ят)|прода\p{L}*|лекал\p{L}*|отзыв\p{L}*|рейтинг\p{L}*|обзор\p{L}*|` +
+			`работа(?:ет|ют|л|ла|ли)|экскурси\p{L}*|расписан\p{L}*|график|режим работы|открыт\p{L}*|закрыт\p{L}*|до скольк\p{L}*|во сколько|билет\p{L}*|афиш\p{L}*|концерт\p{L}*|матч\p{L}*|турнир\p{L}*|чемпионат\p{L}*|перекрест\p{L}*|` +
+			`встретил\p{L}*|встречал\p{L}*|отметил\p{L}*|отпраздновал\p{L}*|попраздновал\p{L}*|знаменитост\p{L}*|зарубежн\p{L}*|салют\p{L}*|фейерверк\p{L}*|пострадал\p{L}*|погиб\p{L}*|живы|ужин\p{L}*|завтрак\p{L}*|шведск\p{L}*|меню|наряд\p{L}*|гост(?:ей|ям|ях|и)|воева\p{L}*|войн\p{L}*|арми\p{L}*|президент\p{L}*|мэр\p{L}*|премьер\p{L}*|губернатор\p{L}*|политик\p{L}*|администрац\p{L}*|день рождени\p{L}*|` +
+			`дацан\p{L}*|храм\p{L}*|музе\p{L}*|театр\p{L}*|магазин\p{L}*|кафе|ресторан\p{L}*|аптек\p{L}*|клиник\p{L}*|росси\p{L}*|украин\p{L}*|франци\p{L}*|сша|америк\p{L}*|британ\p{L}*|` +
+			`маск\p{L}*|трамп\p{L}*|принц\p{L}*|гарри|уильям\p{L}*|зирис|зиллис|путин\p{L}*|байден\p{L}*|бузов\p{L}*|свифт|` +
+			`натур(?:а|ы|у|е)|скай лейк|актуальн\p{L}*|мод(?:е|ы|а)|тренд\p{L}*|в прокате|ближайш\p{L}*` +
+			`)(?:$|[^\p{L}\p{N}])`)
+
+		reSmartTemporalVeto = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:сегодня|вчера|завтра|сейчас|недавно|на днях|в этом году|в следующем году|на каникулах|новогодн\p{L}*|этой ночью|числа|выходн\p{L}*)(?:$|[^\p{L}\p{N}])`)
+
+		reSmartQuestionOrLook = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:кто|кого|кому|кем|что|чего|чему|чем|где|куда|откуда|когда|почему|зачем|сколько|какой|какая|какое|какие|каких|чей|чья|чье|чьи|ли|расскажи\p{L}*|скажи\p{L}*|подскажи\p{L}*|найд\p{L}*|провер\p{L}*|узна\p{L}*|посмотр\p{L}*|объясн\p{L}*|покаж\p{L}*)(?:$|[^\p{L}\p{N}])`)
+
+		reSmartPureReaction = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:` +
+			`да|ага|угу|понятно|ясно|хорошо|ладно|точно|конечно|с удовольствием|спасибо|благодарю|` +
+			`ты прав(?:а)?|красотк\p{L}*|золотой|молодец|умница|` +
+			`прекрасные дела|отличные дела|хорошие дела|береженого бог бережет|` +
+			`очень вкусно|вкусно пахнет|вкусная еда|вкусных блюд|мясо по дижонски|` +
+			`отдохнуть|чилить|не покупаю|мои слова|люблю|обожаю` +
+			`)(?:$|[^\p{L}\p{N}])`)
+
+		reSmartCreativeOrMath = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:` +
+			`сочини\p{L}*|придума\p{L}*|напиши\s+(?:стих\p{L}*|сказк\p{L}*|поздравлен\p{L}*|письм\p{L}*|текст\p{L}*)|расскажи\s+(?:анекдот\p{L}*|шутк\p{L}*|сказк\p{L}*)|` +
+			`как переводится|переведи|найди\s+(?:корень|синоним\p{L}*|антоним\p{L}*|площадь|периметр|производн\p{L}*|рифм\p{L}*)|` +
+			`сколько процентов|сравни два способа|при скольких градусах|температура (?:кипения|плавления|замерзания)|` +
+			`дата (?:рождения|смерти) пушкина|кто был последним императором` +
+			`)(?:$|[^\p{L}\p{N}])`)
+
+		reSmartTimelessExplain = regexp.MustCompile(`(?:^|[^\p{L}\p{N}])(?:` +
+			`почему|зачем|как\s+(?:быстро|правильно|лучше|следует|запечь|сварить|приготовить|пожарить|работает|устроен\p{L}*|летает|образует\p{L}*|происходит|выдохнуть|проснуться|уснуть|успокоиться|расслабиться|справиться|научиться)|` +
+			`научи|а если|из чего\s+\p{L}+\s+делают|` +
+			`что (?:они |это )?(?:значит|означает|означают)` +
+			`)(?:$|[^\p{L}\p{N}])`)
+	})
+}
+
+// skipWebSearchForSmartMode implements a conservative opt-out heuristic for
+// SmartWebSearch mode. Defaults to false (KEEPING web_search ON) for any query
+// that could need live facts, dates/years, places/stores/brands/products,
+// prices/sizes, people/celebrities/politicians, news/events, weather/schedules,
+// or unknown/ambiguous entities.
+//
+// Returns true (strip hosted web_search, saving ~4.4k input tokens and 0.7-5.0s
+// TTFT) ONLY for unambiguous zero-search queries:
+//   (a) short pure reactions/agreements/compliments/personal banter with no
+//       question word or live-fact cue;
+//   (b) general timeless science, advice, cooking, breathing, creative writing,
+//       math, translation, or word-meaning/etymology queries with zero live cues.
+func skipWebSearchForSmartMode(text string, earlier []llm.Message) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	initSmartSkipRegexes()
+	norm := strings.ReplaceAll(strings.ToLower(trimmed), "ё", "е")
+
+	// Hard veto: any strong live-web, brand, place, person, news, shopping, or event cue.
+	if reSmartStrongLiveVeto.MatchString(norm) {
+		return false
+	}
+
+	// Creative writing, pure translation, and static math/science are always zero-search.
+	if reSmartCreativeOrMath.MatchString(norm) && !reSmartTemporalVeto.MatchString(norm) {
+		return true
+	}
+
+	// Latin tokens (brands/products/entities) or digits (years/dates/prices/sizes) keep web_search.
+	if hasASCIILetter(norm) || hasASCIIDigit(norm) {
+		return false
+	}
+
+	// (a) Short pure reactions, agreements, compliments, and personal banter without question/lookup words.
+	fields := strings.Fields(norm)
+	if len(fields) <= 10 && !strings.Contains(trimmed, "?") && !reSmartQuestionOrLook.MatchString(norm) {
+		if reSmartPureReaction.MatchString(norm) {
+			return true
+		}
+	}
+
+	// (b) Timeless "почему/зачем/как" science, advice, cooking, breathing, or word-meaning/etymology.
+	if reSmartTemporalVeto.MatchString(norm) {
+		return false
+	}
+	if reSmartTimelessExplain.MatchString(norm) {
+		// Guard short "а если ..." follow-ups so a live-web conversation stays grounded.
+		if strings.HasPrefix(norm, "а если ") && len(earlier) > 0 {
+			for i := len(earlier) - 1; i >= 0; i-- {
+				if earlier[i].Role == "user" {
+					if !skipWebSearchForSmartMode(earlier[i].Content, nil) {
+						return false
+					}
+					break
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
 var commonAbbrevs = map[string]bool{
-	"г": true, "т": true, "д": true, "е": true, "см": true, "руб": true,
+	"г": true, "т": true, "д": true, "е": true, "п": true, "см": true, "руб": true,
 	"тыс": true, "млн": true, "млрд": true, "ул": true, "кв": true,
 	"проф": true, "им": true, "др": true, "пр": true, "стр": true,
 	"рис": true, "в": true, "вв": true, "н": true, "э": true,
+	"шт": true, "тел": true, "мин": true, "сек": true, "ст": true,
+	"гл": true, "напр": true, "табл": true,
 	"mr": true, "mrs": true, "ms": true, "dr": true, "st": true,
 }
 
@@ -202,7 +321,7 @@ func (s *sentenceSplitter) Feed(delta string) []string {
 		if s.emitted == 0 {
 			minRunes = firstSentenceMinRunes
 		}
-		idx := findSentenceCut(s.buf, minRunes, s.emitted == 0)
+		idx := findSentenceCutForChunk(s.buf, minRunes, s.emitted)
 		if idx <= 0 {
 			break
 		}
@@ -272,13 +391,27 @@ func sentenceCut(s string, isFirst, slow bool) int {
 }
 
 func findSentenceCut(s string, minRunes int, isFirst bool) int {
-	clauseMin := firstClauseMinRunes
-	wordMin := firstWordFallbackRunes
-	if !isFirst {
+	chunkIdx := 2
+	if isFirst {
+		chunkIdx = 0
+	}
+	return findSentenceCutForChunk(s, minRunes, chunkIdx)
+}
+
+func findSentenceCutForChunk(s string, minRunes int, chunkIdx int) int {
+	var clauseMin, wordMin int
+	switch chunkIdx {
+	case 0:
+		clauseMin = firstClauseMinRunes
+		wordMin = firstWordFallbackRunes
+	case 1:
+		clauseMin = secondClauseMinRunes
+		wordMin = secondWordFallbackRunes
+	default:
 		clauseMin = nextClauseMinRunes
 		wordMin = nextWordFallbackRunes
 	}
-	return findSentenceCutLimits(s, minRunes, clauseMin, wordMin, isFirst, true)
+	return findSentenceCutLimits(s, minRunes, clauseMin, wordMin, chunkIdx == 0, true)
 }
 
 func findSentenceCutLimits(s string, minRunes, clauseMin, wordMin int, isFirst, allowClause bool) int {
@@ -352,8 +485,8 @@ func findSentenceCutLimits(s string, minRunes, clauseMin, wordMin int, isFirst, 
 					if unicode.IsSpace(after) && !isDotFalseBoundary(s, i) {
 						return end
 					}
-				} else if isFirst && balanced && clauseCut < 0 && isSafeCyrillicSentenceDot(s, i) {
-					// A >=3-letter Cyrillic word followed by '.' cannot be a domain, decimal, or initial.
+				} else if isFirst && balanced && isSafeCyrillicSentenceDot(s, i) {
+					// A >=2-letter non-abbreviation Cyrillic word followed by '.' cannot be a domain, decimal, or initial.
 					return end
 				}
 			}
@@ -470,7 +603,7 @@ func isSafeCyrillicSentenceDot(s string, dotIdx int) bool {
 		cyrRunes++
 		start -= size
 	}
-	return cyrRunes >= 3
+	return cyrRunes >= 2
 }
 
 func endsWithDanglingWord(prefix string) bool {
@@ -497,10 +630,32 @@ func isDotFalseBoundary(s string, dotIdx int) bool {
 	if dotIdx <= 0 {
 		return true
 	}
+	// Never split decimals or numeric dates ("3.5", "27.12").
+	if dotIdx+1 < len(s) {
+		nextR, _ := utf8.DecodeRuneInString(s[dotIdx+1:])
+		if unicode.IsDigit(nextR) {
+			return true
+		}
+	}
 	prev, _ := utf8.DecodeLastRuneInString(s[:dotIdx])
-	// Don't split after digits ("1. ", "27.12") or single-letter initials ("А. С.").
 	if unicode.IsDigit(prev) {
-		return true
+		// Allow safe sentence cut after digits ("49. ", "Ему 49. ") while
+		// still protecting numbered list prefixes at line start ("1. Первый").
+		numStart := dotIdx
+		for numStart > 0 {
+			r, size := utf8.DecodeLastRuneInString(s[:numStart])
+			if !unicode.IsDigit(r) {
+				break
+			}
+			numStart -= size
+		}
+		if dotIdx-numStart == 1 {
+			lineStart := strings.LastIndexByte(s[:numStart], '\n') + 1
+			if strings.TrimSpace(s[lineStart:numStart]) == "" {
+				return true
+			}
+		}
+		return false
 	}
 	// Closing markdown, quote, paren, or citation delimiters before '.'
 	// (e.g. "**важно**.", "ответ [1].", "[сайт](https://...).") are real endings.
@@ -620,7 +775,8 @@ func (n *Native) abortOpenStream(p *nativeRequest) {
 }
 
 // waitWhisperReady waits for parallel acoustic whisper detection if active.
-// On real turns whisper runs in parallel with routing/LLM latency (~0ms wait).
+// Because whisperStream computes features incrementally (O(1) at EndOfUtt),
+// completion takes <1ms; a 20ms safety cap ensures TTS synthesis never stalls.
 func (n *Native) waitWhisperReady(p *nativeRequest) {
 	n.mu.Lock()
 	done := p.whisperDone
@@ -630,7 +786,17 @@ func (n *Native) waitWhisperReady(p *nativeRequest) {
 	}
 	select {
 	case <-done:
+		return
 	case <-p.ctx.Done():
+		return
+	default:
+	}
+	timer := time.NewTimer(whisperReadyWaitCap)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-p.ctx.Done():
+	case <-timer.C:
 	}
 }
 

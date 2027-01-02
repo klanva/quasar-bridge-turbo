@@ -33,7 +33,7 @@ type effortProfile struct {
 
 var fastModes = []string{"none", "minimal", "low", "default"}
 
-func (c *Client) effortKey(model string) string {
+func (c *Client) effortKeyFor(model string, hosted bool) string {
 	endpoint := strings.TrimRight(c.BaseURL, "/")
 	if c.API == "chatgpt" {
 		endpoint = "https://api.openai.com/v1"
@@ -42,8 +42,24 @@ func (c *Client) effortKey(model string) string {
 	if c.Classifier {
 		role = "classifier"
 	}
+	if hosted {
+		role += "+hosted"
+	}
 	sum := sha256.Sum256([]byte(c.API + "\x00" + endpoint + "\x00" + model + "\x00" + role))
 	return hex.EncodeToString(sum[:])
+}
+
+func (c *Client) effortKey(model string) string {
+	return c.effortKeyFor(model, false)
+}
+
+func nextFallbackEffort(effort string) string {
+	switch effort {
+	case "none", "minimal":
+		return "low"
+	default:
+		return ""
+	}
 }
 
 func LoadEffortCache(path string) *EffortCache {
@@ -114,17 +130,38 @@ func (c *Client) rememberCatalog(model string, levels []string) {
 }
 
 func (c *Client) recordEffort(model, mode string, ms int64) {
+	c.recordEffortFor(model, false, mode, ms)
+}
+
+func (c *Client) recordEffortFor(model string, hosted bool, mode string, ms int64) {
 	if c.Efforts == nil || mode == "" {
 		return
 	}
-	c.storeProfile(model, map[string]int64{mode: ms}, false)
+	c.storeProfileFor(model, hosted, map[string]int64{mode: ms}, false)
+}
+
+func (c *Client) isEffortRejected(model string, hosted bool, mode string) bool {
+	if c.Efforts == nil || mode == "" {
+		return false
+	}
+	c.Efforts.mu.Lock()
+	defer c.Efforts.mu.Unlock()
+	p := c.Efforts.profiles[c.effortKeyFor(model, hosted)]
+	if p.Until <= time.Now().Unix() {
+		return false
+	}
+	return p.Millis[mode] < 0
 }
 
 func (c *Client) storeProfile(model string, values map[string]int64, replace bool) {
+	c.storeProfileFor(model, false, values, replace)
+}
+
+func (c *Client) storeProfileFor(model string, hosted bool, values map[string]int64, replace bool) {
 	cache := c.Efforts
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	key := c.effortKey(model)
+	key := c.effortKeyFor(model, hosted)
 	p, exists := cache.profiles[key]
 	if !exists && len(cache.profiles) >= 64 {
 		oldest := ""
@@ -145,31 +182,74 @@ func (c *Client) storeProfile(model string, values map[string]int64, replace boo
 }
 
 func (c *Client) chooseEffort(model, requested string, auto bool) (string, string) {
-	if !auto && (!c.Classifier || requested == "") {
-		return requested, "configured"
-	}
+	return c.chooseEffortFor(model, requested, auto, !c.Classifier && len(c.HostedTools) > 0)
+}
+
+func (c *Client) chooseEffortFor(model, requested string, auto, includeHosted bool) (string, string) {
+	responsesAPI := c.API == "responses" || c.API == "chatgpt"
 	cache := c.Efforts
-	if cache == nil {
-		if auto {
-			return "none", "unverified"
+	if !auto {
+		if requested == "" {
+			return "", "configured"
+		}
+		if cache == nil {
+			return requested, "configured"
+		}
+		cache.mu.Lock()
+		p := cache.profiles[c.effortKeyFor(model, includeHosted)]
+		levels := cache.catalog[c.effortKeyFor(model, false)]
+		cache.mu.Unlock()
+		if p.Until <= time.Now().Unix() {
+			p = effortProfile{}
+		}
+		cur := requested
+		stepped := ""
+		for cur != "" {
+			rejected := p.Millis[cur] < 0
+			unsupportedByCatalog := responsesAPI && len(levels) > 0 && !slices.Contains(levels, cur)
+			if !rejected && !unsupportedByCatalog {
+				break
+			}
+			if rejected {
+				stepped = "rejected"
+			} else if stepped == "" {
+				stepped = "catalog"
+			}
+			if responsesAPI {
+				cur = nextFallbackEffort(cur)
+			} else {
+				cur = ""
+			}
+		}
+		if cur != requested {
+			return cur, stepped
 		}
 		return requested, "configured"
 	}
+	if cache == nil {
+		if includeHosted {
+			if c.API == "chatgpt" {
+				return "low", "fallback"
+			}
+			return "low", "unverified"
+		}
+		if c.API == "chatgpt" {
+			return "none", "fallback"
+		}
+		return "none", "unverified"
+	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	key := c.effortKey(model)
+	key := c.effortKeyFor(model, includeHosted)
 	p := cache.profiles[key]
 	if p.Until <= time.Now().Unix() {
 		p = effortProfile{}
 	}
-	if !auto {
-		if p.Millis[requested] < 0 {
-			return "", "rejected"
-		}
-		return requested, "configured"
-	}
 	best := ""
 	for _, mode := range fastModes {
+		if includeHosted && (mode == "none" || mode == "minimal") {
+			continue
+		}
 		if ms := p.Millis[mode]; ms > 0 && (best == "" || ms < p.Millis[best]) {
 			best = mode
 		}
@@ -180,18 +260,41 @@ func (c *Client) chooseEffort(model, requested string, auto bool) (string, strin
 		}
 		return best, "measured"
 	}
-	if levels := cache.catalog[key]; len(levels) > 0 {
-		for _, mode := range fastModes[:3] {
+	catalogKey := c.effortKeyFor(model, false)
+	if levels := cache.catalog[catalogKey]; len(levels) > 0 {
+		modes := fastModes[:3]
+		if includeHosted {
+			modes = fastModes[2:3]
+		}
+		for _, mode := range modes {
 			if p.Millis[mode] >= 0 && slices.Contains(levels, mode) {
 				return mode, "catalog"
 			}
 		}
 		return "", "catalog"
 	}
-	if c.API == "chatgpt" || p.Millis["none"] < 0 {
-		return "", "fallback"
+	if !responsesAPI {
+		if p.Millis["none"] < 0 {
+			return "", "fallback"
+		}
+		return "none", "unverified"
 	}
-	return "none", "unverified"
+	candidates := []string{"none", "low"}
+	if includeHosted {
+		candidates = []string{"low"}
+	}
+	for _, mode := range candidates {
+		if p.Millis[mode] >= 0 {
+			if c.API == "chatgpt" {
+				return mode, "fallback"
+			}
+			if mode == "none" {
+				return "none", "unverified"
+			}
+			return mode, "fallback"
+		}
+	}
+	return "", "fallback"
 }
 
 type probeKey struct{}

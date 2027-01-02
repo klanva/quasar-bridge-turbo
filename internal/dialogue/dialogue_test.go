@@ -433,3 +433,114 @@ func BenchmarkHotpathDialogueStartCommit(b *testing.B) {
 		s.Commit(turnCtx, ticket, "какая погода завтра", "завтра ясно и тепло", false)
 	}
 }
+
+func TestTrimTurnsBlockEvictionPreservesPrefix(t *testing.T) {
+	t.Run("MaxTurns block eviction keeps history prefix byte-identical for consecutive turns", func(t *testing.T) {
+		cfg := Config{Enabled: true, TTLSeconds: 3600, MaxTurns: 40, MaxChars: 16384}
+		s := New(cfg)
+		ctx := WithSpeaker(t.Context(), "speaker-long")
+		commit := func(i int) Snapshot {
+			t.Helper()
+			_, ticket := s.Begin(ctx)
+			u := "вопрос-" + string(rune('A'+i%26)) + "-" + strings.Repeat("x", 10)
+			a := "ответ-" + string(rune('a'+i%26)) + "-" + strings.Repeat("y", 10)
+			if !s.Commit(ctx, ticket, u, a, false) {
+				t.Fatalf("commit %d failed", i)
+			}
+			return s.View(ctx)
+		}
+
+		// Fill up to MaxTurns (40): no eviction yet.
+		for i := range 40 {
+			snap := commit(i)
+			if len(snap.Messages) != (i+1)*2 {
+				t.Fatalf("turn %d: got %d messages, want %d", i+1, len(snap.Messages), (i+1)*2)
+			}
+		}
+
+		// Turn 41 exceeds MaxTurns=40: evicts a block down to 34 turns (68 messages).
+		afterTrim := commit(40)
+		if len(afterTrim.Messages) != 34*2 {
+			t.Fatalf("after block trim: got %d turns, want 34", len(afterTrim.Messages)/2)
+		}
+		stablePrefix := afterTrim.Messages
+
+		// Next 6 consecutive turns (42..47) must NOT evict anything and must keep
+		// stablePrefix byte-identical from index 0!
+		for step := 1; step <= 6; step++ {
+			snap := commit(40 + step)
+			wantTurns := 34 + step
+			if len(snap.Messages) != wantTurns*2 {
+				t.Fatalf("step %d: got %d turns, want %d", step, len(snap.Messages)/2, wantTurns)
+			}
+			for j := range stablePrefix {
+				if snap.Messages[j].Role != stablePrefix[j].Role || snap.Messages[j].Content != stablePrefix[j].Content {
+					t.Fatalf("step %d: prefix shifted at msg %d: got %+v, want %+v", step, j, snap.Messages[j], stablePrefix[j])
+				}
+			}
+		}
+
+		// Turn 48 (41st since trim) triggers the next block trim down to 34 turns.
+		nextTrim := commit(47)
+		if len(nextTrim.Messages) != 34*2 {
+			t.Fatalf("second block trim: got %d turns, want 34", len(nextTrim.Messages)/2)
+		}
+	})
+
+	t.Run("MaxChars hysteresis trims to ~75 percent and keeps at least one turn", func(t *testing.T) {
+		cfg := Config{Enabled: true, TTLSeconds: 3600, MaxTurns: 40, MaxChars: 4000}
+		s := New(cfg)
+		ctx := WithSpeaker(t.Context(), "speaker-chars")
+		commitSized := func(tag string, totalChars int) Snapshot {
+			t.Helper()
+			_, ticket := s.Begin(ctx)
+			u := tag + strings.Repeat("u", totalChars/2-len(tag))
+			a := strings.Repeat("a", totalChars-len(u))
+			if !s.Commit(ctx, ticket, u, a, false) {
+				t.Fatalf("commit %s failed", tag)
+			}
+			return s.View(ctx)
+		}
+
+		// 8 turns * 500 chars = 4000 chars (at cap).
+		for i := range 8 {
+			commitSized("t"+string(rune('0'+i)), 500)
+		}
+		// 9th turn (4500 > 4000) trims down to <= 75% (3000 chars = 6 turns).
+		afterTrim := commitSized("t8", 500)
+		if len(afterTrim.Messages) != 6*2 {
+			t.Fatalf("after MaxChars block trim: got %d turns, want 6", len(afterTrim.Messages)/2)
+		}
+		stablePrefix := afterTrim.Messages
+
+		// Turns 10 and 11 (3500, 4000 chars) keep prefix byte-identical.
+		for _, tag := range []string{"t9", "tA"} {
+			snap := commitSized(tag, 500)
+			for j := range stablePrefix {
+				if snap.Messages[j].Role != stablePrefix[j].Role || snap.Messages[j].Content != stablePrefix[j].Content {
+					t.Fatalf("MaxChars prefix shifted after %s at msg %d", tag, j)
+				}
+			}
+		}
+
+		// A single large turn (3600 chars > 75% of 4000, <= 4000) must be kept (never drop to 0 turns).
+		big := commitSized("big", 3600)
+		if len(big.Messages) != 2 || !strings.HasPrefix(big.Messages[0].Content, "big") {
+			t.Fatalf("single fitting turn was evicted: %+v", big.Messages)
+		}
+	})
+
+	t.Run("small window MaxTurns<=4 preserves single-turn eviction", func(t *testing.T) {
+		cfg := Config{Enabled: true, TTLSeconds: 300, MaxTurns: 4, MaxChars: 4000}
+		s := New(cfg)
+		ctx := WithSpeaker(t.Context(), "speaker-small")
+		for _, q := range []string{"t1", "t2", "t3", "t4", "t5"} {
+			_, ticket := s.Begin(ctx)
+			s.Commit(ctx, ticket, q, "ok", false)
+		}
+		snap := s.View(ctx)
+		if len(snap.Messages) != 8 || snap.Messages[0].Content != "t2" || snap.Messages[6].Content != "t5" {
+			t.Fatalf("small window did not keep exact 4 turns: %+v", snap.Messages)
+		}
+	})
+}

@@ -11,7 +11,7 @@ if [ -f "$state/runtime.env" ]; then
 fi
 export SSL_CERT_FILE="${SSL_CERT_FILE:-/system/vendor/quasar/ca-certificates.crt}"
 export GOMAXPROCS="${GOMAXPROCS:-4}"
-export GOMEMLIMIT="${GOMEMLIMIT:-48MiB}"
+export GOMEMLIMIT="${GOMEMLIMIT:-56MiB}"
 export GOGC="${GOGC:-400}"
 cd "$state"
 if [ "$(id -u)" = "0" ] && command -v renice >/dev/null 2>&1; then

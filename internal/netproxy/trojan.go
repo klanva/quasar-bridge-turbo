@@ -39,10 +39,13 @@ type TunnelHealth struct {
 }
 
 var (
-	tunnelHealthMu sync.Mutex
-	tunnelHealth   TunnelHealth
-	hostActivity   sync.Map // map[string]*atomic.Int64 keyed by req.URL.Host
-	wakeWarmActive atomic.Bool
+	tunnelHealthMu    sync.Mutex
+	tunnelHealth      TunnelHealth
+	hostActivity      sync.Map // map[string]*atomic.Int64 keyed by req.URL.Host
+	hostRTT           sync.Map // map[string]*atomic.Int64 keyed by req.URL.Host (ns)
+	hostInFlight      sync.Map // map[string]*atomic.Int32 keyed by req.URL.Host
+	wakeWarmActive    atomic.Bool
+	bootPrewarmActive atomic.Bool
 
 	defaultKeepAliveConfig = net.KeepAliveConfig{
 		Enable:   true,
@@ -52,8 +55,13 @@ var (
 	}
 
 	warmColdTimeout       = 3500 * time.Millisecond
-	warmReusedTimeout     = 550 * time.Millisecond
+	warmReusedTimeout     = 1800 * time.Millisecond
 	trojanOuterTLSTimeout = 5 * time.Second
+
+	prewarmInitialDelay  = 300 * time.Millisecond
+	prewarmRetryInterval = 500 * time.Millisecond
+	prewarmMaxWindow     = 15 * time.Second
+	prewarmProbeTimeout  = 3 * time.Second
 
 	trojanDNSSoftTTL = 10 * time.Minute
 	trojanDNSHardTTL = 24 * time.Hour
@@ -62,6 +70,66 @@ var (
 		return net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	}
 )
+
+type warmProbeKey struct{}
+
+func hostRTTSlot(host string) *atomic.Int64 {
+	if v, ok := hostRTT.Load(host); ok {
+		return v.(*atomic.Int64)
+	}
+	slot := new(atomic.Int64)
+	actual, _ := hostRTT.LoadOrStore(host, slot)
+	return actual.(*atomic.Int64)
+}
+
+func recordHostRTT(host string, rtt time.Duration) {
+	if host == "" || rtt <= 0 {
+		return
+	}
+	hostRTTSlot(host).Store(int64(rtt))
+}
+
+func lastHostRTT(host string) time.Duration {
+	if host == "" {
+		return 0
+	}
+	if v, ok := hostRTT.Load(host); ok {
+		return time.Duration(v.(*atomic.Int64).Load())
+	}
+	return 0
+}
+
+func hostInFlightSlot(host string) *atomic.Int32 {
+	if v, ok := hostInFlight.Load(host); ok {
+		return v.(*atomic.Int32)
+	}
+	slot := new(atomic.Int32)
+	actual, _ := hostInFlight.LoadOrStore(host, slot)
+	return actual.(*atomic.Int32)
+}
+
+func activeHostStreams(host string) int32 {
+	if host == "" {
+		return 0
+	}
+	if v, ok := hostInFlight.Load(host); ok {
+		return v.(*atomic.Int32).Load()
+	}
+	return 0
+}
+
+func effectiveWarmReusedTimeout(host string) time.Duration {
+	d := warmReusedTimeout
+	if rtt := lastHostRTT(host); rtt > 0 {
+		if scaled := 3 * rtt; scaled > d {
+			d = scaled
+		}
+	}
+	if warmColdTimeout > 0 && d > warmColdTimeout {
+		d = warmColdTimeout
+	}
+	return d
+}
 
 func hostActivitySlot(host string) *atomic.Int64 {
 	if v, ok := hostActivity.Load(host); ok {
@@ -95,10 +163,35 @@ type activityRoundTripper struct {
 	h2        *http2.Transport
 }
 
+// WrapActivityTransport wraps rt so successful requests record per-host activity
+// (preventing redundant WarmOnWake probes) and track active in-flight streams
+// (preventing WarmOnWake from force-closing a shared HTTP/2 connection in use).
+func WrapActivityTransport(rt http.RoundTripper) http.RoundTripper {
+	if rt == nil {
+		return nil
+	}
+	if _, already := rt.(activityRoundTripper); already {
+		return rt
+	}
+	t, _ := rt.(*http.Transport)
+	return activityRoundTripper{base: rt, transport: t}
+}
+
 func (a activityRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	var host string
+	isWarmProbe := false
+	if req != nil && req.URL != nil {
+		host = req.URL.Host
+		isWarmProbe = req.Context().Value(warmProbeKey{}) == true
+	}
+	if host != "" && !isWarmProbe {
+		slot := hostInFlightSlot(host)
+		slot.Add(1)
+		defer slot.Add(-1)
+	}
 	resp, err := a.base.RoundTrip(req)
-	if err == nil && req != nil && req.URL != nil {
-		recordHostActivity(req.URL.Host, time.Now().UnixNano())
+	if err == nil && host != "" {
+		recordHostActivity(host, time.Now().UnixNano())
 	}
 	return resp, err
 }
@@ -228,7 +321,7 @@ func NewHTTPClient(cfg Config) *http.Client {
 		MaxIdleConnsPerHost:   6,
 		IdleConnTimeout:       10 * time.Minute,
 		TLSHandshakeTimeout:   8 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
+		ResponseHeaderTimeout: 8 * time.Second,
 		ExpectContinueTimeout: 0,
 		WriteBufferSize:       16 << 10,
 		ReadBufferSize:        16 << 10,
@@ -263,17 +356,24 @@ func DefaultHTTPClient() *http.Client {
 
 // StartPrewarmer performs a single startup warmup to establish the HTTP/2
 // connection and populate GlobalTunnelHealth; subsequent liveness is maintained
-// by HTTP/2 PING frames (ReadIdleTimeout=20s) with zero periodic HTTP spam.
+// by HTTP/2 PING frames with zero periodic HTTP spam. Early-boot DNS/network
+// failures retry every 500ms up to 15s without blocking WarmOnWake.
 func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) {
 	if client == nil || targetURL == "" {
 		return
 	}
+	u, err := url.Parse(targetURL)
+	if err != nil || u.Host == "" {
+		return
+	}
+	host := u.Host
 	probe := func() bool {
-		if !wakeWarmActive.CompareAndSwap(false, true) {
+		if !bootPrewarmActive.CompareAndSwap(false, true) {
 			return false
 		}
-		defer wakeWarmActive.Store(false)
-		reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer bootPrewarmActive.Store(false)
+		probeCtx := context.WithValue(ctx, warmProbeKey{}, true)
+		reqCtx, cancel := context.WithTimeout(probeCtx, prewarmProbeTimeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, targetURL, nil)
 		if err != nil {
@@ -291,16 +391,16 @@ func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) 
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		recordHostActivity(req.URL.Host, time.Now().UnixNano())
+		recordHostActivity(host, time.Now().UnixNano())
+		recordHostRTT(host, rtt)
 		recordTunnelProbe(resp.Proto, resp.StatusCode, rtt, nil)
 		slog.Debug("llm_prewarm_ok", "status", resp.StatusCode, "proto", resp.Proto, "rtt_ms", rtt.Milliseconds())
 		return true
 	}
 	go func() {
-		// Short initial delay so startup/Wi-Fi settles, then warm up once (with
-		// bounded boot retry only if the first attempt fails).
-		delays := []time.Duration{300 * time.Millisecond, 2 * time.Second, 6 * time.Second, 15 * time.Second}
-		for _, delay := range delays {
+		startedAt := time.Now()
+		delay := prewarmInitialDelay
+		for {
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -308,9 +408,17 @@ func StartPrewarmer(ctx context.Context, client *http.Client, targetURL string) 
 				return
 			case <-timer.C:
 			}
+			// If WarmOnWake or a real turn already warmed this host, stop immediately.
+			if last := lastHostActivity(host); last > startedAt.UnixNano() {
+				return
+			}
 			if probe() {
 				return
 			}
+			if time.Since(startedAt) >= prewarmMaxWindow {
+				return
+			}
+			delay = prewarmRetryInterval
 		}
 	}()
 }
@@ -335,8 +443,10 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 	}
 	go func() {
 		defer wakeWarmActive.Store(false)
+		probeParent := context.WithValue(ctx, warmProbeKey{}, true)
+		reusedTimeout := effectiveWarmReusedTimeout(host)
 		for attempt := range 2 {
-			reqCtx, cancel := context.WithTimeout(ctx, warmColdTimeout)
+			reqCtx, cancel := context.WithTimeout(probeParent, warmColdTimeout)
 			var reusedTimerMu sync.Mutex
 			var reusedTimer *time.Timer
 			var reusedConn net.Conn
@@ -351,7 +461,7 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 						if !done.Load() {
 							reusedConn = info.Conn
 							if reusedTimer == nil {
-								reusedTimer = time.AfterFunc(warmReusedTimeout, func() {
+								reusedTimer = time.AfterFunc(reusedTimeout, func() {
 									reusedTimerMu.Lock()
 									if done.Load() {
 										reusedTimerMu.Unlock()
@@ -360,7 +470,11 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 									conn := reusedConn
 									reusedConn = nil
 									reusedTimerMu.Unlock()
-									forceCloseConn(conn)
+									// Never kill a shared H2 socket while a real request/speculative
+									// stream is actively using it.
+									if activeHostStreams(host) == 0 {
+										forceCloseConn(conn)
+									}
 									cancel()
 								})
 							}
@@ -388,7 +502,7 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 			reusedTimerMu.Unlock()
 			rtt := time.Since(start)
 			if err != nil {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && activeHostStreams(host) == 0 {
 					forceCloseConn(conn)
 				}
 				cancel()
@@ -403,6 +517,7 @@ func WarmOnWake(ctx context.Context, client *http.Client, targetURL string, idle
 			_ = resp.Body.Close()
 			cancel()
 			recordHostActivity(host, time.Now().UnixNano())
+			recordHostRTT(host, rtt)
 			recordTunnelProbe(resp.Proto, resp.StatusCode, rtt, nil)
 			return
 		}

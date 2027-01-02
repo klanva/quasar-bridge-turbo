@@ -151,6 +151,29 @@ func localDiagnostics(next http.HandlerFunc) http.HandlerFunc {
 	return diagnosticsAccess(nil, next)
 }
 
+type diagnosticAsset struct {
+	path, contentType, body, etag string
+}
+
+var diagnosticAssets = sync.OnceValue(func() []diagnosticAsset {
+	assets := []diagnosticAsset{
+		{path: "/diagnostics/{$}", contentType: "text/html; charset=utf-8", body: diagnosticsHTML},
+		{path: "/diagnostics/app.js", contentType: "text/javascript; charset=utf-8", body: diagnosticsJS},
+		{path: "/diagnostics/routing.js", contentType: "text/javascript; charset=utf-8", body: routingJS},
+		{path: "/diagnostics/commands.js", contentType: "text/javascript; charset=utf-8", body: commandsJS},
+		{path: "/diagnostics/plugins.js", contentType: "text/javascript; charset=utf-8", body: pluginsJS},
+		{path: "/diagnostics/account.js", contentType: "text/javascript; charset=utf-8", body: accountJS},
+		{path: "/diagnostics/callback.js", contentType: "text/javascript; charset=utf-8", body: callbackJS},
+		{path: "/diagnostics/theme.js", contentType: "text/javascript; charset=utf-8", body: themeJS},
+		{path: "/diagnostics/app.css", contentType: "text/css; charset=utf-8", body: diagnosticsCSS},
+	}
+	for i := range assets {
+		sum := sha256.Sum256([]byte(assets[i].body))
+		assets[i].etag = `"` + hex.EncodeToString(sum[:8]) + `"`
+	}
+	return assets
+})
+
 func registerDiagnostics(mux *http.ServeMux, logs *diagnosticLog, status func() map[string]any, network ...func() bool) {
 	var access func() bool
 	if len(network) > 0 {
@@ -160,21 +183,9 @@ func registerDiagnostics(mux *http.ServeMux, logs *diagnosticLog, status func() 
 	mux.HandleFunc("GET /diagnostics", guard(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/diagnostics/", http.StatusTemporaryRedirect)
 	}))
-	for _, asset := range []struct{ path, contentType, body string }{
-		{"/diagnostics/{$}", "text/html; charset=utf-8", diagnosticsHTML},
-		{"/diagnostics/app.js", "text/javascript; charset=utf-8", diagnosticsJS},
-		{"/diagnostics/routing.js", "text/javascript; charset=utf-8", routingJS},
-		{"/diagnostics/commands.js", "text/javascript; charset=utf-8", commandsJS},
-		{"/diagnostics/plugins.js", "text/javascript; charset=utf-8", pluginsJS},
-		{"/diagnostics/account.js", "text/javascript; charset=utf-8", accountJS},
-		{"/diagnostics/callback.js", "text/javascript; charset=utf-8", callbackJS},
-		{"/diagnostics/theme.js", "text/javascript; charset=utf-8", themeJS},
-		{"/diagnostics/app.css", "text/css; charset=utf-8", diagnosticsCSS},
-	} {
-		sum := sha256.Sum256([]byte(asset.body))
-		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	for _, asset := range diagnosticAssets() {
 		mux.HandleFunc("GET "+asset.path, guard(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("ETag", etag)
+			w.Header().Set("ETag", asset.etag)
 			w.Header().Set("Content-Type", asset.contentType)
 			http.ServeContent(w, r, asset.path, diagnosticsBootTime, strings.NewReader(asset.body))
 		}))

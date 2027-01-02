@@ -184,6 +184,11 @@ func (s *Store) trimTurns(turns []turn) []turn {
 	for _, t := range turns {
 		chars += turnChars(t)
 	}
+	exceededTurns := len(turns) > s.cfg.MaxTurns
+	exceededChars := chars > s.cfg.MaxChars
+	if !exceededTurns && !exceededChars {
+		return turns
+	}
 	first := 0
 	for first < len(turns) && (len(turns)-first > s.cfg.MaxTurns || chars > s.cfg.MaxChars) {
 		chars -= turnChars(turns[first])
@@ -191,6 +196,18 @@ func (s *Store) trimTurns(turns []turn) []turn {
 	}
 	if first >= len(turns) {
 		return nil
+	}
+	// Evict in blocks (hysteresis) for windows larger than 4 turns so the
+	// oldest retained history prefix stays byte-identical across consecutive
+	// turns and preserves upstream KV prompt-cache hits.
+	if s.cfg.MaxTurns > 4 {
+		block := min(6, s.cfg.MaxTurns/2)
+		targetTurns := s.cfg.MaxTurns - block
+		targetChars := s.cfg.MaxChars * 3 / 4
+		for len(turns)-first > 1 && ((exceededTurns && len(turns)-first > targetTurns) || (exceededChars && chars > targetChars)) {
+			chars -= turnChars(turns[first])
+			first++
+		}
 	}
 	if first > 0 {
 		n := copy(turns, turns[first:])

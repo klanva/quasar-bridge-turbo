@@ -250,7 +250,7 @@ ensure_backup() {
     /etc/fstab /etc/dhcpcd.conf /etc/chrony.conf \
     /etc/init.d/rcS /etc/init.d/S00cpufreq /etc/init.d/S00hostname \
     /etc/init.d/S02sysctl /etc/init.d/S10mdev /etc/init.d/S40wifi \
-    /etc/init.d/S45tas58xx /etc/init.d/S61leds_brightness \
+    /etc/init.d/S45tas58xx /etc/init.d/S49chrony /etc/init.d/S61leds_brightness \
     /etc/init.d/S70dac-init /etc/init.d/S70unbound \
     /lib/dhcpcd/dhcpcd-hooks/21-unbound.conf \
     /system/vendor/quasar/quasar.cfg /system/vendor/quasar/launch.json \
@@ -297,8 +297,8 @@ start)
     echo 134217728 > /sys/block/zram0/disksize 2>/dev/null || exit 0
   fi
   /sbin/mkswap /dev/zram0 >/dev/null 2>&1 && /sbin/swapon /dev/zram0 >/dev/null 2>&1 || true
-  /sbin/sysctl -w vm.swappiness=80 >/dev/null 2>&1 || true
-  /sbin/sysctl -w vm.page-cluster=0 >/dev/null 2>&1 || true
+  [ -w /proc/sys/vm/swappiness ] && printf '80\n' > /proc/sys/vm/swappiness 2>/dev/null || true
+  [ -w /proc/sys/vm/page-cluster ] && printf '0\n' > /proc/sys/vm/page-cluster 2>/dev/null || true
   ;;
 stop)
   /sbin/swapoff /dev/zram0 2>/dev/null || true
@@ -363,13 +363,18 @@ apply_boot() {
   require_tune_bin
   ensure_backup
 
-  # Install fast-ntp binary into /data/opt/bin/fast-ntp if staged or downloadable.
+  # Install fast-ntp binary into /data/opt/bin/fast-ntp if staged, bundled, or downloadable.
   mkdir -p /data/opt/bin
   if [ -n "${QUASAR_FAST_NTP_STAGE:-}" ] && [ -x "$QUASAR_FAST_NTP_STAGE" ]; then
     cp "$QUASAR_FAST_NTP_STAGE" /data/opt/bin/fast-ntp.new
     chmod 755 /data/opt/bin/fast-ntp.new
     mv -f /data/opt/bin/fast-ntp.new /data/opt/bin/fast-ntp
     ok 'Утилита fast-ntp установлена в /data/opt/bin/fast-ntp'
+  elif [ -x "$STATE_DIR/app/bin/fast-ntp" ]; then
+    cp "$STATE_DIR/app/bin/fast-ntp" /data/opt/bin/fast-ntp.new
+    chmod 755 /data/opt/bin/fast-ntp.new
+    mv -f /data/opt/bin/fast-ntp.new /data/opt/bin/fast-ntp
+    ok 'Утилита fast-ntp установлена из пакета Quasar Bridge в /data/opt/bin/fast-ntp'
   elif [ ! -x /data/opt/bin/fast-ntp ]; then
     if fetch /tmp/fast-ntp.dl "$RELEASE_URL/fast-ntp-linux-arm64" 2>/dev/null; then
       chmod 755 /tmp/fast-ntp.dl
@@ -395,10 +400,12 @@ start)
   done
   mount -o remount,ro,noatime,bulk_read / 2>/dev/null || true
   mount -o remount,rw,noatime,bulk_read /bkupgrade 2>/dev/null || true
+  mount -o remount,rw,noatime,bulk_read /data 2>/dev/null || true
   for kv in \
     "net/ipv4/tcp_slow_start_after_idle=0" \
     "net/ipv4/tcp_low_latency=1" \
     "net/ipv4/tcp_fastopen=3" \
+    "net/ipv4/tcp_notsent_lowat=16384" \
     "net/ipv4/tcp_fin_timeout=15" \
     "net/ipv4/tcp_tw_reuse=1" \
     "net/ipv4/tcp_keepalive_time=60" \
@@ -406,11 +413,15 @@ start)
     "net/ipv4/tcp_keepalive_probes=3" \
     "net/core/rmem_max=524288" \
     "net/core/wmem_max=524288" \
-    "net/core/netdev_max_backlog=2048"
+    "net/core/netdev_max_backlog=2048" \
+    "vm/vfs_cache_pressure=50"
   do
     k=${kv%%=*}; v=${kv#*=}
     [ -w "/proc/sys/$k" ] && printf '%s\n' "$v" > "/proc/sys/$k" 2>/dev/null || true
   done
+  if grep -qw 'bbr' /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+    printf 'bbr\n' > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
+  fi
   ;;
 esac
 exit 0
@@ -526,16 +537,22 @@ start)
     done
     ;;
   esac
+  iw dev wlan0 set power_save off 2>/dev/null || iw wlan0 set power_save off 2>/dev/null || iwconfig wlan0 power off 2>/dev/null || true
+  [ -w /sys/module/sprdwl_ng/parameters/ps_mode ] && printf '0\n' > /sys/module/sprdwl_ng/parameters/ps_mode 2>/dev/null || true
   EXTRA_CFG=""
   if [ -s /data/opt/last_wifi_freq ]; then
     LAST_FREQ=$(tr -cd '0-9 ' < /data/opt/last_wifi_freq 2>/dev/null || true)
     if [ -n "$LAST_FREQ" ]; then
-      echo "freq_list=$LAST_FREQ" > /tmp/wpa_fast.conf
+      printf 'p2p_disabled=1\nautoscan=\nfreq_list=%s\n' "$LAST_FREQ" > /tmp/wpa_fast.conf
       EXTRA_CFG="-I/tmp/wpa_fast.conf"
     fi
   fi
+  if [ -z "$EXTRA_CFG" ]; then
+    printf 'p2p_disabled=1\nautoscan=\n' > /tmp/wpa_fast.conf
+    EXTRA_CFG="-I/tmp/wpa_fast.conf"
+  fi
   start-stop-daemon -S -x "$DAEMON" -- -s -B -Dnl80211 -iwlan0 -c"$CONFIG" $EXTRA_CFG -P "$PIDFILE"
-  if [ -n "$EXTRA_CFG" ]; then
+  if [ -n "${LAST_FREQ:-}" ]; then
     (
       usleep 450000
       i=0
@@ -548,6 +565,8 @@ start)
         usleep 100000
         i=$((i+1))
       done
+      iw dev wlan0 set power_save off 2>/dev/null || iw wlan0 set power_save off 2>/dev/null || iwconfig wlan0 power off 2>/dev/null || true
+      wpa_cli -iwlan0 set bgscan "" >/dev/null 2>&1 || true
       wpa_cli -iwlan0 set freq_list "" >/dev/null 2>&1
       [ "$connected" -eq 0 ] && wpa_cli -iwlan0 scan >/dev/null 2>&1
     ) >/dev/null 2>&1 &
@@ -613,10 +632,89 @@ EOF
     grep -qxF "$opt" /etc/dhcpcd.conf 2>/dev/null || printf '%s\n' "$opt" >> /etc/dhcpcd.conf
   done
 
+  # Patch /etc/init.d/S49chrony to pass -4 (IPv4-only, avoids IPv6 NTP stalls).
+  if [ -f /etc/init.d/S49chrony ] && ! grep -q 'chronyd.*-4' /etc/init.d/S49chrony; then
+    sed 's|/usr/sbin/chronyd|/usr/sbin/chronyd -4|g; s|chronyd -4 -4|chronyd -4|g' /etc/init.d/S49chrony > /etc/init.d/S49chrony.new
+    if sh -n /etc/init.d/S49chrony.new 2>/dev/null; then
+      chmod 755 /etc/init.d/S49chrony.new
+      mv -f /etc/init.d/S49chrony.new /etc/init.d/S49chrony
+    else
+      rm -f /etc/init.d/S49chrony.new
+    fi
+  fi
+
+  # Patch dhcpcd unbound hook: skip PREINIT/NOCARRIER teardown, enforce fast IPv4 iterator
+  # with prefetch + serve-expired, and persist /data/opt/unbound.last.conf only on change.
+  mkdir -p /lib/dhcpcd/dhcpcd-hooks /data/opt
+  write_script /lib/dhcpcd/dhcpcd-hooks/21-unbound.conf 644 <<'EOF'
+# Fast boot unbound hook: never tear down unbound on PREINIT/NOCARRIER;
+# keep IPv4-only iterator with prefetch + serve-expired cached in /data/opt/unbound.last.conf.
+case "$reason" in
+  BOUND|REBOOT|RENEW|INFORM)
+    [ -f /data/unbound_enabled ] || return 0
+    [ -n "${new_domain_name_servers:-}" ] || return 0
+    _ub_tmp="/tmp/unbound.conf.new.$$"
+    {
+      cat <<'UBHEAD'
+server:
+  interface: 127.0.0.1
+  access-control: 127.0.0.0/8 allow
+  module-config: "iterator"
+  do-ip4: yes
+  do-ip6: no
+  do-udp: yes
+  do-tcp: yes
+  prefetch: yes
+  serve-expired: yes
+  cache-min-ttl: 60
+  msg-cache-size: 2m
+  rrset-cache-size: 4m
+  num-threads: 1
+  use-syslog: no
+  logfile: ""
+forward-zone:
+  name: "."
+UBHEAD
+      _ub_count=0
+      for _ns in $new_domain_name_servers; do
+        case "$_ns" in
+          *:*|127.*|0.*) continue ;;
+          *) printf '  forward-addr: %s\n' "$_ns"; _ub_count=$((_ub_count+1)) ;;
+        esac
+      done
+      [ "$_ub_count" -gt 0 ] || printf '  forward-addr: 77.88.8.8\n  forward-addr: 1.1.1.1\n'
+    } > "$_ub_tmp"
+    if [ ! -s /etc/unbound/unbound.conf ] || ! cmp -s "$_ub_tmp" /etc/unbound/unbound.conf 2>/dev/null; then
+      mkdir -p /etc/unbound
+      cp "$_ub_tmp" /etc/unbound/unbound.conf
+      if [ ! -s /data/opt/unbound.last.conf ] || ! cmp -s "$_ub_tmp" /data/opt/unbound.last.conf 2>/dev/null; then
+        cp "$_ub_tmp" /data/opt/unbound.last.conf.new && mv -f /data/opt/unbound.last.conf.new /data/opt/unbound.last.conf || rm -f /data/opt/unbound.last.conf.new
+      fi
+      if [ -f /var/run/unbound.pid ]; then
+        /etc/init.d/S70unbound restart >/dev/null 2>&1 &
+      fi
+    fi
+    rm -f "$_ub_tmp"
+    if [ ! -s /tmp/resolv.conf ]; then
+      echo "nameserver 127.0.0.1" > /tmp/resolv.conf
+      chmod 644 /tmp/resolv.conf
+    fi
+    ;;
+esac
+EOF
+  if [ -s /etc/unbound/unbound.conf ] && [ ! -s /data/opt/unbound.last.conf ]; then
+    cp /etc/unbound/unbound.conf /data/opt/unbound.last.conf 2>/dev/null || true
+  fi
+
   write_script /lib/dhcpcd/dhcpcd-hooks/15-chrony-sync 644 <<'EOF'
-# Fast boot: <10ms NTP sync via fast-ntp, async DNS pre-warm, Wi-Fi channel cache
+# Fast boot: <10ms NTP sync via fast-ntp, Wi-Fi power_save off, async DNS pre-warm, Wi-Fi channel cache
 case "$reason" in
   BOUND|REBOOT|RENEW)
+    (
+      iw dev wlan0 set power_save off 2>/dev/null || iw wlan0 set power_save off 2>/dev/null || iwconfig wlan0 power off 2>/dev/null || true
+      [ -w /sys/module/sprdwl_ng/parameters/ps_mode ] && printf '0\n' > /sys/module/sprdwl_ng/parameters/ps_mode 2>/dev/null || true
+      wpa_cli -iwlan0 set bgscan "" >/dev/null 2>&1 || true
+    ) &
     (
       if [ ! -f /tmp/fast_ntp_synced ] && [ -x /data/opt/bin/fast-ntp ]; then
         if /data/opt/bin/fast-ntp >/dev/null 2>&1; then
@@ -634,7 +732,15 @@ case "$reason" in
         usleep 50000
         u=$((u+1))
       done
-      for h in scbh.yandex.net quasar.yandex.net uniproxy.alice.yandex.net; do
+      _trojan_host=""
+      if [ -r /data/opt/quasar-bridge/runtime.env ]; then
+        _taddr=$(awk -F= '/^QUASAR_TROJAN_ADDR=/{gsub(/^["\047]|["\047]$/, "", $2); print $2; exit}' /data/opt/quasar-bridge/runtime.env 2>/dev/null || true)
+        _thost=${_taddr%:*}
+        case "$_thost" in
+          ''|*[!0-9.]*) [ -n "$_thost" ] && _trojan_host="$_thost" ;;
+        esac
+      fi
+      for h in scbh.yandex.net quasar.yandex.net uniproxy.alice.yandex.net api.openai.com auth.openai.com $_trojan_host; do
         nslookup -type=A "$h" 127.0.0.1 >/dev/null 2>&1 &
       done
     ) &
@@ -694,36 +800,20 @@ EOF
   [ -x /etc/init.d/S41dhcpcd ] && /etc/init.d/S41dhcpcd start
 ) >/dev/null 2>&1 &
 
-# Track B: Core supporting daemons in parallel
+# Track B: Core supporting daemons in parallel (defer non-critical daemons off boot storm)
 [ -x /etc/init.d/S70unbound ] && /etc/init.d/S70unbound start >/dev/null 2>&1 &
 [ -x /etc/init.d/S30dbus ] && /etc/init.d/S30dbus start >/dev/null 2>&1 &
 [ -x /etc/init.d/S01watchdog ] && /etc/init.d/S01watchdog start >/dev/null 2>&1 &
-[ -x /etc/init.d/S49chrony ] && /etc/init.d/S49chrony start >/dev/null 2>&1 &
-[ -x /etc/init.d/S01syslogd ] && /etc/init.d/S01syslogd start >/dev/null 2>&1 &
-[ -x /etc/init.d/S02klogd ] && /etc/init.d/S02klogd start >/dev/null 2>&1 &
 [ -x /etc/init.d/S02zram ] && /etc/init.d/S02zram start >/dev/null 2>&1 &
-[ -x /etc/init.d/S20urandom ] && /etc/init.d/S20urandom start >/dev/null 2>&1 &
-
-# Track C: Bluetooth stack
 (
-  w=0
-  while [ ! -e /sys/class/net/wlan0 ] && [ "$w" -lt 400 ]; do
-    usleep 10000
-    w=$((w+1))
-  done
-  [ -x /etc/init.d/S50hci0 ] && /etc/init.d/S50hci0 start
-  w=0
-  while [ ! -S /var/run/dbus/system_bus_socket ] && [ "$w" -lt 100 ]; do
-    usleep 50000
-    w=$((w+1))
-  done
-  [ -x /etc/init.d/S51bluetoothd ] && /etc/init.d/S51bluetoothd start
+  sleep 2
+  [ -x /etc/init.d/S49chrony ] && nice -n 10 /etc/init.d/S49chrony start
+  [ -x /etc/init.d/S01syslogd ] && nice -n 10 /etc/init.d/S01syslogd start
+  [ -x /etc/init.d/S02klogd ] && nice -n 10 /etc/init.d/S02klogd start
+  [ -x /etc/init.d/S20urandom ] && nice -n 10 /etc/init.d/S20urandom start
 ) >/dev/null 2>&1 &
 
-# Track D: quasar-bridge early start (S01rw-dirs and S40net.lo are already up)
-[ -x /etc/init.d/S96quasar-bridge ] && /etc/init.d/S96quasar-bridge start >/dev/null 2>&1 &
-
-# Track E (CRITICAL PATH): mdev -> parallel(hardvold, teeinit, dac-init) -> Quasar
+# Track E (CRITICAL PATH): mdev -> parallel(hardvold, teeinit, dac-init) -> Bridge + Quasar
 [ -x /etc/init.d/S10mdev ] && /etc/init.d/S10mdev start
 [ -x /etc/init.d/S46hardvold ] && /etc/init.d/S46hardvold start >/dev/null 2>&1 &
 P1=$!
@@ -733,6 +823,9 @@ P2=$!
 P3=$!
 wait "$P1" "$P2" "$P3" 2>/dev/null || true
 
+# Start quasar-bridge right alongside S99quasar (zero NAND/CPU contention with mdev/dac-init,
+# still >2s ahead of aliced connecting to :8443 and aligned with DHCP/fast-ntp arrival).
+[ -x /etc/init.d/S96quasar-bridge ] && /etc/init.d/S96quasar-bridge start >/dev/null 2>&1 &
 [ -x /etc/init.d/S99quasar ] && /etc/init.d/S99quasar start
 
 # Track F1: Buttons and SSH quickly after Quasar starts
@@ -742,14 +835,22 @@ wait "$P1" "$P2" "$P3" 2>/dev/null || true
   [ -x /etc/init.d/S99zdropbear ] && nice -n 10 /etc/init.d/S99zdropbear start
 ) >/dev/null 2>&1 &
 
-# Track F2: Deferred low-priority Bluetooth audio and pstore cleanup
+# Track F2: Deferred Bluetooth stack (after Wi-Fi assoc/DHCP + platformd) and pstore cleanup
 (
-  sleep 6
+  sleep 4
+  w=0
+  while [ ! -e /sys/class/net/wlan0 ] && [ "$w" -lt 200 ]; do
+    usleep 10000
+    w=$((w+1))
+  done
+  [ -x /etc/init.d/S50hci0 ] && nice -n 10 /etc/init.d/S50hci0 start
   w=0
   while [ ! -S /var/run/dbus/system_bus_socket ] && [ "$w" -lt 100 ]; do
     usleep 50000
     w=$((w+1))
   done
+  [ -x /etc/init.d/S51bluetoothd ] && nice -n 10 /etc/init.d/S51bluetoothd start
+  sleep 2
   [ -x /etc/init.d/S52bluealsa ] && nice -n 15 /etc/init.d/S52bluealsa start
   usleep 200000
   [ -x /etc/init.d/S53bluealsa-aplay ] && nice -n 15 /etc/init.d/S53bluealsa-aplay start
@@ -853,7 +954,7 @@ apply_bridge_config() {
   else
     "$BRIDGE_BIN" -tune bridge-config -config "$cfg"
   fi
-  ok 'Применены 7 быстрых правил, контекст 120 с, расширенный перехват отказов и голосовой промпт (модель и ключи сохранены).'
+  ok 'Применены 7 быстрых правил, контекст 1 час (40 пар), потоковый TTS, расширенный перехват отказов и голосовой промпт (модель и ключи сохранены).'
   if [ -f "$STATE_DIR/app/control.sh" ]; then
     sh "$STATE_DIR/app/control.sh" restart || true
   fi

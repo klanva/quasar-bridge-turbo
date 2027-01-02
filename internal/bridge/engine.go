@@ -486,7 +486,8 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 		momentNote = formatTurnMomentNote(m, time.Time{}, time.Now())
 	}
 	isFollowupOrAnaphora := attachHistory && (dialogue.IsFollowup(text) || hasRussianAnaphora(text))
-	standalone := !isFollowupOrAnaphora && momentNote == ""
+	musicContextRelevant := momentNote != "" && (hasMusicAnaphora(text) || queryMentionsMusicOrPlayback(text))
+	standalone := !isFollowupOrAnaphora && !musicContextRelevant
 	cacheEligible := e.AnswerCache != nil && e.Assistant == nil && !useMarkup && standalone
 	if cacheEligible {
 		if cached, ok := e.AnswerCache.Get(text); ok {
@@ -519,15 +520,7 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 	webNeeded := false
 	if smartWS {
 		webKnown = true
-		webNeeded = needsWebSearch(text)
-		if !webNeeded && isFollowupOrAnaphora {
-			for i := len(snapshot.Messages) - 1; i >= 0; i-- {
-				if snapshot.Messages[i].Role == "user" {
-					webNeeded = needsWebSearch(snapshot.Messages[i].Content)
-					break
-				}
-			}
-		}
+		webNeeded = !skipWebSearchForSmartMode(text, snapshot.Messages)
 		if !webNeeded {
 			llmCtx = llm.WithoutHostedTools(llmCtx)
 		}
@@ -556,7 +549,7 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 	if private || configuring || provider != nil {
 		llmCtx = llm.WithoutSpeech(llmCtx)
 	} else if e.AutoReasoning && !hostedWebSearchActive {
-		prompt := messages[len(messages)-1].Content
+		prompt := e.stripModelPrefix(text)
 		if !dialogue.IsFollowup(prompt) && ngram.Simple(prompt) {
 			llmCtx = llm.WithSimpleRequest(llmCtx)
 		}
@@ -602,6 +595,40 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 func containsOne(text string, needles []string) bool {
 	for _, s := range needles {
 		if strings.Contains(text, s) {
+			return true
+		}
+	}
+	return false
+}
+
+var musicContextKeywords = []string{
+	"музык", "трек", "песн", "играет", "поет", "поёт", "исполнител",
+	"альбом", "групп", "певец", "певиц", "композиц", "мелоди", "звучит",
+	"громч", "тише", "пауз", "стоп", "выключ", "включ", "переключ",
+	"следующ", "предыдущ", "поставь", "пропусти", "лайк", "дизлайк",
+	"что за ", "кто по", "кто игра",
+}
+
+// queryMentionsMusicOrPlayback reports whether text appears to reference
+// ambient playback/music so AnswerCache stays bypassed for music-dependent turns
+// while staying active for standalone questions asked while music plays.
+func queryMentionsMusicOrPlayback(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	return containsOne(lower, musicContextKeywords)
+}
+
+func hasMusicAnaphora(text string) bool {
+	norm := dialogue.Normalize(text)
+	if norm == "" {
+		return false
+	}
+	for w := range strings.FieldsSeq(norm) {
+		switch w {
+		case "он", "она", "оно", "они", "это", "этот", "эта", "эти", "этого", "этой", "этом", "эту",
+			"его", "ее", "их", "ему", "ей", "им", "ним", "ней", "ними", "такой", "такая", "такое", "такие":
 			return true
 		}
 	}

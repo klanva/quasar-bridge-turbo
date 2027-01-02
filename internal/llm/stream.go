@@ -25,6 +25,7 @@ var (
 	ssePreDeltaIdleTimeout   = 12 * time.Second
 	sseWebSearchIdleTimeout  = 20 * time.Second
 	sseInterDeltaIdleTimeout = 10 * time.Second
+	ssePreDeltaMaxTimeout    = 28 * time.Second
 )
 
 type retryableStreamError struct {
@@ -554,13 +555,23 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		}
 		return ssePreDeltaIdleTimeout
 	}
+	preDeltaStart := time.Now()
+	preDeltaMax := sseWebSearchIdleTimeout + ssePreDeltaIdleTimeout
+	if ssePreDeltaMaxTimeout > 0 && ssePreDeltaMaxTimeout < preDeltaMax {
+		preDeltaMax = ssePreDeltaMaxTimeout
+	}
 	var (
 		idleTimer   *time.Timer
 		idleStalled atomic.Bool
 		streamDone  atomic.Bool
+		bodyCloser  io.Closer
 	)
 	if closer, ok := body.(io.Closer); ok {
+		bodyCloser = closer
 		if d := currentIdleTimeout(); d > 0 {
+			if preDeltaMax > 0 && d > preDeltaMax {
+				d = preDeltaMax
+			}
 			idleTimer = time.AfterFunc(d, func() {
 				if streamDone.Load() {
 					return
@@ -578,9 +589,26 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		if idleTimer == nil {
 			return
 		}
-		if d := currentIdleTimeout(); d > 0 {
-			idleTimer.Reset(d)
+		d := currentIdleTimeout()
+		if d <= 0 {
+			return
 		}
+		if !sawTextDelta && preDeltaMax > 0 {
+			remaining := preDeltaMax - time.Since(preDeltaStart)
+			if remaining <= 0 {
+				if !streamDone.Load() {
+					idleStalled.Store(true)
+					if bodyCloser != nil {
+						_ = bodyCloser.Close()
+					}
+				}
+				return
+			}
+			if d > remaining {
+				d = remaining
+			}
+		}
+		idleTimer.Reset(d)
 	}
 	streamErr := func(msg string) error {
 		if !sawTextDelta {
@@ -642,6 +670,7 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 					resetIdleTimer()
 				}
 			case sseEvDone:
+				resetIdleTimer()
 				if allowSpeech && hooks.onDone != nil {
 					hooks.onDone()
 				}
@@ -681,6 +710,7 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 			return false, nil, Message{}, nil
 		case "response.output_text.done":
 			data.Reset()
+			resetIdleTimer()
 			if allowSpeech && hooks.onDone != nil {
 				hooks.onDone()
 			}
@@ -702,14 +732,17 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 			if json.Unmarshal(event.Item, &item) == nil {
 				if item.Type == "web_search_call" {
 					recordWebSearchStart()
+				} else {
+					resetIdleTimer()
 				}
-				allowSpeech = item.Type == "message" && item.Role == "assistant" && (item.Phase == "" || item.Phase == "final_answer")
+				allowSpeech = item.Type == "message" && item.Role == "assistant" && item.Phase != "commentary"
 			} else {
 				allowSpeech = false
 			}
 			data.Reset()
 			return false, nil, Message{}, nil
 		case "response.output_item.done":
+			resetIdleTimer()
 			if event.OutputIndex == nil || *event.OutputIndex < 0 {
 				data.Reset()
 				return true, nil, Message{}, errors.New("invalid LLM response stream")
@@ -799,7 +832,6 @@ func readResponseStreamCore(body io.Reader, hooks streamHooks, parseMsg bool) ([
 		}
 	}
 	for scanner.Scan() {
-		resetIdleTimer()
 		if limited.N <= 0 {
 			return nil, Message{}, errors.New("LLM response exceeded size limit")
 		}

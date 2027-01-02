@@ -60,7 +60,7 @@ func TestOggSpeechJoinsSegmentsAndSilence(t *testing.T) {
 			}
 		}
 	}
-	if heads != 1 || eos != 1 || previous != 6720 {
+	if heads != 1 || eos != 1 || previous != 3840 {
 		t.Fatalf("heads=%d EOS=%d duration=%d", heads, eos, previous)
 	}
 }
@@ -162,7 +162,7 @@ func TestSetupAudioIsDiscardedBeforeSilentWait(t *testing.T) {
 		t.Fatal("setup speech reached speaker")
 	}
 	silence := o.silence()
-	if !bytes.Contains(silence, []byte{0xf8, 0xff, 0xfe}) || o.granule != 4800 {
+	if !bytes.Contains(silence, []byte{0xf8, 0xff, 0xfe}) || o.granule != 1920 {
 		t.Fatal("silent wait was not generated")
 	}
 	// Final synthesis must still pass through and close the same Ogg stream.

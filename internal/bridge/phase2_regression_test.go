@@ -148,8 +148,8 @@ func TestAutoReasoningSkippedWhenHostedWebSearchActive(t *testing.T) {
 	if reqNoSmart["tools"] == nil {
 		t.Fatalf("expected hosted web_search tool when smart_web_search=false: %+v", reqNoSmart)
 	}
-	if _, hasReasoning := reqNoSmart["reasoning"]; hasReasoning {
-		t.Fatalf("AutoReasoning attached reasoning=%v alongside active web_search", reqNoSmart["reasoning"])
+	if reasoning, _ := reqNoSmart["reasoning"].(map[string]any); reasoning["effort"] != "low" {
+		t.Fatalf("expected proactive reasoning effort=low alongside active web_search (never none/medium), got %+v", reqNoSmart["reasoning"])
 	}
 
 	// Case 2: smart_web_search=true on static simple prompt -> web_search stripped,

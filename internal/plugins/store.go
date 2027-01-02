@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sync"
 
@@ -115,9 +114,9 @@ func OpenForEcosystem(configPath, ecosystem string) *Store {
 	} else if err := s.load(); err != nil {
 		s.Problem = err.Error()
 	}
-	// Defer embedded script hashing and catalog cache parsing at startup when
-	// zero plugins are installed; any catalog access loads them on demand.
-	s.Catalog = newCatalog(s.root, s.GitHub, ecosystem, len(s.state.Installed) == 0)
+	// Defer embedded script hashing and catalog cache parsing until first
+	// catalog or revocation access so Bridge binds its listener immediately.
+	s.Catalog = newCatalog(s.root, s.GitHub, ecosystem, true)
 	s.loadVoice()
 	s.activate()
 	return s
@@ -139,7 +138,7 @@ func (s *Store) readRegistry() ([]byte, error) {
 	return data, err
 }
 
-var instanceID = regexp.MustCompile("^[A-Z2-7]{26,64}$")
+var instanceID = &lazyRegexp{expr: "^[A-Z2-7]{26,64}$"}
 
 // Installed manifests predate some action defaults. Reconstruct the same
 // representation as ParseManifest so bundled identity checks remain exact.
@@ -180,10 +179,34 @@ func (s *Store) load() error {
 			return invalid
 		}
 		seen[id], instances[item.Instance] = true, true
+	}
+	if len(reg.Installed) == 1 {
+		item := &reg.Installed[0]
+		id := item.Package.Manifest.ID
 		if err := s.loadSecrets(&item.Snapshot, item.Instance); err != nil {
 			s.broken[id] = err.Error()
 		} else if err := s.verify(item.Snapshot, item.Instance); err != nil {
 			s.broken[id] = err.Error()
+		}
+	} else if len(reg.Installed) > 1 {
+		errs := make([]string, len(reg.Installed))
+		var wg sync.WaitGroup
+		for n := range reg.Installed {
+			idx := n
+			item := &reg.Installed[idx]
+			wg.Go(func() {
+				if err := s.loadSecrets(&item.Snapshot, item.Instance); err != nil {
+					errs[idx] = err.Error()
+				} else if err := s.verify(item.Snapshot, item.Instance); err != nil {
+					errs[idx] = err.Error()
+				}
+			})
+		}
+		wg.Wait()
+		for n := range reg.Installed {
+			if errs[n] != "" {
+				s.broken[reg.Installed[n].Package.Manifest.ID] = errs[n]
+			}
 		}
 	}
 	s.state = reg

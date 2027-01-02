@@ -19,6 +19,14 @@ import (
 // Limit only new ChatGPT sockets, before connect, without changing TLS or routes,
 // while preserving the tuned HTTP/2 + caching dialer settings from netproxy.
 func chatGPTHTTPClient() *http.Client {
+	transport := chatGPTHTTPTransport()
+	if transport == nil {
+		return nil
+	}
+	return &http.Client{Transport: netproxy.WrapActivityTransport(transport)}
+}
+
+func chatGPTHTTPTransport() *http.Transport {
 	raw := os.Getenv("QUASAR_CHATGPT_TCP_MSS")
 	if raw == "" {
 		return nil
@@ -75,5 +83,5 @@ func chatGPTHTTPClient() *http.Client {
 		h2t.MaxReadFrameSize = 32 << 10
 		h2t.StrictMaxConcurrentStreams = true
 	}
-	return &http.Client{Transport: transport}
+	return transport
 }

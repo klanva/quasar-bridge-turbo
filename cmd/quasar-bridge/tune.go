@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,12 +192,17 @@ func patchQuasarConfigDebloat(path string) error {
 	_ = patchNestedIfPresent(doc, []string{"iot", "providers", "Matter"}, false)
 	_ = patchNestedIfPresent(doc, []string{"matter", "ota", "enabled"}, false)
 	_ = patchNestedIfPresent(doc, []string{"teleme3d", "persistentBatcher", "enabled"}, false)
+	_ = patchNestedIfPresent(doc, []string{"fluent-bitd", "enabled"}, false)
+	_ = patchNestedIfPresent(doc, []string{"monitord", "enabled"}, false)
+	_ = patchNestedIfPresent(doc, []string{"traffic_monitor", "enabled"}, false)
 	_ = patchNestedIfPresent(doc, []string{"leds", "oknix", "volumeAnimation", "useGradientPattern"}, true)
 
-	// Ensure "activation" is included in onlineSpotterValidationDisabledTypes.
+	// Ensure "activation" is included in onlineSpotterValidationDisabledTypes and
+	// sync fallbackModels.spotter["activation/alisa"] CRC if present.
 	if rawAlice, ok := doc["aliced"]; ok {
 		var alice map[string]jsontext.Value
 		if json.Unmarshal(rawAlice, &alice) == nil && alice != nil {
+			aliceChanged := false
 			var vds map[string]jsontext.Value
 			if rawVDS, ok := alice["voiceDialogSettings"]; ok && json.Unmarshal(rawVDS, &vds) == nil && vds != nil {
 				var disabled []string
@@ -212,8 +218,14 @@ func patchQuasarConfigDebloat(path string) error {
 					disabled = append(disabled, "activation")
 					vds["onlineSpotterValidationDisabledTypes"], _ = json.Marshal(disabled)
 					alice["voiceDialogSettings"], _ = json.Marshal(vds)
-					doc["aliced"], _ = json.Marshal(alice)
+					aliceChanged = true
 				}
+			}
+			if syncSpotterFallbackCRC(alice) {
+				aliceChanged = true
+			}
+			if aliceChanged {
+				doc["aliced"], _ = json.Marshal(alice)
 			}
 		}
 	}
@@ -255,6 +267,83 @@ func patchQuasarConfigDebloat(path string) error {
 	}
 	out = append(out, '\n')
 	return writeJSONAtomically(path, out, 0644)
+}
+
+// syncSpotterFallbackCRC synchronizes aliced.fallbackModels.spotter["activation/alisa"]
+// with either the active aliced.spotterModels["activation/alisa"] entry or the real
+// on-disk file CRC32 so firmware doesn't triple-load and discard the 1.1 MB model on boot.
+func syncSpotterFallbackCRC(alice map[string]jsontext.Value) bool {
+	rawFM, ok := alice["fallbackModels"]
+	if !ok {
+		return false
+	}
+	var fm map[string]jsontext.Value
+	if json.Unmarshal(rawFM, &fm) != nil || fm == nil {
+		return false
+	}
+	rawSpotter, ok := fm["spotter"]
+	if !ok {
+		return false
+	}
+	var spotter map[string]jsontext.Value
+	if json.Unmarshal(rawSpotter, &spotter) != nil || spotter == nil {
+		return false
+	}
+	rawAlisa, ok := spotter["activation/alisa"]
+	if !ok {
+		return false
+	}
+	var alisa map[string]jsontext.Value
+	if json.Unmarshal(rawAlisa, &alisa) != nil || alisa == nil {
+		return false
+	}
+	changed := false
+	// Prefer explicit spotterModels["activation/alisa"] CRC when present in quasar.cfg.
+	if rawSM, ok := alice["spotterModels"]; ok {
+		var sm map[string]jsontext.Value
+		if json.Unmarshal(rawSM, &sm) == nil && sm != nil {
+			var active map[string]jsontext.Value
+			if rawActive, ok := sm["activation/alisa"]; ok && json.Unmarshal(rawActive, &active) == nil && active != nil {
+				if activeCRC, ok := active["crc"]; ok && string(activeCRC) != string(alisa["crc"]) {
+					alisa["crc"] = activeCRC
+					changed = true
+				}
+			}
+		}
+	}
+	// Otherwise, if fallback entry specifies a readable model path and a crc field,
+	// compute the IEEE CRC32 of the actual file on disk.
+	if !changed {
+		var modelPath string
+		if rawPath, ok := alisa["path"]; ok && json.Unmarshal(rawPath, &modelPath) == nil && modelPath != "" {
+			if rawCRC, hasCRC := alisa["crc"]; hasCRC {
+				if data, err := os.ReadFile(modelPath); err == nil && len(data) > 0 {
+					sum := crc32.ChecksumIEEE(data)
+					var curStr string
+					if json.Unmarshal(rawCRC, &curStr) == nil {
+						want := fmt.Sprintf("%08x", sum)
+						if !strings.EqualFold(curStr, want) {
+							alisa["crc"], _ = json.Marshal(want)
+							changed = true
+						}
+					} else {
+						var curNum uint64
+						if json.Unmarshal(rawCRC, &curNum) == nil && curNum != uint64(sum) {
+							alisa["crc"], _ = json.Marshal(sum)
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	spotter["activation/alisa"], _ = json.Marshal(alisa)
+	fm["spotter"], _ = json.Marshal(spotter)
+	alice["fallbackModels"], _ = json.Marshal(fm)
+	return true
 }
 
 func patchLaunchNoTelemetry(path string) error {
@@ -326,6 +415,7 @@ func patchBridgeConfigTurbo(path, city string) error {
 	// Never overwrite user's chosen llm_model, llm_api, llm_base_url, tokens, or auth files.
 	_ = setNestedJSON(doc, []string{"llm_reasoning_effort"}, "none")
 	_ = setNestedJSON(doc, []string{"llm_prompt_cache"}, true)
+	_ = setNestedJSON(doc, []string{"streaming_tts"}, true)
 	_ = setNestedJSON(doc, []string{"llm_tts_markup"}, false)
 	_ = setNestedJSON(doc, []string{"listen_after_reply"}, false)
 	_ = setNestedJSON(doc, []string{"llm_strip_prefixes"}, turboStripPrefixes)

@@ -65,8 +65,9 @@ type Client struct {
 	HostedTools       []string
 	SearchContextSize string
 	WebSearchLocation map[string]string
-	PromptCacheKey    string
-	PromptCache       bool
+	PromptCacheKey       string
+	PromptCacheRetention string
+	PromptCache          bool
 	TextVerbosity     string
 	ChatParameters    map[string]any
 	HTTP              *http.Client
@@ -420,7 +421,7 @@ func (c *Client) doPost(ctx context.Context, path string, request any, streaming
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		if ctx.Value(probeKey{}) == true || c.Classifier || (path == "/responses" && (c.PromptCache || c.PromptCacheKey != "" || ctx.Value(simpleRequestKey{}) == true || len(c.HostedTools) > 0)) {
+		if ctx.Value(probeKey{}) == true || c.Classifier || (path == "/responses" && (c.PromptCache || c.PromptCacheKey != "" || c.PromptCacheRetention != "" || c.ReasoningEffort != "" || c.TextVerbosity != "" || c.SearchContextSize != "" || ctx.Value(simpleRequestKey{}) == true || len(c.HostedTools) > 0)) {
 			if rejected := rejectedOptimization(resp); rejected != nil {
 				return nil, rejected
 			}
@@ -490,7 +491,21 @@ func (c *Client) postResponses(ctx context.Context, request any, streamingSSE bo
 		}
 	}
 	for streamAttempt := range 2 {
-		resp, err := c.doPost(ctx, "/responses", request, streamingSSE)
+		var connMu sync.Mutex
+		var activeConn net.Conn
+		attemptCtx := ctx
+		if streamAttempt == 0 {
+			attemptCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					if info.Conn != nil {
+						connMu.Lock()
+						activeConn = info.Conn
+						connMu.Unlock()
+					}
+				},
+			})
+		}
+		resp, err := c.doPost(attemptCtx, "/responses", request, streamingSSE)
 		if err != nil {
 			return Message{}, err
 		}
@@ -531,6 +546,11 @@ func (c *Client) postResponses(ctx context.Context, request any, streamingSSE bo
 		_ = resp.Body.Close()
 		if err != nil {
 			if streamAttempt == 0 && !deltaEmitted && ctx.Err() == nil && isRetryableStreamErr(err) {
+				connMu.Lock()
+				conn := activeConn
+				activeConn = nil
+				connMu.Unlock()
+				forceCloseConn(conn)
 				continue
 			}
 			if ctx.Err() != nil {

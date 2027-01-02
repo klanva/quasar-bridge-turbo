@@ -446,8 +446,8 @@ func (c *closeOrderConn) Close() error {
 }
 
 func TestWarmOnWakeForceClosesReusedConnBeforeCancel(t *testing.T) {
-	if warmReusedTimeout != 550*time.Millisecond {
-		t.Fatalf("warmReusedTimeout = %v, want 550ms", warmReusedTimeout)
+	if warmReusedTimeout != 1800*time.Millisecond {
+		t.Fatalf("warmReusedTimeout = %v, want 1800ms", warmReusedTimeout)
 	}
 	origReused := warmReusedTimeout
 	warmReusedTimeout = 100 * time.Millisecond
@@ -638,5 +638,220 @@ func BenchmarkTrojanConnFirstWrite(b *testing.B) {
 		if _, err := tc.Write(clientHello); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestResponseHeaderTimeoutAndEffectiveWarmReusedTimeout(t *testing.T) {
+	hc := NewHTTPClient(Config{})
+	art, ok := hc.Transport.(activityRoundTripper)
+	if !ok || art.transport == nil {
+		t.Fatalf("expected activityRoundTripper with *http.Transport, got %T", hc.Transport)
+	}
+	if art.transport.ResponseHeaderTimeout != 8*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 8s", art.transport.ResponseHeaderTimeout)
+	}
+
+	const host = "rtt-scale.example.invalid"
+	if got := effectiveWarmReusedTimeout(host); got != 1800*time.Millisecond {
+		t.Fatalf("baseline effectiveWarmReusedTimeout = %v, want 1800ms", got)
+	}
+	recordHostRTT(host, 450*time.Millisecond)
+	if got := effectiveWarmReusedTimeout(host); got != 1800*time.Millisecond {
+		t.Fatalf("450ms RTT effectiveWarmReusedTimeout = %v, want 1800ms", got)
+	}
+	recordHostRTT(host, 750*time.Millisecond)
+	if got := effectiveWarmReusedTimeout(host); got != 2250*time.Millisecond {
+		t.Fatalf("750ms RTT effectiveWarmReusedTimeout = %v, want 2250ms", got)
+	}
+	recordHostRTT(host, 2*time.Second)
+	if got := effectiveWarmReusedTimeout(host); got != warmColdTimeout {
+		t.Fatalf("2s RTT effectiveWarmReusedTimeout = %v, want capped %v", got, warmColdTimeout)
+	}
+}
+
+func TestWarmOnWakeDoesNotForceCloseConnWithActiveStreams(t *testing.T) {
+	origReused := warmReusedTimeout
+	warmReusedTimeout = 90 * time.Millisecond
+	defer func() { warmReusedTimeout = origReused }()
+
+	const host = "active-stream.example.invalid"
+	conn := &closeOrderConn{}
+	var warmAttempts atomic.Int32
+	streamStarted := make(chan struct{})
+	releaseStream := make(chan struct{})
+
+	base := &evictTrackingRoundTripper{rt: func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			close(streamStarted)
+			<-releaseStream
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Proto:      "HTTP/2.0",
+				Body:       io.NopCloser(strings.NewReader("ok")),
+			}, nil
+		}
+		if warmAttempts.Add(1) == 1 {
+			if tr := httptrace.ContextClientTrace(r.Context()); tr != nil && tr.GotConn != nil {
+				tr.GotConn(httptrace.GotConnInfo{Reused: true, Conn: conn})
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Proto:      "HTTP/2.0",
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	}}
+	hc := &http.Client{Transport: WrapActivityTransport(base)}
+
+	// Start an active in-flight LLM POST on the same host.
+	postDone := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+host+"/v1/responses", strings.NewReader("{}"))
+		resp, err := hc.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		postDone <- err
+	}()
+	<-streamStarted
+
+	recordHostActivity(host, time.Now().Add(-5*time.Minute).UnixNano())
+	WarmOnWake(t.Context(), hc, "https://"+host+"/v1/models", 10*time.Second)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if warmAttempts.Load() >= 2 && !wakeWarmActive.Load() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	close(releaseStream)
+	if err := <-postDone; err != nil {
+		t.Fatalf("active POST failed: %v", err)
+	}
+	if conn.closed.Load() || conn.deadlineSet.Load() {
+		t.Fatalf("WarmOnWake force-closed shared H2 conn while active stream was in flight (closed=%v deadline=%v)",
+			conn.closed.Load(), conn.deadlineSet.Load())
+	}
+}
+
+func TestStartPrewarmerBootRetriesAndDoesNotBlockWarmOnWake(t *testing.T) {
+	origInit, origRetry, origMax, origProbe := prewarmInitialDelay, prewarmRetryInterval, prewarmMaxWindow, prewarmProbeTimeout
+	prewarmInitialDelay = 10 * time.Millisecond
+	prewarmRetryInterval = 25 * time.Millisecond
+	prewarmMaxWindow = 2 * time.Second
+	prewarmProbeTimeout = 400 * time.Millisecond
+	defer func() {
+		prewarmInitialDelay, prewarmRetryInterval, prewarmMaxWindow, prewarmProbeTimeout = origInit, origRetry, origMax, origProbe
+	}()
+
+	t.Run("retries quickly on early boot failure", func(t *testing.T) {
+		var attempts atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) < 3 {
+				return nil, errors.New("network is unreachable")
+			}
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Proto:      "HTTP/2.0",
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		StartPrewarmer(ctx, hc, "https://boot-retry.example.invalid/v1/models")
+
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if attempts.Load() >= 3 && GlobalTunnelHealth().OK {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if attempts.Load() != 3 || !GlobalTunnelHealth().OK {
+			t.Fatalf("attempts=%d health=%+v", attempts.Load(), GlobalTunnelHealth())
+		}
+		if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+			t.Fatalf("boot retry took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("hanging boot probe does not block WarmOnWake", func(t *testing.T) {
+		const host = "boot-vs-wake.example.invalid"
+		bootStarted := make(chan struct{})
+		releaseBoot := make(chan struct{})
+		var wakeHits atomic.Int32
+		bootClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-bootStarted:
+			default:
+				close(bootStarted)
+			}
+			select {
+			case <-releaseBoot:
+			case <-r.Context().Done():
+			}
+			return nil, errors.New("boot probe timed out")
+		})}
+		wakeClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			wakeHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Proto:      "HTTP/2.0",
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		StartPrewarmer(ctx, bootClient, "https://"+host+"/v1/models")
+		<-bootStarted
+
+		recordHostActivity(host, time.Now().Add(-5*time.Minute).UnixNano())
+		WarmOnWake(ctx, wakeClient, "https://"+host+"/v1/models", 10*time.Second)
+
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if wakeHits.Load() > 0 && !wakeWarmActive.Load() {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		close(releaseBoot)
+		if wakeHits.Load() != 1 {
+			t.Fatalf("WarmOnWake was blocked by boot prewarmer: wakeHits=%d, want 1", wakeHits.Load())
+		}
+	})
+}
+
+func TestWrapActivityTransport(t *testing.T) {
+	if WrapActivityTransport(nil) != nil {
+		t.Fatal("expected nil for nil RoundTripper")
+	}
+	base := &evictTrackingRoundTripper{rt: func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+	}}
+	wrapped := WrapActivityTransport(base)
+	// Wrapping twice must be idempotent.
+	if WrapActivityTransport(wrapped) != wrapped {
+		t.Fatal("WrapActivityTransport was not idempotent")
+	}
+	hc := &http.Client{Transport: wrapped}
+	const host = "wrap-activity.example.invalid"
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/ping", nil)
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if last := lastHostActivity(host); last == 0 {
+		t.Fatal("WrapActivityTransport did not record host activity")
+	}
+	hc.CloseIdleConnections()
+	if base.closed.Load() != 1 {
+		t.Fatalf("CloseIdleConnections not forwarded: %d", base.closed.Load())
 	}
 }

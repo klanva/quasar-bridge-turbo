@@ -24,7 +24,13 @@ func TestChatGPTTCPMSS(t *testing.T) {
 	if client == nil || client.Transport == http.DefaultTransport {
 		t.Fatal("expected a dedicated ChatGPT transport")
 	}
-	tr := client.Transport.(*http.Transport)
+	if _, unwrapped := client.Transport.(*http.Transport); unwrapped {
+		t.Fatal("expected ChatGPT transport to be wrapped with activity tracking")
+	}
+	tr := chatGPTHTTPTransport()
+	if tr == nil {
+		t.Fatal("expected ChatGPT base transport")
+	}
 	if tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("TLS verification disabled")
 	}

@@ -41,18 +41,19 @@ var (
 )
 
 type responsesRequest struct {
-	Model             string               `json:"model"`
-	Input             []responsesInputItem `json:"input"`
-	Stream            bool                 `json:"stream"`
-	Store             bool                 `json:"store"`
-	MaxOutputTokens   *int                 `json:"max_output_tokens,omitzero"`
-	Include           []string             `json:"include,omitzero"`
-	Reasoning         *responsesReasoning  `json:"reasoning,omitzero"`
-	PromptCacheKey    string               `json:"prompt_cache_key,omitzero"`
-	Text              *responsesText       `json:"text,omitzero"`
-	Tools             []any                `json:"tools,omitzero"`
-	ToolChoice        string               `json:"tool_choice,omitzero"`
-	ParallelToolCalls *bool                `json:"parallel_tool_calls,omitzero"`
+	Model                string               `json:"model"`
+	Input                []responsesInputItem `json:"input"`
+	Stream               bool                 `json:"stream"`
+	Store                bool                 `json:"store"`
+	MaxOutputTokens      *int                 `json:"max_output_tokens,omitzero"`
+	Include              []string             `json:"include,omitzero"`
+	Reasoning            *responsesReasoning  `json:"reasoning,omitzero"`
+	PromptCacheKey       string               `json:"prompt_cache_key,omitzero"`
+	PromptCacheRetention string               `json:"prompt_cache_retention,omitzero"`
+	Text                 *responsesText       `json:"text,omitzero"`
+	Tools                []any                `json:"tools,omitzero"`
+	ToolChoice           string               `json:"tool_choice,omitzero"`
+	ParallelToolCalls    *bool                `json:"parallel_tool_calls,omitzero"`
 }
 
 type responsesReasoning struct {
@@ -223,8 +224,9 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	}
 	withoutHosted := ctx.Value(withoutHostedToolsKey{}) == true
 	includeHosted := !structured && len(c.HostedTools) > 0 && !withoutHosted
+	cacheKeyDisabled := c.isEffortRejected(model, false, "param:prompt_cache_key")
 	promptCacheKey := ""
-	if c.PromptCacheKey != "" && !structured {
+	if c.PromptCacheKey != "" && !structured && !cacheKeyDisabled {
 		switch {
 		case includeHosted:
 			promptCacheKey = c.PromptCacheKey + "-ws"
@@ -244,12 +246,23 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	if !subscription {
 		request.MaxOutputTokens = &budget
 	}
+	isProbe := ctx.Value(probeKey{}) == true
 	auto := (!structured && c.ReasoningEffort == "" && ctx.Value(simpleRequestKey{}) == true) || (c.Classifier && c.ReasoningEffort == "auto")
-	effort, source := c.chooseEffort(model, c.ReasoningEffort, auto)
+	effort, source := c.chooseEffortFor(model, c.ReasoningEffort, auto, includeHosted)
 	if override, ok := reasoningEffortFromContext(ctx); ok {
 		effort, source = override, "context"
-	} else if structured && !c.Classifier && ctx.Value(probeKey{}) != true {
-		effort, source = "none", "structured"
+	} else if structured && !c.Classifier && !isProbe {
+		effort, source = c.chooseEffortFor(model, "none", false, false)
+		if source == "configured" {
+			source = "structured"
+		}
+	}
+	if includeHosted && !isProbe && (effort == "" || effort == "none" || effort == "minimal") {
+		if !c.isEffortRejected(model, true, "low") {
+			effort, source = "low", "hosted_clamp"
+		} else {
+			effort, source = "", "rejected"
+		}
 	}
 	if effort != "none" && len(tools) > 0 {
 		request.Include = includeEncryptedReasoning
@@ -259,14 +272,14 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	}
 	if structured && !subscription {
 		request.Text = responsesTextJSONFormat
-	} else if !structured && c.TextVerbosity != "" {
+	} else if !structured && c.TextVerbosity != "" && !c.isEffortRejected(model, false, "param:text.verbosity") {
 		request.Text = &responsesText{Verbosity: c.TextVerbosity}
 	}
 	if len(tools) > 1 {
 		tools = slices.Clone(tools)
 		slices.SortStableFunc(tools, func(a, b Tool) int { return strings.Compare(a.Function.Name, b.Function.Name) })
 	}
-	cache := c.PromptCache && c.PromptCacheKey == "" && !structured
+	cache := c.PromptCache && c.PromptCacheKey == "" && !structured && !cacheKeyDisabled
 	var definitions []any
 	if len(tools) > 0 {
 		if subscription {
@@ -306,6 +319,14 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 			}
 		}
 	}
+	searchCtxSize := c.SearchContextSize
+	if searchCtxSize != "" && c.isEffortRejected(model, true, "param:search_context_size") {
+		searchCtxSize = ""
+	}
+	searchLocation := c.WebSearchLocation
+	if len(searchLocation) > 0 && c.isEffortRejected(model, true, "param:web_search.user_location") {
+		searchLocation = nil
+	}
 	if includeHosted {
 		if definitions == nil {
 			definitions = make([]any, 0, len(c.HostedTools))
@@ -315,8 +336,8 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 			case "web_search":
 				definitions = append(definitions, responsesWebSearchTool{
 					Type:              "web_search",
-					SearchContextSize: c.SearchContextSize,
-					UserLocation:      c.WebSearchLocation,
+					SearchContextSize: searchCtxSize,
+					UserLocation:      searchLocation,
 				})
 			case "code_interpreter":
 				definitions = append(definitions, responsesCodeInterpreter)
@@ -339,26 +360,81 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 		}
 		request.PromptCacheKey = key
 	}
+	retention := c.PromptCacheRetention
+	if retention == "" && !subscription && c.PromptCache {
+		retention = "24h"
+	}
+	if !structured && !cacheKeyDisabled && retention != "" && (request.PromptCacheKey != "" || c.PromptCache) && !c.isEffortRejected(model, false, "param:prompt_cache_retention") {
+		request.PromptCacheRetention = retention
+	}
 	cacheRetryable := request.PromptCacheKey != ""
+	retentionRetryable := request.PromptCacheRetention != ""
+	verbosityRetryable := request.Text != nil && request.Text.Verbosity != ""
+	searchCtxRetryable := includeHosted && searchCtxSize != ""
+	searchLocRetryable := includeHosted && len(searchLocation) > 0
 	for {
 		logEffort(ctx, model, effort, source, c.Classifier, auto, request.PromptCacheKey != "")
 		msg, err := c.postResponses(ctx, &request, streamResponses)
 		switch {
-		case cacheRetryable && errors.Is(err, errCacheUnsupported):
+		case retentionRetryable && errors.Is(err, errCacheRetentionUnsupported):
+			retentionRetryable = false
+			request.PromptCacheRetention = ""
+			c.recordEffortFor(model, false, "param:prompt_cache_retention", -1)
+			slog.Info("llm_optional_parameter_rejected", "param", "prompt_cache_retention")
+		case (cacheRetryable || retentionRetryable) && errors.Is(err, errCacheUnsupported):
 			cacheRetryable = false
+			retentionRetryable = false
 			request.PromptCacheKey = ""
+			request.PromptCacheRetention = ""
+			c.recordEffortFor(model, false, "param:prompt_cache_key", -1)
 			slog.Info("llm_optional_parameter_rejected", "param", "prompt_cache_key")
-		case (auto || c.Classifier || includeHosted) && effort != "" && errors.Is(err, errEffortUnsupported):
-			if !includeHosted {
-				c.recordEffort(model, effort, -1)
+		case verbosityRetryable && errors.Is(err, errTextVerbosityUnsupported):
+			verbosityRetryable = false
+			if request.Text != nil {
+				request.Text.Verbosity = ""
+				if request.Text.Format == nil {
+					request.Text = nil
+				}
 			}
-			effort, source = "", "rejected"
+			c.recordEffortFor(model, false, "param:text.verbosity", -1)
+			slog.Info("llm_optional_parameter_rejected", "param", "text.verbosity")
+		case searchCtxRetryable && errors.Is(err, errSearchContextSizeUnsupported):
+			searchCtxRetryable = false
+			for i, def := range request.Tools {
+				if ws, ok := def.(responsesWebSearchTool); ok {
+					ws.SearchContextSize = ""
+					request.Tools[i] = ws
+				}
+			}
+			c.recordEffortFor(model, true, "param:search_context_size", -1)
+			slog.Info("llm_optional_parameter_rejected", "param", "search_context_size")
+		case searchLocRetryable && errors.Is(err, errWebSearchLocationUnsupported):
+			searchLocRetryable = false
+			for i, def := range request.Tools {
+				if ws, ok := def.(responsesWebSearchTool); ok {
+					ws.UserLocation = nil
+					request.Tools[i] = ws
+				}
+			}
+			c.recordEffortFor(model, true, "param:web_search.user_location", -1)
+			slog.Info("llm_optional_parameter_rejected", "param", "web_search.user_location")
+		case !isProbe && effort != "" && errors.Is(err, errEffortUnsupported) && (auto || c.Classifier || includeHosted || effort == "none" || effort == "minimal" || source == "hosted_clamp" || source == "rejected" || source == "fallback" || source == "unverified" || source == "catalog"):
+			c.recordEffortFor(model, includeHosted, effort, -1)
+			next := nextFallbackEffort(effort)
+			for next != "" && c.isEffortRejected(model, includeHosted, next) {
+				next = nextFallbackEffort(next)
+			}
+			slog.Info("llm_optional_parameter_rejected", "param", "reasoning.effort", "rejected_effort", effort, "next_effort", next, "hosted_tools", includeHosted)
+			effort, source = next, "rejected"
 			auto = false
-			request.Reasoning = nil
-			if len(tools) > 0 {
+			if effort != "" {
+				request.Reasoning = &responsesReasoning{Effort: effort}
+			} else {
+				request.Reasoning = nil
+			}
+			if effort != "none" && len(tools) > 0 {
 				request.Include = includeEncryptedReasoning
 			}
-			slog.Info("llm_optional_parameter_rejected", "param", "reasoning.effort", "hosted_tools", includeHosted)
 		case err != nil:
 			return Message{}, err
 		default:

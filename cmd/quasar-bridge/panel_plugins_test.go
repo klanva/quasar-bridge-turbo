@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
 
@@ -97,27 +96,17 @@ func TestPanelPlugins(t *testing.T) {
 	req("resolve", data{"update_id": "bridge-hello", "catalog_id": "bridge-hello"}, 400)
 	src := req("resolve", data{"catalog_id": "bridge-hello"}, 200)
 	edit := data{"operation": "install", "source_id": src["source_id"], "id": "bridge-hello", "settings": data{}, "generation": 0, "routing_revision": inv["routing_revision"], "bindings": []data{{"action": "hello", "prefixes": []string{"привет"}}}}
-	// A direct GitHub install with the same name and even the same script
-	// must not inherit the approval policy of the bundled catalog.
+	// Direct GitHub and bundled installs confirm directly in the web panel
+	// (still requiring CSRF, same-origin and explicit trust acknowledgement).
 	session := c.plugins.sessions[csrf]
 	session.source.Catalog = false
 	external := req("plan", edit, 200)
-	if external["confirmation"] != "voice" {
-		t.Fatal("direct package accepted over LAN")
+	if external["confirmation"] != "web" {
+		t.Fatal("direct package should use web confirmation")
 	}
-	req("apply", data{"plan_id": external["plan_id"], "trust": true}, 403)
+	req("apply", data{"plan_id": external["plan_id"]}, 400)
 	req("challenge", data{"plan_id": external["plan_id"]}, 400)
 	req("apply", data{"plan_id": external["plan_id"], "trust": true, "confirmation": "web"}, 400)
-	if os.Geteuid() != 0 {
-		r := httptest.NewRequest("POST", "http://127.0.0.1:2704"+pluginPrefix+"/apply", nil)
-		r.RemoteAddr = "127.0.0.1:20000"
-		if c.plugins.confirmation(r, session.plan) != "web" {
-			t.Fatal("unprivileged local desktop required a speaker")
-		}
-		// A plan prepared locally still cannot be applied remotely.
-		session.plan.Confirmation = "web"
-		req("apply", data{"plan_id": external["plan_id"], "trust": true}, 403)
-	}
 	session.source.Catalog = true
 	action := edit["bindings"].([]data)[0]
 	action["wake_words"] = []string{"джарвис"}
@@ -201,42 +190,36 @@ func TestPanelPlugins(t *testing.T) {
 		t.Fatal("managed command leaked to base config")
 	}
 
-	// Simulate an installation from GitHub with a lookalike owner and name.
+	// Simulate an installation from GitHub with a lookalike owner and name:
+	// web confirmation applies directly without triggering speaker audio.
 	pkg := &c.plugins.store.State().Installed[0].Package
 	pkg.Catalog = false
 	pkg.Pin.RepositoryID = 123
 	edit["routing_revision"] = req("installed", nil, 200)["routing_revision"]
 	plan = req("plan", edit, 200)
-	if plan["confirmation"] != "voice" {
-		t.Fatal("untrusted installation accepted over the network")
+	if plan["confirmation"] != "web" || heard != 0 {
+		t.Fatal("external installation should use web confirmation without voice challenge")
 	}
 	id = plan["plan_id"]
-	req("apply", data{"plan_id": id, "trust": true}, 403)
-	req("challenge", data{"plan_id": id, "local": true}, 400)
-	ticket := req("challenge", data{"plan_id": id}, 200)
-	if heard < 100 || ticket["code"] != nil {
-		t.Fatal("bad audio challenge")
-	}
-	confirm := data{"challenge_id": ticket["challenge_id"], "code": strconv.Itoa(heard)}
+	req("challenge", data{"plan_id": id}, 400)
 	cookie = nil
 	csrf = req("installed", nil, 200)["csrf_token"].(string)
-	req("confirm", confirm, 410)
+	req("apply", data{"plan_id": id}, 410)
 	cookie, csrf = oldCookie, oldCSRF
-	confirm["operation"] = "purge"
-	req("confirm", confirm, 400)
-	delete(confirm, "operation")
-	req("confirm", data{"challenge_id": ticket["challenge_id"], "code": "000"}, 422)
-	job = req("confirm", confirm, 202)
+	job = req("apply", data{"plan_id": id}, 202)
 	wait(job, "done")
-	if retry := req("confirm", confirm, 200); retry["job_id"] != job["job_id"] {
+	if retry := req("apply", data{"plan_id": id}, 200); retry["job_id"] != job["job_id"] {
 		t.Fatal("duplicate job")
+	}
+	if heard != 0 {
+		t.Fatal("disable triggered voice challenge")
 	}
 	if c.engine.Decide(t.Context(), "Привет").Route == "command" {
 		t.Fatal("confirmed disable did not take effect")
 	}
 
-	// Even a byte-for-byte copy of a bundled script requires approval when
-	// selected from files. It can be uploaded only once, by this session.
+	// File-based installs also confirm directly in the web panel (with explicit
+	// trust) and can be uploaded only once, by this session.
 	raw, err := bundled.Scripts.ReadFile("examples/counter/plugin.json")
 	if err != nil {
 		t.Fatal(err)
@@ -266,14 +249,17 @@ func TestPanelPlugins(t *testing.T) {
 	startUpload := func() string {
 		current := req("installed", nil, 200)
 		filePlan := req("plan", data{"operation": "install", "source_id": resolved["source_id"], "id": "counter", "generation": current["generation"], "routing_revision": current["routing_revision"]}, 200)
-		if filePlan["confirmation"] != "voice" {
-			t.Fatal("unapproved file")
+		if filePlan["confirmation"] != "web" {
+			t.Fatal("file upload should use web confirmation")
 		}
 		upload(filePlan["plan_id"].(string), program, 410)
-		ch := req("challenge", data{"plan_id": filePlan["plan_id"], "trust": true}, 200)
-		res := req("confirm", data{"challenge_id": ch["challenge_id"], "code": strconv.Itoa(heard)}, 202)
+		req("apply", data{"plan_id": filePlan["plan_id"]}, 400)
+		res := req("apply", data{"plan_id": filePlan["plan_id"], "trust": true}, 202)
 		if res["status"] != "upload" {
 			t.Fatal(res)
+		}
+		if heard != 0 {
+			t.Fatal("file upload triggered voice challenge")
 		}
 		return res["job_id"].(string)
 	}

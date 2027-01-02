@@ -472,15 +472,11 @@ func (p *pluginPanel) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// The browser cannot choose its trust level. Only the exact embedded
-// packages are available without a spoken challenge over the network.
-// A local, unprivileged desktop installation can also work without Alice.
-func (p *pluginPanel) confirmation(r *http.Request, plan *pendingInstall) string {
-	_, local := diagnosticClient(r)
-	if local && os.Geteuid() != 0 || p.store.Catalog.IsBundled(plan.Item.Package) {
-		return "web"
-	}
-	return "voice"
+// In quasar-bridge-turbo, plugin install/update/edit operations are confirmed
+// directly in the web panel (protected by same-origin, CSRF token and explicit
+// trust checkbox) without requiring a spoken challenge code from the speaker.
+func (p *pluginPanel) confirmation(_ *http.Request, _ *pendingInstall) string {
+	return "web"
 }
 
 func (p *pluginPanel) cancelChallenge(token, id string) {

@@ -64,6 +64,8 @@ func main() {
 			"92.255.126.144:123",
 			"92.255.126.135:123",
 			"92.255.126.143:123",
+			"162.159.200.1:123",
+			"216.239.35.0:123",
 			"ntp.yantp.net:123",
 		}
 	}
@@ -72,27 +74,51 @@ func main() {
 		t    time.Time
 		addr string
 	}
-	ch := make(chan res, len(servers))
+	ch := make(chan res, 1)
+	done := make(chan struct{})
 	var wg sync.WaitGroup
-	for _, s := range servers {
-		wg.Add(1)
-		go func(addr string) {
-			defer wg.Done()
-			if t, err := queryNTP(addr, 1200*time.Millisecond); err == nil {
-				select {
-				case ch <- res{t: t, addr: addr}:
-				default:
+	launchWave := func(timeout time.Duration) {
+		for _, s := range servers {
+			wg.Add(1)
+			go func(addr string) {
+				defer wg.Done()
+				if t, err := queryNTP(addr, timeout); err == nil {
+					select {
+					case ch <- res{t: t, addr: addr}:
+					default:
+					}
 				}
-			}
-		}(s)
+			}(s)
+		}
 	}
 
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
+	launchWave(1200 * time.Millisecond)
 
-	r, ok := <-ch
+	// Retry once at 200ms if the first post-DHCP UDP/ARP wave drops a packet.
+	retryTimer := time.NewTimer(200 * time.Millisecond)
+	var r res
+	var ok bool
+	select {
+	case r = <-ch:
+		retryTimer.Stop()
+		ok = true
+	case <-retryTimer.C:
+		launchWave(1000 * time.Millisecond)
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case r = <-ch:
+			ok = true
+		case <-done:
+			select {
+			case r = <-ch:
+				ok = true
+			default:
+			}
+		}
+	}
 	if !ok {
 		os.Exit(1)
 	}

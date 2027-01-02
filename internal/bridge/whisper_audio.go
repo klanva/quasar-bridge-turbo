@@ -15,15 +15,17 @@ import (
 )
 
 const (
-	whisperAudioLimit  = 192 * 1024
-	maxWhisperSamples  = 16000 * 10 // 10s @ 16kHz
-	whisperFrameLen    = 400        // 25ms @ 16kHz
-	whisperFrameHop    = 160        // 10ms @ 16kHz
-	whisperEnergyBlock = 80         // gcd(whisperFrameLen, whisperFrameHop)
-	whisperMinLag      = 40         // 400Hz max F0
-	whisperMaxLag      = 200        // 80Hz min F0
-	whisperPeakRatio   = 0.2        // exact full-utterance peak-relative gate
-	whisperMinActive   = 35
+	whisperAudioLimit     = 192 * 1024
+	maxWhisperSamples     = 16000 * 10 // 10s @ 16kHz
+	whisperFrameLen       = 400        // 25ms @ 16kHz
+	whisperFrameHop       = 160        // 10ms @ 16kHz
+	whisperEnergyBlock    = 80         // gcd(whisperFrameLen, whisperFrameHop)
+	whisperMinLag         = 40         // 400Hz max F0
+	whisperMaxLag         = 200        // 80Hz min F0
+	whisperPeakRatio      = 0.2        // exact full-utterance peak-relative gate
+	whisperMinActive      = 35
+	whisperMinPeakEnergy  = whisperFrameLen * 1e-10 // sqrt(e/400) >= 1e-5
+	whisperMinFrameEnergy = whisperMinPeakEnergy * whisperPeakRatio * whisperPeakRatio
 )
 
 // Experimental acoustic heuristic calibrated on this speaker. No audio is
@@ -145,14 +147,24 @@ type whisperMetrics struct {
 
 type whisperDiag struct {
 	PCMMS   int
+	Frames  int
 	Streams int
 	Tail    whisperMetrics
 }
 
+type whisperFrameFeature struct {
+	energy   float64
+	zcr      float64
+	corr     float64
+	computed bool
+}
+
 // whisperStream incrementally parses complete CRC-verified Ogg pages, decodes
-// Opus packets to 16kHz PCM, and maintains exact 80-sample block energy prefix
-// sums while speech is arriving. Final classification at EndOfUtt still uses
-// exact full-utterance global peak*0.2 gating and step=1 lag search 40..200.
+// Opus packets to 16kHz PCM, maintains exact 80-sample block energy prefix
+// sums, and computes per-frame ZCR and autocorrelation incrementally as frames
+// arrive. Because peakE is monotonically non-decreasing, any frame below
+// peakE*0.04 at arrival can never become active later, so Finish/Snapshot is
+// O(N_frames) sorting (<1ms) with exact full-utterance parity.
 type whisperStream struct {
 	inMu       sync.Mutex
 	pendingRaw []byte
@@ -172,6 +184,9 @@ type whisperStream struct {
 	pcm             []float32
 	sumSq           []float64
 	blks            int
+	frames          []whisperFrameFeature
+	peakE           float64
+	frameBuf        [whisperFrameLen]float32
 	pageEnds        []struct{ end, samples int }
 }
 
@@ -180,6 +195,7 @@ func newWhisperStream() *whisperStream {
 		scratch: make([]float32, 1920),
 		pcm:     make([]float32, 0, 16000),
 		sumSq:   make([]float64, 1, 256),
+		frames:  make([]whisperFrameFeature, 0, 128),
 	}
 }
 
@@ -322,27 +338,50 @@ func (s *whisperStream) drainLocked() {
 
 func (s *whisperStream) updateSumSqLocked() {
 	availBlocks := len(s.pcm) / whisperEnergyBlock
-	if availBlocks <= s.blks {
+	if availBlocks > s.blks {
+		if len(s.sumSq) == 0 {
+			s.sumSq = append(s.sumSq, 0)
+		}
+		acc := s.sumSq[len(s.sumSq)-1]
+		for b := s.blks; b < availBlocks; b++ {
+			blk := s.pcm[b*whisperEnergyBlock : (b+1)*whisperEnergyBlock]
+			var s0, s1, s2, s3 float32
+			for i := 0; i < whisperEnergyBlock; i += 4 {
+				v0, v1, v2, v3 := blk[i], blk[i+1], blk[i+2], blk[i+3]
+				s0 += v0 * v0
+				s1 += v1 * v1
+				s2 += v2 * v2
+				s3 += v3 * v3
+			}
+			acc += float64(s0+s1) + float64(s2+s3)
+			s.sumSq = append(s.sumSq, acc)
+		}
+		s.blks = availBlocks
+	}
+	s.updateFramesLocked()
+}
+
+func (s *whisperStream) updateFramesLocked() {
+	if len(s.pcm) < whisperFrameLen {
 		return
 	}
-	if len(s.sumSq) == 0 {
-		s.sumSq = append(s.sumSq, 0)
+	availFrames := (len(s.pcm)-whisperFrameLen)/whisperFrameHop + 1
+	if availFrames <= len(s.frames) || len(s.sumSq) < availFrames*2+4 {
+		return
 	}
-	acc := s.sumSq[len(s.sumSq)-1]
-	for b := s.blks; b < availBlocks; b++ {
-		blk := s.pcm[b*whisperEnergyBlock : (b+1)*whisperEnergyBlock]
-		var s0, s1, s2, s3 float32
-		for i := 0; i < whisperEnergyBlock; i += 4 {
-			v0, v1, v2, v3 := blk[i], blk[i+1], blk[i+2], blk[i+3]
-			s0 += v0 * v0
-			s1 += v1 * v1
-			s2 += v2 * v2
-			s3 += v3 * v3
+	for fi := len(s.frames); fi < availFrames; fi++ {
+		e := s.sumSq[fi*2+5] - s.sumSq[fi*2]
+		if e > s.peakE {
+			s.peakE = e
 		}
-		acc += float64(s0+s1) + float64(s2+s3)
-		s.sumSq = append(s.sumSq, acc)
+		feat := whisperFrameFeature{energy: e}
+		if e >= whisperMinFrameEnergy && e >= s.peakE*(whisperPeakRatio*whisperPeakRatio) {
+			f := s.pcm[fi*whisperFrameHop : fi*whisperFrameHop+whisperFrameLen]
+			feat.zcr, feat.corr = computeWhisperFrame(f, &s.frameBuf)
+			feat.computed = true
+		}
+		s.frames = append(s.frames, feat)
 	}
-	s.blks = availBlocks
 }
 
 // SnapshotMetrics evaluates whisper metrics on all complete CRC-verified pages
@@ -364,6 +403,50 @@ func (s *whisperStream) DrainPCMMS() (int, bool) {
 	return len(s.pcm) * 1000 / 16000, true
 }
 
+// ActiveSpeechFrames drains queued Ogg pages and returns the count of active
+// speech frames (10ms hop each) above the utterance's peak*0.2 energy gate.
+func (s *whisperStream) ActiveSpeechFrames() int {
+	s.decMu.Lock()
+	defer s.decMu.Unlock()
+	s.drainLocked()
+	return s.activeSpeechFramesLocked(0)
+}
+
+// ActiveSpeechFramesSince drains queued Ogg pages and returns both the total
+// active speech frames and the active speech frames arriving at or after
+// startFrame (trailing EPD silence adds 0 active speech frames).
+func (s *whisperStream) ActiveSpeechFramesSince(startFrame int) (totalActive, newActive int, ok bool) {
+	s.decMu.Lock()
+	defer s.decMu.Unlock()
+	s.drainLocked()
+	if s.failed != nil || s.headers < 3 {
+		return 0, 0, false
+	}
+	totalActive = s.activeSpeechFramesLocked(0)
+	if startFrame < 0 {
+		startFrame = 0
+	}
+	newActive = s.activeSpeechFramesLocked(startFrame)
+	return totalActive, newActive, true
+}
+
+func (s *whisperStream) activeSpeechFramesLocked(startFrame int) int {
+	if s.failed != nil || s.headers < 3 || len(s.frames) == 0 {
+		return 0
+	}
+	if math.Sqrt(s.peakE/whisperFrameLen) < 1e-5 {
+		return 0
+	}
+	threshE := s.peakE * (whisperPeakRatio * whisperPeakRatio)
+	count := 0
+	for fi := startFrame; fi < len(s.frames); fi++ {
+		if s.frames[fi].energy >= threshE {
+			count++
+		}
+	}
+	return count
+}
+
 func (s *whisperStream) SnapshotMetricsWithDiag() (whisperMetrics, whisperDiag, bool) {
 	s.decMu.Lock()
 	s.drainLocked()
@@ -371,16 +454,18 @@ func (s *whisperStream) SnapshotMetricsWithDiag() (whisperMetrics, whisperDiag, 
 		s.decMu.Unlock()
 		return whisperMetrics{}, whisperDiag{}, false
 	}
-	// s.pcm and s.sumSq are append-only; subslicing to current len lets
-	// autocorrelation run outside s.decMu with zero allocation and zero races.
+	// s.pcm and s.frames are append-only; subslicing to current len lets
+	// final median/threshold selection run outside s.decMu with zero races.
 	pcmSnap := s.pcm[:len(s.pcm):len(s.pcm)]
-	sumSqSnap := s.sumSq[:len(s.sumSq):len(s.sumSq)]
+	framesSnap := s.frames[:len(s.frames):len(s.frames)]
+	peakSnap := s.peakE
 	d := whisperDiag{
 		Streams: s.streams,
+		Frames:  len(framesSnap),
 		PCMMS:   len(pcmSnap) * 1000 / 16000,
 	}
 	s.decMu.Unlock()
-	return acousticWhisperWithSumSq(pcmSnap, sumSqSnap), d, true
+	return whisperMetricsFromFrames(pcmSnap, framesSnap, peakSnap), d, true
 }
 
 // Finish drains any remaining queued bytes, validates exact Ogg EOF parity
@@ -413,11 +498,13 @@ func (s *whisperStream) FinishWithTiming(timing *speechTiming, tag string) (whis
 		}
 	}
 	pcmSnap := s.pcm[:len(s.pcm):len(s.pcm)]
-	sumSqSnap := s.sumSq[:len(s.sumSq):len(s.sumSq)]
+	framesSnap := s.frames[:len(s.frames):len(s.frames)]
+	peakSnap := s.peakE
 	totalIn := s.totalIn
 	pageEnds := s.pageEnds
 	d := whisperDiag{
 		Streams: s.streams,
+		Frames:  len(framesSnap),
 		PCMMS:   len(pcmSnap) * 1000 / 16000,
 	}
 	s.decMu.Unlock()
@@ -427,7 +514,7 @@ func (s *whisperStream) FinishWithTiming(timing *speechTiming, tag string) (whis
 		}
 		timing.report(tag, pcmSnap, totalIn)
 	}
-	return acousticWhisperWithSumSq(pcmSnap, sumSqSnap), d, nil
+	return whisperMetricsFromFrames(pcmSnap, framesSnap, peakSnap), d, nil
 }
 
 func dotFloat32(x, y []float32) float32 {
@@ -541,6 +628,84 @@ func acousticWhisper(pcm []float32) whisperMetrics {
 	return acousticWhisperWithSumSq(pcm, sumSq)
 }
 
+func computeWhisperFrame(f []float32, a *[whisperFrameLen]float32) (zcr, corr float64) {
+	mean := f[0]
+	z := 0
+	prevGe := f[0] >= 0
+	for i := 1; i < whisperFrameLen; i++ {
+		v := f[i]
+		mean += v
+		ge := v >= 0
+		if ge != prevGe {
+			z++
+			prevGe = ge
+		}
+	}
+	mean /= whisperFrameLen
+	var d0, d1, d2, d3 float32
+	for i := 0; i < whisperFrameLen; i += 4 {
+		x0 := f[i] - mean
+		x1 := f[i+1] - mean
+		x2 := f[i+2] - mean
+		x3 := f[i+3] - mean
+		a[i], a[i+1], a[i+2], a[i+3] = x0, x1, x2, x3
+		d0 += x0 * x0
+		d1 += x1 * x1
+		d2 += x2 * x2
+		d3 += x3 * x3
+	}
+	den := (d0 + d1) + (d2 + d3)
+	best, _ := maxAutocorrLag(a, den, whisperMinLag, whisperMaxLag)
+	return float64(z) / whisperFrameLen, best
+}
+
+func whisperMetricsFromFrames(pcm []float32, frames []whisperFrameFeature, peakE float64) whisperMetrics {
+	var m whisperMetrics
+	if len(pcm) < 16000/2 || len(frames) == 0 {
+		return m
+	}
+	if math.Sqrt(peakE/whisperFrameLen) < 1e-5 {
+		return m
+	}
+	threshE := peakE * (whisperPeakRatio * whisperPeakRatio)
+	var zcrStack [512]float64
+	var corrStack [512]float64
+	zcrs := zcrStack[:0]
+	corrs := corrStack[:0]
+	if len(frames) > len(zcrStack) {
+		zcrs = make([]float64, 0, len(frames))
+		corrs = make([]float64, 0, len(frames))
+	}
+	voiced := 0
+	var a [whisperFrameLen]float32
+	for fi, feat := range frames {
+		if feat.energy < threshE {
+			continue
+		}
+		zcr, corr := feat.zcr, feat.corr
+		if !feat.computed {
+			f := pcm[fi*whisperFrameHop : fi*whisperFrameHop+whisperFrameLen]
+			zcr, corr = computeWhisperFrame(f, &a)
+		}
+		zcrs = append(zcrs, zcr)
+		corrs = append(corrs, corr)
+		if corr > .45 {
+			voiced++
+		}
+	}
+	m.Active = len(zcrs)
+	if m.Active < whisperMinActive {
+		return m
+	}
+	slices.Sort(zcrs)
+	slices.Sort(corrs)
+	m.ZCR = zcrs[len(zcrs)/2]
+	m.Periodicity = corrs[len(corrs)/2]
+	m.Voiced = float64(voiced) / float64(m.Active)
+	m.Whisper = m.ZCR > .22 && m.Periodicity < .30 && m.Voiced < .18
+	return m
+}
+
 func acousticWhisperWithSumSq(pcm []float32, sumSq []float64) whisperMetrics {
 	var m whisperMetrics
 	if len(pcm) < 16000/2 {
@@ -577,34 +742,8 @@ func acousticWhisperWithSumSq(pcm []float32, sumSq []float64) whisperMetrics {
 			continue
 		}
 		f := pcm[fi*whisperFrameHop : fi*whisperFrameHop+whisperFrameLen]
-		mean := f[0]
-		z := 0
-		prevGe := f[0] >= 0
-		for i := 1; i < whisperFrameLen; i++ {
-			v := f[i]
-			mean += v
-			ge := v >= 0
-			if ge != prevGe {
-				z++
-				prevGe = ge
-			}
-		}
-		mean /= whisperFrameLen
-		var d0, d1, d2, d3 float32
-		for i := 0; i < whisperFrameLen; i += 4 {
-			x0 := f[i] - mean
-			x1 := f[i+1] - mean
-			x2 := f[i+2] - mean
-			x3 := f[i+3] - mean
-			a[i], a[i+1], a[i+2], a[i+3] = x0, x1, x2, x3
-			d0 += x0 * x0
-			d1 += x1 * x1
-			d2 += x2 * x2
-			d3 += x3 * x3
-		}
-		den := (d0 + d1) + (d2 + d3)
-		best, _ := maxAutocorrLag(&a, den, whisperMinLag, whisperMaxLag)
-		zcrs = append(zcrs, float64(z)/whisperFrameLen)
+		zcr, best := computeWhisperFrame(f, &a)
+		zcrs = append(zcrs, zcr)
 		corrs = append(corrs, best)
 		if best > .45 {
 			voiced++

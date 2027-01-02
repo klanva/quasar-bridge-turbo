@@ -2,7 +2,6 @@ package plugins
 
 import (
 	"errors"
-	"regexp"
 	"slices"
 )
 
@@ -10,7 +9,7 @@ const Yandex = "yandex"
 
 // Ecosystems identify the speaker's assistant protocol, independently of
 // the manufacturer, hardware model, CPU and available output drivers.
-var ecosystemName = regexp.MustCompile("^[a-z][a-z0-9_-]{0,31}$")
+var ecosystemName = &lazyRegexp{expr: "^[a-z][a-z0-9_-]{0,31}$"}
 
 func ValidEcosystem(id string) bool { return ecosystemName.MatchString(id) }
 

@@ -217,6 +217,54 @@ func TestBareWakewordFastPath(t *testing.T) {
 	}
 }
 
+func TestCompoundThanksFastPath(t *testing.T) {
+	Warm()
+	for _, q := range []string{
+		"да я поняла спасибо",
+		"Да, я поняла, спасибо!",
+		"да понял спасибо",
+		"понятно спасибо",
+		"всё понятно, спасибо",
+		"спасибо от души",
+		"огромное спасибо",
+		"да спасибо",
+		"Алиса, да, спасибо большое",
+		"Хорошо, я понял, спасибо тебе большое",
+		"Конечно, конечно, Алиса, спасибо",
+		"Понятно, спасибо, Алиса!",
+		"Огромное спасибо за помощь",
+		"Благодарю тебя",
+		"отлично спасибо",
+	} {
+		got, ok := TryAt(q, "Europe/Moscow", time.Now(), nil)
+		if !ok || !slices.Contains(RepliesThanks, got) {
+			t.Errorf("TryAt(%q) = (%q, %v), want RepliesThanks hit", q, got, ok)
+		}
+	}
+
+	// Real questions, bare acknowledgements, and follow-up commands must NEVER be intercepted.
+	for _, q := range []string{
+		"да я поняла спасибо а сколько это стоит",
+		"спасибо, включи музыку",
+		"понятно спасибо а завтра он работает?",
+		"да спасибо расскажи ещё про космос",
+		"как сказать спасибо по-английски?",
+		"почему говорят спасибо?",
+		"кто придумал слово спасибо",
+		"отлично, а какая завтра погода",
+		"супер, поставь таймер на 5 минут",
+		"да",
+		"понятно",
+		"спасибо?",
+		"отлично?",
+		"да ты права",
+	} {
+		if got, ok := TryAt(q, "Europe/Moscow", time.Now(), nil); ok {
+			t.Errorf("TryAt(%q) unexpectedly matched %q", q, got)
+		}
+	}
+}
+
 func BenchmarkTryFastPath(b *testing.B) {
 	Warm()
 	msk := time.FixedZone("MSK", 3*3600)

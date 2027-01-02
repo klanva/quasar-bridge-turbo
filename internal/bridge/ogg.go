@@ -12,7 +12,19 @@ import (
 // defaultAudioLeadInFrames prepends 4 × 20ms (80ms) of standard Opus silence
 // before the first live speech packet so cold speaker DAC / ALSA dmix buffers
 // wake up cleanly without swallowing the opening syllables.
-const defaultAudioLeadInFrames = 4
+// warmAudioLeadInFrames trims lead-in to 2 × 20ms (40ms) when music is already
+// playing and ALSA dmix / DAC are warm.
+const (
+	defaultAudioLeadInFrames = 4
+	warmAudioLeadInFrames    = 2
+)
+
+func audioLeadInFrames(musicPlaying bool) int {
+	if musicPlaying {
+		return warmAudioLeadInFrames
+	}
+	return defaultAudioLeadInFrames
+}
 
 // oggSpeech joins independently synthesized Opus segments into one Ogg stream.
 // Container timing follows RFC 7845; Opus frame durations follow RFC 6716.
@@ -228,20 +240,22 @@ func (o *oggSpeech) endSource() error {
 	}
 	return nil
 }
+const silenceBurstFrames = 2 // 2 × 20ms = 40ms
+
 func (o *oggSpeech) silence() []byte {
-	return o.appendSilence(make([]byte, 0, 5*36))
+	return o.appendSilence(make([]byte, 0, silenceBurstFrames*36))
 }
 
 func (o *oggSpeech) silenceWithPrefix(streamID uint32) []byte {
-	out := make([]byte, 4, 4+5*36+64)
+	out := make([]byte, 4, 4+silenceBurstFrames*36+64)
 	binary.BigEndian.PutUint32(out[:4], streamID)
 	return o.appendSilence(out)
 }
 
 func (o *oggSpeech) appendSilence(dst []byte) []byte {
-	// RFC 6716: one 20ms CELT frame, with the standard Opus silence payload.
+	// RFC 6716: two 20ms CELT frames (40ms total) with the standard Opus silence payload.
 	out := o.appendFlushPending(dst, 0, 0)
-	for range 5 {
+	for range silenceBurstFrames {
 		o.granule += 960
 		out = o.appendPage(out, []byte{0xf8, 0xff, 0xfe}, 0, o.granule)
 	}

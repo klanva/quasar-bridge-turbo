@@ -9,6 +9,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"hash/maphash"
 	"io"
 	"log/slog"
@@ -87,7 +88,11 @@ func promptKey(ctx context.Context, model string, messages []Message, definition
 var prefixSeed = maphash.MakeSeed()
 
 var errCacheUnsupported = errors.New("prompt cache key unsupported")
+var errCacheRetentionUnsupported = fmt.Errorf("%w: prompt_cache_retention", errCacheUnsupported)
 var errEffortUnsupported = errors.New("reasoning effort unsupported")
+var errTextVerbosityUnsupported = errors.New("text verbosity unsupported")
+var errSearchContextSizeUnsupported = errors.New("search context size unsupported")
+var errWebSearchLocationUnsupported = errors.New("web search user_location unsupported")
 
 // Only retry explicit parameter rejections before the stream begins.
 // Leave auth, quota, server and malformed responses to normal error handling.
@@ -104,7 +109,7 @@ func rejectedOptimization(resp *http.Response) error {
 		return nil
 	}
 	var envelope struct {
-		Detail string `json:"detail"`
+		Detail jsontext.Value `json:"detail"`
 		Error  struct {
 			Param   string `json:"param"`
 			Message string `json:"message"`
@@ -115,15 +120,42 @@ func rejectedOptimization(resp *http.Response) error {
 		return nil
 	}
 	e := envelope.Error
-	msg := strings.ToLower(e.Message + " " + e.Code + " " + envelope.Detail)
+	detailText := ""
+	if len(envelope.Detail) > 0 && string(envelope.Detail) != "null" {
+		if err := json.Unmarshal(envelope.Detail, &detailText); err != nil {
+			detailText = string(envelope.Detail)
+		}
+	}
+	msg := strings.ToLower(e.Message + " " + e.Code + " " + detailText)
+	if strings.Contains(e.Param, "user_location") || strings.Contains(msg, "user_location") {
+		if strings.Contains(msg, "unsupported") || strings.Contains(msg, "not support") ||
+			strings.Contains(msg, "unknown") || strings.Contains(msg, "unrecognized") ||
+			strings.Contains(msg, "invalid") || strings.Contains(msg, "required") ||
+			strings.Contains(msg, "missing") || strings.Contains(msg, "extra_forbidden") ||
+			strings.Contains(msg, "not allowed") {
+			return errWebSearchLocationUnsupported
+		}
+	}
 	if !strings.Contains(msg, "unsupported") && !strings.Contains(msg, "not support") &&
 		!strings.Contains(msg, "unknown parameter") && !strings.Contains(msg, "unknown_parameter") &&
 		!strings.Contains(msg, "unrecognized") && !strings.Contains(msg, "invalid value") &&
-		!strings.Contains(msg, "invalid_value") && !strings.Contains(msg, "supported values are") {
+		!strings.Contains(msg, "invalid_value") && !strings.Contains(msg, "supported values are") &&
+		!strings.Contains(msg, "extra_forbidden") && !strings.Contains(msg, "not allowed") {
 		return nil
+	}
+	if e.Param == "prompt_cache_retention" || strings.Contains(msg, "prompt_cache_retention") {
+		return errCacheRetentionUnsupported
 	}
 	if e.Param == "prompt_cache_key" || strings.Contains(msg, "prompt_cache_key") {
 		return errCacheUnsupported
+	}
+	if e.Param == "text.verbosity" || e.Param == "verbosity" ||
+		(e.Param == "text" && !strings.Contains(msg, "format") && !strings.Contains(msg, "json_object")) ||
+		strings.Contains(msg, "text.verbosity") || strings.Contains(msg, "verbosity") {
+		return errTextVerbosityUnsupported
+	}
+	if strings.Contains(e.Param, "search_context_size") || strings.Contains(msg, "search_context_size") {
+		return errSearchContextSizeUnsupported
 	}
 	if e.Param == "reasoning.effort" || e.Param == "reasoning_effort" || e.Param == "reasoning" ||
 		strings.Contains(msg, "reasoning.effort") || strings.Contains(msg, "reasoning_effort") ||

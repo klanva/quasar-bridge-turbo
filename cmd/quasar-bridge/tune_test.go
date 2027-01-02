@@ -22,6 +22,14 @@ func TestTuneQuasarConfigEQAndDebloat(t *testing.T) {
     "uniProxyUrl": "ws://127.0.0.1:8443/uni.ws",
     "voiceDialogSettings": {
       "onlineSpotterValidationDisabledTypes": ["noise-detection", "vad"]
+    },
+    "spotterModels": {
+      "activation/alisa": {"crc": "deadbeef"}
+    },
+    "fallbackModels": {
+      "spotter": {
+        "activation/alisa": {"crc": "00000000"}
+      }
     }
   },
   "audioclient": {
@@ -44,6 +52,9 @@ func TestTuneQuasarConfigEQAndDebloat(t *testing.T) {
   "iot": {"providers": {"Matter": true, "WiFi": true}},
   "matter": {"ota": {"enabled": true}},
   "teleme3d": {"persistentBatcher": {"enabled": true}},
+  "fluent-bitd": {"enabled": true},
+  "monitord": {"enabled": true},
+  "traffic_monitor": {"enabled": true},
   "leds": {"oknix": {"volumeAnimation": {"useGradientPattern": false}}},
   "custom_firmware_flag": 42
 }`
@@ -72,8 +83,15 @@ func TestTuneQuasarConfigEQAndDebloat(t *testing.T) {
 		!strings.Contains(string(raw), `"activation"`) ||
 		!strings.Contains(string(raw), `"useGradientPattern": true`) ||
 		!strings.Contains(string(raw), `"vinsRequestTimeout": 60000`) ||
-		!strings.Contains(string(raw), `"uniProxyUrl": "ws://127.0.0.1:8443/uni.ws"`) {
+		!strings.Contains(string(raw), `"uniProxyUrl": "ws://127.0.0.1:8443/uni.ws"`) ||
+		strings.Contains(string(raw), `"00000000"`) {
 		t.Fatalf("debloat missing expected fields: %s", raw)
+	}
+	for _, daemon := range []string{"fluent-bitd", "monitord", "traffic_monitor"} {
+		sec, _ := parsed[daemon].(map[string]any)
+		if sec["enabled"] != false {
+			t.Fatalf("%s not disabled: %v", daemon, sec)
+		}
 	}
 
 	if err := runTuneAction("eq-stock", cfgPath, "", "", ""); err != nil {
@@ -130,11 +148,12 @@ func TestTuneBridgeConfigPreservesUserModelAndCredentials(t *testing.T) {
 		cfg.DialogueContext.MaxTurns != 40 ||
 		cfg.DialogueContext.MaxChars != 16384 ||
 		!cfg.LLMPromptCache ||
+		!cfg.StreamingTTS ||
 		cfg.ListenAfterReply ||
 		len(cfg.Routing.Rules) != 7 ||
 		!strings.Contains(cfg.LLMSystemPrompt, "Город по умолчанию — Москва.") {
-		t.Fatalf("turbo defaults not applied: enabled=%v ttl=%d max_turns=%d max_chars=%d prompt_cache=%v listen_after_reply=%v rules=%d prompt=%q",
-			cfg.DialogueContext.Enabled, cfg.DialogueContext.TTLSeconds, cfg.DialogueContext.MaxTurns, cfg.DialogueContext.MaxChars, cfg.LLMPromptCache, cfg.ListenAfterReply, len(cfg.Routing.Rules), cfg.LLMSystemPrompt)
+		t.Fatalf("turbo defaults not applied: enabled=%v ttl=%d max_turns=%d max_chars=%d prompt_cache=%v streaming_tts=%v listen_after_reply=%v rules=%d prompt=%q",
+			cfg.DialogueContext.Enabled, cfg.DialogueContext.TTLSeconds, cfg.DialogueContext.MaxTurns, cfg.DialogueContext.MaxChars, cfg.LLMPromptCache, cfg.StreamingTTS, cfg.ListenAfterReply, len(cfg.Routing.Rules), cfg.LLMSystemPrompt)
 	}
 }
 

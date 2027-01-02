@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -34,7 +33,7 @@ type Recognition struct {
 	Final bool   `json:"final"`
 }
 
-var languageID = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$`)
+var languageID = &lazyRegexp{expr: `^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$`}
 
 func (spec STTSpec) valid() bool {
 	if spec.Format != "s16le" || spec.SampleRate != 16000 || spec.Channels != 1 ||

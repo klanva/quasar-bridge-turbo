@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -94,14 +95,32 @@ type Artifact struct {
 	SHA256 string `json:"sha256"`
 }
 
+// lazyRegexp defers regexp compilation until first use so Go package init()
+// never stalls speaker cold start on unused plugin validators.
+type lazyRegexp struct {
+	once sync.Once
+	expr string
+	re   *regexp.Regexp
+}
+
+func (l *lazyRegexp) compile() *regexp.Regexp {
+	l.once.Do(func() { l.re = regexp.MustCompile(l.expr) })
+	return l.re
+}
+
+func (l *lazyRegexp) MatchString(s string) bool { return l.compile().MatchString(s) }
+func (l *lazyRegexp) FindStringSubmatch(s string) []string {
+	return l.compile().FindStringSubmatch(s)
+}
+
 var (
-	pluginIDRE     = regexp.MustCompile("^[a-z][a-z0-9-]{0,37}$")
-	actionIDRE     = regexp.MustCompile("^[a-z][a-z0-9-]{0,22}$")
-	settingIDRE    = regexp.MustCompile("^[a-z][a-z0-9_]{0,31}$")
-	versionRE      = regexp.MustCompile("^(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$")
-	hostLabelRE    = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-	artifactFileRE = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
-	sha256RE       = regexp.MustCompile("^[0-9a-f]{64}$")
+	pluginIDRE     = &lazyRegexp{expr: "^[a-z][a-z0-9-]{0,37}$"}
+	actionIDRE     = &lazyRegexp{expr: "^[a-z][a-z0-9-]{0,22}$"}
+	settingIDRE    = &lazyRegexp{expr: "^[a-z][a-z0-9_]{0,31}$"}
+	versionRE      = &lazyRegexp{expr: "^(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$"}
+	hostLabelRE    = &lazyRegexp{expr: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"}
+	artifactFileRE = &lazyRegexp{expr: "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"}
+	sha256RE       = &lazyRegexp{expr: "^[0-9a-f]{64}$"}
 )
 
 func ValidSHA256(s string) bool { return sha256RE.MatchString(s) }
