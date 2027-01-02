@@ -400,6 +400,49 @@ func (s *Store) CommitRoute(ctx context.Context, ticket Ticket, route, user, ans
 	return true
 }
 
+// RecordCloudTurn appends a completed spoken Yandex Q&A turn without stealing
+// ownership from an active "llm" or "home" conversation. When the speaker has
+// no active local topic (e.g. Yandex weather cleared prior LLM history), the
+// turn is recorded under route "yandex" so elliptical cloud follow-ups remain
+// on Yandex while an explicit transition to LLM still sees the cloud answer.
+func (s *Store) RecordCloudTurn(ctx context.Context, ticket Ticket, user, answer string) bool {
+	if s == nil || !s.cfg.Enabled {
+		return ctx.Err() == nil
+	}
+	if ticket.generation == 0 || key(ctx) != ticket.key || ctx.Err() != nil {
+		return false
+	}
+	user = strings.TrimSpace(user)
+	answer = strings.TrimSpace(answer)
+	if user == "" || answer == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[ticket.key]
+	if e == nil || e.generation != ticket.generation {
+		return false
+	}
+	e.pending = false
+	e.at = s.now()
+	route := "yandex"
+	if len(e.turns) > 0 {
+		lastRoute := e.turns[len(e.turns)-1].route
+		if lastRoute == "home" {
+			return true
+		}
+		if lastRoute == "llm" {
+			route = "llm"
+		}
+	}
+	chars := utf8.RuneCountInString(user) + utf8.RuneCountInString(answer)
+	if chars > s.cfg.MaxChars {
+		return true
+	}
+	e.turns = s.trimTurns(append(e.turns, turn{user: user, answer: answer, chars: chars, route: route, at: e.at}))
+	return true
+}
+
 // FinishAction commits only the current speaker's completed action. In particular,
 // a failed command or a late reset must not erase a newer conversation.
 func (s *Store) FinishAction(ctx context.Context, ticket Ticket, mode ActionMode, user, answer string) bool {
@@ -560,7 +603,9 @@ func IsReset(text string) bool {
 func IsFollowup(text string) bool {
 	text = Normalize(text)
 	switch text {
-	case "да", "нет", "почему", "зачем", "повтори", "подробнее", "продолжай", "вчера", "сегодня", "позавчера":
+	case "да", "нет", "почему", "зачем", "повтори", "подробнее", "продолжай", "продолжи",
+		"отвечай", "говори", "дальше", "рассказывай", "уточни", "поясни", "объясни",
+		"вчера", "сегодня", "позавчера":
 		return true
 	}
 	for _, p := range followupPrefixes {

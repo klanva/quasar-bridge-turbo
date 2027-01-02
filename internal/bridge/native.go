@@ -370,6 +370,7 @@ type nativeRequest struct {
 	header                          *header.TEventHeader
 	isText                          bool
 	emptyVoice                      bool
+	cloudRecorded                   bool
 	ttsStarted                      bool
 	gated                           bool
 	input                           []byte

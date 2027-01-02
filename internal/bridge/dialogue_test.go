@@ -445,4 +445,66 @@ func TestSideCommandsAndFastpathPreserveDialogue(t *testing.T) {
 			t.Fatalf("speculative fastpath polluted dialogue store: %+v", snap)
 		}
 	})
+
+	t.Run("single-word and history-conditioned turns never poison answer cache", func(t *testing.T) {
+		var calls int
+		cache := NewAnswerCache(16)
+		e := newTurboEngine(t, nil, func(_ context.Context, m []llm.Message, _ bool) (string, error) {
+			calls++
+			return "Ответ #" + string(rune('0'+calls)), nil
+		}, cache)
+		ctx := dialogue.WithSpeaker(t.Context(), "sp-otvechay")
+
+		if _, err := e.Resolve(ctx, "Расскажи про Иоанна Кронштадтского"); err != nil {
+			t.Fatal(err)
+		}
+		first, err := e.Resolve(ctx, "Отвечай")
+		if err != nil || first.Answer != "Ответ #2" {
+			t.Fatalf("first Отвечай failed: res=%+v err=%v", first, err)
+		}
+		if _, err := e.Resolve(ctx, "Сегодня день памяти Иоанна Кронштадтского"); err != nil {
+			t.Fatal(err)
+		}
+		second, err := e.Resolve(ctx, "Отвечай")
+		if err != nil || second.Answer != "Ответ #4" || calls != 4 {
+			t.Fatalf("second Отвечай hit stale AnswerCache: res=%+v err=%v calls=%d", second, err, calls)
+		}
+		// Multi-word answer generated with history must also not populate AnswerCache.
+		if _, ok := cache.Get("Сегодня день памяти Иоанна Кронштадтского"); ok {
+			t.Fatal("history-conditioned LLM answer unexpectedly polluted AnswerCache")
+		}
+	})
+
+	t.Run("yandex cloud turn carries context into immediate llm followup", func(t *testing.T) {
+		var gotMsgs []llm.Message
+		rules := []RoutingRule{
+			{Name: "yandex_services", Route: "yandex", Match: RoutingMatch{ContainsAny: []string{"погода", "погоду"}}},
+		}
+		e := newTurboEngine(t, rules, func(_ context.Context, m []llm.Message, _ bool) (string, error) {
+			gotMsgs = append([]llm.Message(nil), m...)
+			return "Слякоть и плюс два — так себе погода.", nil
+		}, nil)
+		ctx := dialogue.WithSpeaker(t.Context(), "sp-weather")
+
+		wCtx := e.Prepare(ctx)
+		if res, err := e.Resolve(wCtx, "Сегодня хорошая погода будет"); err != nil || res.Route != "yandex" {
+			t.Fatalf("weather route failed: res=%+v err=%v", res, err)
+		}
+		e.RecordCloudTurn(wCtx, "Сегодня хорошая погода будет", cleanCloudDialogueText("Сейчас <[pause none]> +2. Снег с дождём."))
+
+		// Elliptical followup after Yandex weather stays on Yandex.
+		if d := e.Decide(ctx, "А завтра?"); d.Route != "yandex" {
+			t.Fatalf("elliptical weather followup left yandex: %+v", d)
+		}
+
+		// Explicit LLM question right after Yandex weather sees the weather answer.
+		res, err := e.Resolve(ctx, "Как ты её лично оцениваешь")
+		if err != nil || res.Route != "llm" {
+			t.Fatalf("llm weather followup failed: res=%+v err=%v", res, err)
+		}
+		if !containsTurn(gotMsgs, "user", "Сегодня хорошая погода будет") ||
+			!containsTurn(gotMsgs, "assistant", "Сейчас +2. Снег с дождём.") {
+			t.Fatalf("LLM did not receive prior Yandex weather turn: %+v", gotMsgs)
+		}
+	})
 }

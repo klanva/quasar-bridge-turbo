@@ -59,7 +59,9 @@ func cacheKeyForQuery(text string) (string, bool) {
 		return "", false
 	}
 	norm := normalizeSpecText(trimmed)
-	if norm == "" {
+	// Single-word utterances ("отвечай", "понятно", "дальше") are conversational
+	// turns rather than standalone cacheable lookups.
+	if norm == "" || !strings.ContainsRune(norm, ' ') {
 		return "", false
 	}
 	return norm, true

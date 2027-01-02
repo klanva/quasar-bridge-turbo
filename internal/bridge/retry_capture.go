@@ -2,13 +2,25 @@ package bridge
 
 import (
 	"context"
+	"regexp"
 	"strings"
 
 	response "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_response"
 	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
 	deferred "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/streaming"
+	"github.com/skrashevich/quasar-bridge/internal/playback"
 	"google.golang.org/protobuf/encoding/protowire"
 )
+
+var reCloudBracketTag = regexp.MustCompile(`<\[[^\]]*\]>`)
+
+func cleanCloudDialogueText(text string) string {
+	if strings.ContainsAny(text, "<+") {
+		text = getTTSMarkup().ReplaceAllString(text, "$1")
+		text = reCloudBracketTag.ReplaceAllString(text, " ")
+	}
+	return strings.Join(strings.Fields(text), " ")
+}
 
 func (n *Native) captureDelivered(p *nativeRequest, text string, final, action, local bool) {
 	recorder, ok := n.resolver.(interface {
@@ -23,9 +35,22 @@ func (n *Native) captureDelivered(p *nativeRequest, text string, final, action, 
 		return
 	}
 	question, ctx := p.text, p.ctx
+	recordCloud := !local && final && !p.isText && p.route == "yandex" && !p.cloudRecorded && strings.TrimSpace(text) != ""
+	if recordCloud {
+		p.cloudRecorded = true
+	}
 	action = action || (p.route != "" && p.route != "llm" && p.route != "yandex")
 	n.mu.Unlock()
 	recorder.RecordDelivered(ctx, question, text, final, action)
+	if recordCloud && strings.TrimSpace(question) != "" {
+		if cloudRec, ok := n.resolver.(interface {
+			RecordCloudTurn(context.Context, string, string)
+		}); ok && playback.Command(question) == "" && mediaVolumeAction(question) == "" {
+			if clean := cleanCloudDialogueText(text); clean != "" {
+				cloudRec.RecordCloudTurn(ctx, question, clean)
+			}
+		}
+	}
 }
 func cloudResponseText(r *response.TAliceResponseProto) string {
 	if text := r.GetVoiceResponse().GetOutputSpeech().GetText(); text != "" {

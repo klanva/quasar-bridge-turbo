@@ -20,7 +20,7 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/webaddress"
 )
 
-const defaultSystemPrompt = "Ты голосовой помощник пользователя. Отвечай по-русски, кратко и по существу, обычно до трёх предложений. Ответ будет прочитан вслух: без Markdown и служебных рассуждений. Если нужен веб-поиск, делай не более одного короткого поискового запроса и сразу отвечай по результатам без повторных поисков. Выполняй внешние действия только доступными инструментами по явному запросу пользователя. Не заявляй о выполнении действий без успешного результата инструмента; если инструмента нет, прямо скажи об этом. Для Home Assistant есть отдельный обработчик умного дома."
+const defaultSystemPrompt = "Ты голосовой помощник пользователя. Отвечай по-русски, кратко и по существу, обычно до трёх предложений. Ответ будет прочитан вслух: без Markdown и служебных рассуждений. Если нужен веб-поиск, делай не более одного короткого поискового запроса и сразу отвечай по результатам без повторных поисков. Выполняй внешние действия только доступными инструментами по явному запросу пользователя. Не заявляй о выполнении действий без успешного результата инструмента; если инструмента нет, прямо скажи об этом. Для Home Assistant есть отдельный обработчик умного дома. Не извиняйся и не приписывай себе ошибок или слов, которых не было в твоей прошлой реплике: при уточнении или переспросе сначала сверься со своим ответом выше и спокойно отвечай по сути."
 
 type Completer interface {
 	Complete(context.Context, []llm.Message, bool) (string, error)
@@ -421,13 +421,26 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 }
 
 func preservesDialogue(decision RouteDecision, snapshot dialogue.Snapshot) bool {
-	if decision.Route == "fastpath" && (snapshot.Route == "" || snapshot.Route == "llm") {
+	if decision.Route == "fastpath" && (snapshot.Route == "" || snapshot.Route == "llm" || snapshot.Route == "yandex") {
+		return true
+	}
+	if decision.Route == "llm" && snapshot.Route == "yandex" {
 		return true
 	}
 	if snapshot.Route == "llm" && (decision.Route == "playback" || decision.Rule == "speaker_playback" || decision.Rule == "yandex_actions") {
 		return true
 	}
 	return false
+}
+
+// RecordCloudTurn stores a spoken Yandex answer in dialogue history so an
+// immediate follow-up routed to LLM keeps conversational context.
+func (e *Engine) RecordCloudTurn(ctx context.Context, question, answer string) {
+	if e == nil || strings.TrimSpace(question) == "" || strings.TrimSpace(answer) == "" {
+		return
+	}
+	ctx, _, ticket := e.dialogue().Start(ctx)
+	e.dialogue().RecordCloudTurn(ctx, ticket, question, answer)
 }
 
 func (e *Engine) finishFastPath(ctx context.Context, ticket dialogue.Ticket, snapshot dialogue.Snapshot, text, ans string) (Resolution, error) {
@@ -576,7 +589,7 @@ func (e *Engine) fallbackWithState(ctx context.Context, text string, snapshot di
 	}
 	r.private = private || configuring
 	r.setModelAnswer(answer, useMarkup)
-	if cacheEligible && !r.private && strings.TrimSpace(r.Answer) != "" {
+	if cacheEligible && !attachHistory && !r.private && strings.TrimSpace(r.Answer) != "" {
 		e.AnswerCache.putWithWebHint(text, r.Answer, webKnown, webNeeded)
 	}
 	if isSpeculativeRun(ctx) {
