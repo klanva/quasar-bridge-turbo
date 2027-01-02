@@ -107,7 +107,7 @@ host_install() (
  # OpenSSH multiplexed PTY sessions can lose input from a piped bootstrap.
  # Reuse authentication for transfers, but open the interactive wizard directly.
  # Put -S last because it overrides even an explicit user-supplied control socket.
- ssh -tt -o ControlMaster=no "$@" -S none "$target" "set -eu; cd '$remote_stage'; sha256sum -c '$archive.sha256' > /dev/null; mkdir package; gzip -dc '$archive' | tar -xf - -C package; QUASAR_SETUP_COLOR=$setup_color QUASAR_SSH_TUNNEL=$(quote "$tunnel") sh package/setup.sh" <&3
+ ssh -tt -o ControlMaster=no "$@" -S none "$target" "set -eu; cd '$remote_stage'; sha256sum -c '$archive.sha256' > /dev/null; mkdir package; gzip -dc '$archive' | tar -xf - -C package; rm -f '$archive' '$archive.sha256'; QUASAR_SETUP_COLOR=$setup_color QUASAR_SSH_TUNNEL=$(quote "$tunnel") sh package/setup.sh" <&3
 )
 speaker_install() (
  test "$(id -u)" = 0 || { echo 'Запустите установку от root.' >&2; exit 1; }
@@ -131,6 +131,7 @@ speaker_install() (
  ok 'Архив скачан, контрольная сумма проверена.'
  mkdir package
  gzip -dc "$archive" | tar -xf - -C package
+ rm -f "$archive" "$archive.sha256"
  sh "$stage/package/setup.sh"
 )
 if [ "$#" -gt 0 ]; then host_install "$@"; else speaker_install; fi

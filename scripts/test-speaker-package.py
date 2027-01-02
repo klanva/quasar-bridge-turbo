@@ -1386,6 +1386,25 @@ exec sh -c "$*"
         self.assertEqual((self.state / "bridge.pid").read_text(), old_pid)
         self.control("status")
 
+    def test_successful_upgrade_reclaims_app_previous_and_logguard_caps_log(self):
+        log_path = self.root / "bridge.log"
+        self.env["QUASAR_LOG_FILE"] = str(log_path)
+        self.env["QUASAR_LOG_MAX_BYTES"] = "256"
+        self.env["QUASAR_LOGGUARD_INTERVAL"] = "1"
+        self.install()
+        self.install()
+        self.assertFalse((self.state / "app.previous").exists())
+        with log_path.open("ab") as fh:
+            fh.write(b"x" * 1024)
+        for _ in range(30):
+            if (log_path.parent / (log_path.name + ".1")).exists() and log_path.stat().st_size <= 256:
+                break
+            time.sleep(0.2)
+        else:
+            self.fail(f"logguard did not cap {log_path} (size={log_path.stat().st_size})")
+        self.control("stop")
+        self.assertFalse((self.state / "logguard.pid").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

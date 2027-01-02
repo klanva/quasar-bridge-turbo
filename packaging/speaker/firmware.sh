@@ -3,7 +3,10 @@
 firmware_ro=false
 firmware_writable() {
  if awk '$2 == "/" && $4 ~ /(^|,)ro(,|$)/ {found=1} END {exit !found}' /proc/mounts; then
-  mount -o remount,rw /
+  if ! mount -o remount,rw /; then
+   echo 'Корневая ФС не поддерживает запись (возможно, SquashFS). Проверьте прошивку перед установкой.' >&2
+   return 1
+  fi
   firmware_ro=true
  fi
 }

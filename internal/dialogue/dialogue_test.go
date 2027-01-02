@@ -414,6 +414,22 @@ func TestNormalizeEquivalenceAndZeroAllocFastPath(t *testing.T) {
 	}
 }
 
+func TestFollowupAndResetStripLeadingWakeWord(t *testing.T) {
+	for _, text := range []string{"Алиса, а зимой?", "Алиса а завтра", "Яндекс, подробнее", "Алиса, отвечай"} {
+		if !IsFollowup(text) {
+			t.Fatalf("expected IsFollowup(%q) == true", text)
+		}
+	}
+	if IsFollowup("Алиса") {
+		t.Fatal("bare wake word must not be treated as followup")
+	}
+	for _, text := range []string{"Алиса, начни новый разговор", "Яндекс сбрось диалог"} {
+		if !IsReset(text) {
+			t.Fatalf("expected IsReset(%q) == true", text)
+		}
+	}
+}
+
 func BenchmarkHotpathDialogueNormalizeFollowup(b *testing.B) {
 	inputs := []string{"почему небо голубое", "А что ещё?", "  «Ёлка!» ", "подробнее"}
 	b.ReportAllocs()

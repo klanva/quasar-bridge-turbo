@@ -8,7 +8,7 @@
 
 Ускоренный форк **[Quasar Bridge](https://github.com/skrashevich/quasar-bridge)** для рутованных Яндекс Станций.
 
-> **Ветка `beta-0.9` (`v0.9.0-rc1.4`, пререлиз):** собрана поверх ветки `community-plugins` оригинала (`0.9.0`, коммит `376be4a`). Стабильный канал `Latest` остаётся на `v0.8.2.1` в ветке `main`.
+> **Ветка `beta-0.9` (`v0.9.0-rc1.5`, пререлиз):** собрана поверх ветки `community-plugins` оригинала (`0.9.0`, коммит `376be4a`). Стабильный канал `Latest` остаётся на `v0.8.2.1` в ветке `main`.
 >
 > Разработчикам: карта архитектуры, изменений по слоям, тестов и сборки лежит в **[DEVELOPMENT.md](DEVELOPMENT.md)**.
 
@@ -39,7 +39,7 @@
 
 Старт самого сервиса на живой Мини 2 занимает `32 мс` до открытия порта `127.0.0.1:8443` (против `363 мс` со сжатым UPX бинарником).
 
-## Что умеет `0.9.0-rc1.4`
+## Что умеет `0.9.0-rc1.5`
 
 ### Установка плагинов в один клик (включая AirPlay `1.4.0`)
 - В веб-панели `:2704` работает каталог расширений сообщества: AirPlay, SoundCloud, YouTube Music, локальный STT и другие ([docs/plugins.md](docs/plugins.md)).
@@ -71,14 +71,14 @@
 
 </details>
 
-## Установка пререлиза `v0.9.0-rc1.4`
+## Установка пререлиза `v0.9.0-rc1.5`
 
-Стабильный установщик по умолчанию тянет последний релиз (`Latest`, сейчас это `v0.8.2.1` на ветке `main`). Чтобы поставить пререлиз `v0.9.0-rc1.4` с ветки `beta-0.9`, передайте `QUASAR_RELEASE_URL`:
+Стабильный установщик по умолчанию тянет последний релиз (`Latest`, сейчас это `v0.8.2.1` на ветке `main`). Чтобы поставить пререлиз `v0.9.0-rc1.5` с ветки `beta-0.9`, передайте `QUASAR_RELEASE_URL`:
 
 ```sh
 curl -fsSL -o /tmp/install-quasar-bridge.sh \
   https://raw.githubusercontent.com/klanva/quasar-bridge-turbo/beta-0.9/install.sh \
-  && QUASAR_RELEASE_URL=https://github.com/klanva/quasar-bridge-turbo/releases/download/v0.9.0-rc1.4 \
+  && QUASAR_RELEASE_URL=https://github.com/klanva/quasar-bridge-turbo/releases/download/v0.9.0-rc1.5 \
   sh /tmp/install-quasar-bridge.sh root@SPEAKER_IP -p 2222
 ```
 
@@ -91,7 +91,7 @@ curl -fsSL -o /tmp/install-quasar-bridge.sh \
 ```sh
 curl -fsSL -o /tmp/tune-mini2.sh \
   https://raw.githubusercontent.com/klanva/quasar-bridge-turbo/beta-0.9/tune-mini2.sh \
-  && QUASAR_RELEASE_URL=https://github.com/klanva/quasar-bridge-turbo/releases/download/v0.9.0-rc1.4 \
+  && QUASAR_RELEASE_URL=https://github.com/klanva/quasar-bridge-turbo/releases/download/v0.9.0-rc1.5 \
   sh /tmp/tune-mini2.sh root@SPEAKER_IP -p 2222
 ```
 
@@ -135,16 +135,17 @@ sh /data/opt/quasar-bridge/app/uninstall.sh
 
 ## Совместимость и документация
 
-| Модель Станции | Архитектура | Сборка | Примечание |
+| Модель Станции | Архитектура | Пакет | Примечание |
 | :--- | :---: | :--- | :--- |
-| **Яндекс Станция Мини 2** | `ARM64` | `build-arm64` или `slim` | Есть [гайд настройки Мини 2](docs/mini2-boot-tuning.md) |
-| **Яндекс Станция 2 / Миди** | `ARM64` | `build-arm64` | Плагины, MCP, Trojan-TLS |
-| **Яндекс Станция Лайт** | `ARM64` | `build-slim-arm64` | Сборка без AirPlay и MCP |
-| **Макс / Мини 1 / 32-битные** | `ARMv7` | `build-armv7` или `slim` | 32-битная сборка и `fast-ntp` |
+| **Яндекс Станция Мини 2 / Мини 3** | `ARM64` | `quasar-bridge-linux-arm64.tar.gz` | Есть [гайд настройки Мини 2](docs/mini2-boot-tuning.md) (`--boot` только для `Mini 2 revf-uni`) |
+| **Яндекс Станция Лайт (`yandexmicro`)** | `ARM64` | `quasar-bridge-linux-arm64.tar.gz` | 64-битное ядро `aarch64`, `~244 МБ` ОЗУ, `256 МБ` NAND (`GOMEMLIMIT=40MiB` автоматически) |
+| **Яндекс Станция Лайт 2 (`plum`)** | `ARM64` | `quasar-bridge-linux-arm64.tar.gz` | `root` через factory retail CA (`hackalice.me`), автоопределение CA в `/certs/` |
+| **Яндекс Станция 2 / Миди** | `ARM64` | `quasar-bridge-linux-arm64.tar.gz` | Плагины, MCP, Trojan-TLS |
+| **Макс / Мини 1 / 32-битные** | `ARMv7` | `quasar-bridge-linux-armv7.tar.gz` | 32-битная сборка и `fast-ntp` |
 
 Документация в репозитории:
 - **[DEVELOPMENT.md](DEVELOPMENT.md)**: инженерная карта `0.9.0 Turbo`, файлы по слоям, команды проверки и сборки.
-- **[CHANGELOG.md](CHANGELOG.md)**: история изменений (`0.9.0-rc1.4`, `0.9.0-rc1.3`, `0.9.0-rc1.2`, `0.9.0-rc1.1`, `0.8.2.1`, `0.8.2`).
+- **[CHANGELOG.md](CHANGELOG.md)**: история изменений (`0.9.0-rc1.5`, `0.9.0-rc1.4`, `0.9.0-rc1.3`, `0.9.0-rc1.2`, `0.9.0-rc1.1`, `0.8.2.1`, `0.8.2`).
 - **[docs/plugins.md](docs/plugins.md)** и **[docs/platform-plugins.md](docs/platform-plugins.md)**: плагины сообщества и Platform API.
 - **[docs/classifier.md](docs/classifier.md)** и **[docs/streaming-tts.md](docs/streaming-tts.md)**: каскады классификации и потоковая озвучка.
 - **[docs/fastpath-command.md](docs/fastpath-command.md)** и **[docs/routing-commands.md](docs/routing-commands.md)**: `qb-fastpath` и внешние команды маршрутизации.

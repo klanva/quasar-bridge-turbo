@@ -591,8 +591,20 @@ func Normalize(text string) string {
 
 var followupPrefixes = [...]string{"а ", "и ", "еще ", "почему ", "зачем ", "повтори ", "расскажи подробнее", "объясни подробнее", "что из этого", "кто из них", "что ты имеешь в виду"}
 
+func stripLeadingWakeNorm(norm string) string {
+	for _, wake := range [...]string{"алиса", "яндекс"} {
+		if rest, ok := strings.CutPrefix(norm, wake); ok && len(rest) > 0 && strings.ContainsAny(rest[:1], " ,.!?:;") {
+			rest = Normalize(rest)
+			if rest != "" {
+				return rest
+			}
+		}
+	}
+	return norm
+}
+
 func IsReset(text string) bool {
-	switch Normalize(text) {
+	switch stripLeadingWakeNorm(Normalize(text)) {
 	case "начни новый разговор", "начнем новый разговор", "забудь этот разговор", "сбрось контекст", "новый разговор", "новая тема", "сбрось диалог", "забудь все", "хватит об этом":
 		return true
 	}
@@ -601,7 +613,7 @@ func IsReset(text string) bool {
 
 // IsFollowup recognizes elliptical turns; explicit routing rules take priority.
 func IsFollowup(text string) bool {
-	text = Normalize(text)
+	text = stripLeadingWakeNorm(Normalize(text))
 	switch text {
 	case "да", "нет", "почему", "зачем", "повтори", "подробнее", "продолжай", "продолжи",
 		"отвечай", "говори", "дальше", "рассказывай", "уточни", "поясни", "объясни",
